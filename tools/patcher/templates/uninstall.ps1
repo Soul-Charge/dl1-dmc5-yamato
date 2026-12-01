@@ -30,7 +30,6 @@ if (Get-Process -Name "DyingLightGame" -ErrorAction SilentlyContinue) {
 }
 
 $installerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$patcherExe   = Join-Path $installerDir "yamato_patcher.exe"
 
 function Test-ValidDyingLightDir([string]$dir) {
     if ([string]::IsNullOrWhiteSpace($dir)) { return $false }
@@ -109,16 +108,27 @@ $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $quarantineDir = Join-Path $installerDir "uninstalled_archive\$stamp"
 New-Item -ItemType Directory -Force -Path $quarantineDir | Out-Null
 
-# 1. Restore game containers from *.backup-pre-yamato (preserving HF Blades!)
-Write-Host (Msg "[1/3] 正在通过 yamato_patcher 还原安装前快照 (*.backup-pre-yamato)..." "[1/3] Restoring pre-Yamato container snapshots (*.backup-pre-yamato)...") -ForegroundColor Cyan
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-& $patcherExe "--uninstall" $GameRoot
-$uRc = $LASTEXITCODE
-$ErrorActionPreference = $prevEap
-if ($uRc -ne 0) {
-    Write-Host (Msg "[错误] 容器快照还原返回异常码: $uRc" "[ERROR] Container restore returned code: $uRc") -ForegroundColor Red
-    exit $uRc
+# 1. Restore game containers directly via signed PowerShell Move-Item from *.backup-pre-yamato (HIPS/Huorong friendly & preserves HF Blades!)
+Write-Host (Msg "[1/3] 正在从 *.backup-pre-yamato 还原安装前快照 (保留高频刀等已装模组)..." "[1/3] Restoring pre-Yamato container snapshots (*.backup-pre-yamato)...") -ForegroundColor Cyan
+$rels = @(
+    "DW\Data\common_meshes_PC.rpack",
+    "DW\Data\weapons_PC.rpack",
+    "DW\Data\optimized_dx11.mp",
+    "DW\Data\menu_shop_items_PC.rpack",
+    "DW\Data\common_anims_PC.rpack",
+    "DW\Data\slums_PC.rpack",
+    "DW\Data\old_town_PC.rpack",
+    "DW_DLC17\Data\wasteland_PC.rpack"
+)
+foreach ($rel in $rels) {
+    $tFile  = Join-Path $GameRoot $rel
+    $preBk  = $tFile + ".backup-pre-yamato"
+    if (Test-Path -LiteralPath $preBk) {
+        Write-Host ("  {0} ..." -f $rel) -NoNewline
+        $bkLen = (Get-Item -LiteralPath $preBk).Length
+        Move-Item -LiteralPath $preBk -Destination $tFile -Force
+        Write-Host (Msg " [OK] 已无损还原 ($bkLen B)" " [OK] Restored ($bkLen B)") -ForegroundColor Green
+    }
 }
 
 # 2. Restore Data3.pak or clean DLMM mods.ini

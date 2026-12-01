@@ -83,9 +83,12 @@ def main() -> int:
     inst_patches.mkdir(parents=True, exist_ok=True)
     inst_sfx.mkdir(parents=True, exist_ok=True)
 
-    print("=== [1/3] Staging patcher, YMTP bundle, native plugin, audio & dynamic VFS templates ===")
+    print("=== [1/3] Staging patcher, YMTP patches, native plugin, audio & dynamic VFS templates ===")
     shutil.copy2(dist_dir / "yamato_patcher.exe", inst_dir / "yamato_patcher.exe")
     shutil.copy2(dist_dir / "dmc5_yamato_assets.ymtp", inst_patches / "dmc5_yamato_assets.ymtp")
+    single_dir = REPO_ROOT / "build" / "ymtp_single"
+    for single_ymtp in sorted(single_dir.glob("*.ymtp")):
+        shutil.copy2(single_ymtp, inst_patches / single_ymtp.name)
 
     for fn in (
         "msacm32.dll",

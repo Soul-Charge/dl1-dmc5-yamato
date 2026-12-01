@@ -35,11 +35,12 @@ if (Get-Process -Name "DyingLightGame" -ErrorAction SilentlyContinue) {
 
 $installerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $patcherExe   = Join-Path $installerDir "yamato_patcher.exe"
-$bundleYmtp   = Join-Path $installerDir "patches\dmc5_yamato_assets.ymtp"
+$patchesDir   = Join-Path $installerDir "patches"
 $filesDir     = Join-Path $installerDir "files"
+$workDir      = Join-Path $installerDir "work"
 
-if ((-not (Test-Path -LiteralPath $patcherExe)) -or (-not (Test-Path -LiteralPath $bundleYmtp))) {
-    Write-Host (Msg "[错误] 缺少核心安装组件: yamato_patcher.exe 或 dmc5_yamato_assets.ymtp" "[ERROR] Missing yamato_patcher.exe or dmc5_yamato_assets.ymtp") -ForegroundColor Red
+if ((-not (Test-Path -LiteralPath $patcherExe)) -or (-not (Test-Path -LiteralPath (Join-Path $patchesDir "common_meshes_PC.rpack.ymtp")))) {
+    Write-Host (Msg "[错误] 缺少核心安装组件: yamato_patcher.exe 或 patches\*.ymtp" "[ERROR] Missing yamato_patcher.exe or patches\*.ymtp") -ForegroundColor Red
     Write-Host (Msg "请确保已将压缩包【完整解压】到文件夹后再运行，不要直接在压缩包内双击！" "Please EXTRACT ALL files from the ZIP archive before running!") -ForegroundColor Yellow
     exit 1
 }
@@ -166,19 +167,100 @@ if ([string]::IsNullOrWhiteSpace($Lang)) {
 }
 Write-Host ""
 
-# 3. Incremental container injection via yamato_patcher.exe
+# 3. Incremental container injection (with local workDir staging so HIPS/Antivirus never blocks unsigned .exe writes to SteamLibrary!)
 Write-Host (Msg "[2/4] 正在增量注入阎魔刀高模、金丝柄材质、居合动画与空间裂隙特效..." "[2/4] Incrementally injecting Yamato meshes, materials, Iai anims & spatial FX...") -ForegroundColor Cyan
-Write-Host (Msg "      (自动建立 *.backup-pre-yamato 增量快照，100% 保留高频刀等已装模组！weapons_PC 约需数秒)" "      (Creates *.backup-pre-yamato snapshots so HF Blades & other mods stay 100% intact!)") -ForegroundColor Gray
+Write-Host (Msg "      (自动建立 *.backup-pre-yamato 增量快照，100% 保留高频刀等已装模组！weapons_PC 约 3.2GB 需十余秒)" "      (Creates *.backup-pre-yamato snapshots so HF Blades & other mods stay 100% intact!)") -ForegroundColor Gray
 
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-& $patcherExe "--install" $GameRoot $bundleYmtp
-$patchRc = $LASTEXITCODE
-$ErrorActionPreference = $prevEap
+function Invoke-PatcherSafe([string[]]$argList) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $o = & $patcherExe @argList 2>&1
+        $c = $LASTEXITCODE
+        return @{ Code = $c; Text = (($o | ForEach-Object { "$_" }) -join " ").Trim() }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
 
-if ($patchRc -ne 0) {
-    Write-Host (Msg "[错误] 容器补丁注入失败 (退出码: $patchRc)，已安全中止，未破坏原有游戏文件。" "[ERROR] Container patch failed (exit code: $patchRc). Aborted safely.") -ForegroundColor Red
-    exit $patchRc
+$patchItems = @(
+    @{ Patch="common_meshes_PC.rpack.ymtp";   Rel="DW\Data\common_meshes_PC.rpack";    Optional=$false; DescCn="世界模型";                 DescEn="World mesh" },
+    @{ Patch="weapons_PC.rpack.ymtp";         Rel="DW\Data\weapons_PC.rpack";          Optional=$false; DescCn="第一人称高模与刀光贴图";   DescEn="1P HQ mesh & FX textures" },
+    @{ Patch="optimized_dx11.mp.ymtp";        Rel="DW\Data\optimized_dx11.mp";         Optional=$false; DescCn="金丝柄卷与玉钢自发光材质"; DescEn="Yamato PBR/emissive materials" },
+    @{ Patch="menu_shop_items_PC.rpack.ymtp"; Rel="DW\Data\menu_shop_items_PC.rpack";  Optional=$false; DescCn="256x256 武器商店图标";     DescEn="256x256 inventory icon" },
+    @{ Patch="common_anims_PC.rpack.ymtp";    Rel="DW\Data\common_anims_PC.rpack";     Optional=$false; DescCn="双槽居合拔刀斩与弧光动画"; DescEn="Dual-slot Iai & slash FX anims" },
+    @{ Patch="slums_PC.rpack.ymtp";           Rel="DW\Data\slums_PC.rpack";            Optional=$false; DescCn="贫民窟次元斩球与裂隙特效"; DescEn="Slums Judgement Cut FX" },
+    @{ Patch="old_town_PC.rpack.ymtp";        Rel="DW\Data\old_town_PC.rpack";         Optional=$false; DescCn="老城区次元斩球与裂隙特效"; DescEn="Old Town Judgement Cut FX" },
+    @{ Patch="wasteland_PC.rpack.ymtp";       Rel="DW_DLC17\Data\wasteland_PC.rpack";  Optional=$true;  DescCn="信徒乡村次元斩球特效";     DescEn="The Following Countryside FX" }
+)
+
+New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+$idx = 0
+$total = $patchItems.Count
+
+foreach ($item in $patchItems) {
+    $idx++
+    $pFile     = Join-Path $patchesDir $item.Patch
+    $tFile     = Join-Path $GameRoot $item.Rel
+    $preBkFile = $tFile + ".backup-pre-yamato"
+    $vanBkFile = $tFile + ".backup-vanilla"
+    $desc      = if ($isEn) { $item.DescEn } else { $item.DescCn }
+    Write-Host ("  [{0}/{1}] {2} ({3}) ..." -f $idx, $total, $item.Rel, $desc) -NoNewline
+
+    if (-not (Test-Path -LiteralPath $tFile)) {
+        if ($item.Optional) {
+            Write-Host (Msg " [跳过: 未安装《信徒》DLC]" " [SKIP: The Following DLC not installed]") -ForegroundColor DarkYellow
+            continue
+        } else {
+            Write-Host (Msg " [失败: 缺少文件]" " [FAILED: Missing archive]") -ForegroundColor Red
+            exit 2
+        }
+    }
+
+    $chk = Invoke-PatcherSafe @("check", $pFile, $tFile)
+    if ($chk.Code -eq 0) {
+        Write-Host (" " + $chk.Text) -ForegroundColor Green
+        continue
+    }
+
+    $baseSrc = ""
+    if ($chk.Code -eq 1) {
+        # Active file has NO Yamato markers (vanilla OR HF Blades installed): snapshot to .backup-pre-yamato via signed PowerShell!
+        if (-not (Test-Path -LiteralPath $preBkFile)) {
+            [System.IO.File]::Copy($tFile, $preBkFile, $false)
+        }
+        $baseSrc = $preBkFile
+    } elseif ($chk.Code -eq 2) {
+        if (Test-Path -LiteralPath $preBkFile) {
+            $baseSrc = $preBkFile
+        } elseif (Test-Path -LiteralPath $vanBkFile) {
+            [System.IO.File]::Copy($vanBkFile, $preBkFile, $false)
+            $baseSrc = $preBkFile
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($baseSrc)) {
+        if ($item.Optional) {
+            Write-Host (Msg " [跳过: 可选地图包校验异常]" " [SKIP: Optional DLC check failed]") -ForegroundColor DarkYellow
+            continue
+        }
+        Write-Host (Msg " [校验失败: $($chk.Text)]" " [Check failed: $($chk.Text)]") -ForegroundColor Red
+        exit 20
+    }
+
+    # Build into $workDir (inside extracted installer folder so HIPS/Huorong never blocks unsigned .exe write to SteamLibrary!)
+    $stageOut = Join-Path $workDir ((Split-Path $tFile -Leaf) + ".patched")
+    $res = Invoke-PatcherSafe @("build", $pFile, $baseSrc, $stageOut)
+    if ($res.Code -eq 0 -and (Test-Path -LiteralPath $stageOut)) {
+        [System.IO.File]::Copy($stageOut, $tFile, $true)
+        [System.IO.File]::WriteAllBytes($stageOut, @())
+        Write-Host (" " + $res.Text) -ForegroundColor Green
+    } elseif ($item.Optional) {
+        Write-Host (Msg " [跳过: 可选包构建异常]" " [SKIP: Optional build failed]") -ForegroundColor DarkYellow
+    } else {
+        Write-Host ((Msg " [失败: 退出码 " " [FAILED: exit code ") + $res.Code + "] " + $res.Text) -ForegroundColor Red
+        exit $res.Code
+    }
 }
 
 # 4. Deploy msacm32.dll, dmc5_yamato.csb, mirage_blade_gpu.bin, and 28 Vergil WAVs
@@ -336,7 +418,6 @@ if (Test-Path -LiteralPath $dlmmIni) {
         Copy-Item -LiteralPath $dlmmIni -Destination $iniBk -Force
     }
 
-    # Collect active prior paks in mods.ini (excluding DMC5_Yamato itself)
     $priorPaks = New-Object System.Collections.Generic.List[string]
     foreach ($rawLn in [System.IO.File]::ReadAllLines($dlmmIni, [System.Text.Encoding]::UTF8)) {
         $ln = $rawLn.Trim()
@@ -434,9 +515,11 @@ if (Test-Path -LiteralPath $dlmmIni) {
             }
             $pakEntries["data/scripts/inventory/tricky_weapons.scr"] = $latin1.GetBytes($t)
 
-            Write-DeterministicPak $dstMainPak $pakEntries
+            # Stage generated PAKs in $workDir first, then copy to $modSubDir via signed PowerShell
+            $stageMainPak = Join-Path $workDir "DMC5_Yamato.pak"
+            $stageTextPak = Join-Path $workDir $textPakName
+            Write-DeterministicPak $stageMainPak $pakEntries
 
-            # Merge common_texts_all.bin across Data<Lang>.pak + matching prior paks
             $langChain = New-Object System.Collections.Generic.List[string]
             $langChain.Add($langPak)
             foreach ($pp in $priorPaks) {
@@ -452,7 +535,12 @@ if (Test-Path -LiteralPath $dlmmIni) {
                 $deltaHash[$prop.Name] = [string]$prop.Value
             }
             $mergedTxtBin = Merge-TextsBin $rawTxtBin $deltaHash
-            Write-DeterministicPak $dstTextPak @{ "data/maps/common_texts_all.bin" = $mergedTxtBin }
+            Write-DeterministicPak $stageTextPak @{ "data/maps/common_texts_all.bin" = $mergedTxtBin }
+
+            [System.IO.File]::Copy($stageMainPak, $dstMainPak, $true)
+            [System.IO.File]::Copy($stageTextPak, $dstTextPak, $true)
+            [System.IO.File]::WriteAllBytes($stageMainPak, @())
+            [System.IO.File]::WriteAllBytes($stageTextPak, @())
             $mergedDynamically = $true
         } catch {
             Write-Host ("  [WARN] Dynamic VFS merge fallback: " + $_.Exception.Message) -ForegroundColor DarkYellow
@@ -513,25 +601,10 @@ if ($isEn) {
     Write-Host "  Press [I] -> [Blueprints] (2 blueprints unlocked automatically):"
     Write-Host "  1. Yamato                     : Craft directly from Metal Parts / Blades / String / Gauze / Alcohol"
     Write-Host "  2. Yamato - Demonic Resonance : Imprint damage from any melee weapon (up to 1.60x rarity bonus)"
-    Write-Host ""
-    Write-Host "  [DMC5 Default PC Controls]" -ForegroundColor Cyan
-    Write-Host "  - LMB (Tap / Combo)           : Yamato Iai 3-hit Combo + Complete Sheath Click ('Noto') restores DT!"
-    Write-Host "  - Hold LMB -> Release on Flash: Judgement Cut / Up to 3x Consecutive Just Judgement Cuts!"
-    Write-Host "  - Hold Shift (Hard Lock-On)   : DMC5 12-segment green/red circular enemy HP reticle (MMB/Alt switches target)"
-    Write-Host "  - Shift + W/S + LMB           : Rapid Slash (W) / Upper Slash (S) / Void Slash (S->W)"
-    Write-Host "  - RMB (Tap / Hold / Shift+W/S): Mirage Blade (0 DT) / Spiral / Blistering / Storm / Heavy Rain (1 DT)"
 } else {
     Write-Host "  【游戏内获取阎魔刀】" -ForegroundColor Cyan
     Write-Host "  进入游戏按 I 打开【蓝图】页面（初始已自动解锁 2 张蓝图）:"
     Write-Host "  1. 阎魔刀            : 使用金属零件/剃须刀片/细绳/纱布/酒精直接锻造（无限耐久）"
     Write-Host "  2. 阎魔刀·魔力共鸣   : 消耗任意近战武器继承其面板伤害（按品质享最高 1.60x 加成）"
-    Write-Host ""
-    Write-Host "  【DMC5 原版键鼠出招表】" -ForegroundColor Cyan
-    Write-Host "  - 鼠标左键 (点按/停顿)        : 居合三连斩；打完不取消后摇等【完整纳刀咔嗒声】大幅回复紫色 DT 槽！"
-    Write-Host "  - 按住左键 -> 收刀闪光松开    : 次元斩 / 黄金帧最高【三连完美次元斩 (Just Judgement Cut)】！"
-    Write-Host "  - 按住 Shift (硬锁定)         : 投射 DMC5 原版双层 12 等分弧段血量瞄准环（中键/Alt 切换目标）"
-    Write-Host "  - Shift + W / S / S->W + 左键 : 疾走居合 / 居合上挑（挑飞） / 虚空斩（空间碎裂减速聚怪）"
-    Write-Host "  - 鼠标右键 (点按/长按+方向)   : 单发幻影剑(0耗魔) / 圆阵 / 急袭(W) / 烈风(S挑飞) / 五月雨(S->W定身)"
-    Write-Host "  - 双击 Configure_Mod.bat      : 切换锁定环配色、调整幻影剑固定伤害、完美帧宽容度与音效音量"
 }
 exit 0
