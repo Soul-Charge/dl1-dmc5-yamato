@@ -1,0 +1,8 @@
+{
+  "DMC5_Yamato_N": "Yamato",
+  "DMC5_Yamato_D": "A dark-forged katana wielded by Vergil, capable of severing the very fabric of space. LMB performs Iai combos (hold and release on sheath flash for Just Judgement Cut; complete Noto sheath click restores DT). RMB fires Mirage Blades (combine with Shift Lock-On + W/S for Spiral, Blistering, Storm, and Heavy Rain Blades).",
+  "Craftplan_DMC5_Yamato_N": "Yamato",
+  "Craftplan_DMC5_Yamato_D": "Forge Vergil's legendary dark-slayer katana [Yamato] (unbreakable, custom Iai combat state machine, triple Just Judgement Cut, and 5 Mirage Blade arts).",
+  "Craftplan_DMC5_Yamato_Resonance_N": "Yamato - Demonic Resonance",
+  "Craftplan_DMC5_Yamato_Resonance_D": "Imprint the base damage of any melee weapon onto [Yamato] with up to a 1.60x rarity multiplier, scaling both Iai strikes and Judgement Cuts."
+}

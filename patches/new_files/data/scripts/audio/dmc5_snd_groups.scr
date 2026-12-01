@@ -1,0 +1,87 @@
+// DMC5 Yamato custom SoundGroups (included via snd_groups.scr)
+
+SoundGroup("player_weapon_dmcyamato_empty")
+{
+    Sound("empty_dmcyamato_right_00")
+    Sound("empty_dmcyamato_right_01")
+    Sound("empty_dmcyamato_right_02")
+    Sound("empty_dmcyamato_right_03")
+    Sound("empty_dmcyamato_left_00")
+    Sound("empty_dmcyamato_left_01")
+    Sound("empty_dmcyamato_left_02")
+    Sound("empty_dmcyamato_left_03")
+    Sound("empty_dmcyamato_00")
+    Sound("empty_dmcyamato_01")
+    Sound("empty_dmcyamato_02")
+    Sound("empty_dmcyamato_03")
+
+    GroupProperties()
+    {
+        Volume(0.92)
+        PitchRange(0.97, 1.03)
+        Bus(7)
+        MinDistance(2.00)
+        RollOff(0.70)
+    }
+}
+
+SoundGroup("player_weapon_dmcyamato_charge")
+{
+    Sound("charge_dmcyamato_00")
+    Sound("charge_dmcyamato_01")
+
+    GroupProperties()
+    {
+        Volume(1.35)
+        PitchRange(0.98, 1.02)
+        Bus(7)
+        MaxInstances(1)
+        MinDistance(1.50)
+    }
+}
+
+SoundGroup("player_weapon_dmcyamato_hit")
+{
+    Sound("hit_dmcyamato_00")
+    Sound("hit_dmcyamato_01")
+    Sound("hit_dmcyamato_02")
+    Sound("hit_dmcyamato_03")
+    Sound("hit_dmcyamato_04")
+    Sound("hit_dmcyamato_05")
+    Sound("hit_dmcyamato_finisher_back")
+
+    GroupProperties()
+    {
+        Volume(1.25)
+        PitchRange(0.92, 1.02)
+        Bus(7)
+        MinDistance(1.50)
+    }
+}
+
+SoundGroup("player_weapon_dmcyamato_hit_head")
+{
+    Sound("hit_head_dmcyamato_00")
+    Sound("hit_head_dmcyamato_01")
+    Sound("hit_head_dmcyamato_02")
+
+    GroupProperties()
+    {
+        Volume(1.60)
+        PitchRange(0.92, 1.02)
+        HDRWndMapping(1.00, 0.90)
+        Bus(7)
+        MinDistance(1.50)
+    }
+}
+
+SoundGroup("player_weapon_dmcyamato_throw")
+{
+    Sound("dmcyamato_throw")
+
+    GroupProperties()
+    {
+        Volume(0.90)
+        Bus(7)
+    }
+}

@@ -1,0 +1,27 @@
+# ---- Python ----
+__pycache__/
+*.pyc
+
+# ---- 本地构建产物与游戏衍生数据（严禁提交至公开仓库） ----
+build/
+release/
+dist/*.pak
+dist/*.csb
+dist/*.wav
+dist/*.bin
+dist/sfx/
+dist/*.dll
+dist/*.exe
+dist/*.ymtp
+
+# ---- 临时 / 隔离 / 备份 ----
+temp/
+Trash/
+*.bak
+*.old
+.backup-*/
+
+# ---- 系统 ----
+Thumbs.db
+desktop.ini
+.DS_Store

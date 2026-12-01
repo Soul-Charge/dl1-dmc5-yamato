@@ -1,0 +1,94 @@
+#pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <cstdint>
+#include <vector>
+
+struct Vec3 {
+    float x, y, z;
+};
+
+struct Mtx44 {
+    float m[4][4];
+};
+
+struct TtlString {
+    char*    ptr;
+    uint32_t len;
+    uint32_t cap;
+};
+
+struct TtlPtrVec {
+    void**   data;
+    uint32_t count;
+    uint32_t cap;
+    uint64_t pad;
+};
+
+struct SeqTrack {
+    const char* name;     // +0x00
+    void*       anmRes;   // +0x08
+    uint32_t    priority; // +0x10
+    float       blend;    // +0x14
+    float       fps;      // +0x18
+    float       startF;   // +0x1C
+    float       endF;     // +0x20
+    void*       events;   // +0x28
+    uint32_t    evCount;  // +0x30
+};
+
+struct AnimTrackInstance {
+    void*     unk0;     // +0x00
+    void*     layer;    // +0x08
+    SeqTrack* seqTrack; // +0x10
+    void*     unk18;    // +0x18
+    uint32_t  evCursor; // +0x20
+    int32_t   loops;    // +0x24
+    float     curFrame; // +0x28
+    float     speedMul; // +0x2C
+};
+
+// Per-frame 3D Mirage Blade instance sent from game thread -> DX11 renderer
+struct MirageBladeVisual {
+    Vec3  pos;      // World position of blade guard/origin
+    Vec3  fwd;      // Unit vector pointing toward blade tip (+Z_local)
+    Vec3  up;       // Unit vector for flat normal (+Y_local)
+    float scale;    // Uniform scale (~1.0f)
+    float alpha;    // Fade-in / shatter fade-out (0..1)
+    float glow;     // Extra flash intensity on condense / pierce
+    bool  occluded; // True if Raytest from camera to blade hit wall/terrain
+    bool  trailOn;  // True when flying at high speed (draws astral ribbon wake)
+    Vec3  prevPos;  // Previous frame/tail world position for wake ribbon
+};
+
+// Active 3D Judgement Cut / Void Slash sphere rift sent to DX11 renderer
+struct DimensionalSphereVisual {
+    Vec3  center;
+    float radius;
+    float ageSec;
+    float durationSec;
+    int   tier; // 0 = Normal JC, 1 = JJC #1/#2, 2 = JJC #3 Finisher, 3 = Void Slash
+};
+
+// Active Lock-On Reticle state sent to DX11 renderer (EnemyGaugeGUI + LockOnMarkGUI)
+struct LockOnHudSnapshot {
+    bool  active          = false;
+    Vec3  targetChestPos  = {0.0f, 0.0f, 0.0f};
+    float hpRatio         = 1.0f; // 0..1 current green/red arc
+    float trailRatio      = 1.0f; // 0..1 delayed red damage trail arc
+    float whiteFlashAlpha = 0.0f; // 0..1 brief white flash on damaged segment
+    float lockInAnimT     = 1.0f; // 0..1 over first ~110ms (6-8 frames) for snap-in rotation/scale!
+};
+
+// Thread-safe snapshot updated every frame and consumed by Hook_Present
+struct RenderFrameSnapshot {
+    bool                              hasCamera = false;
+    Mtx44                             viewProj{};
+    Vec3                              camPos{};
+    Vec3                              camFwd{};
+    LockOnHudSnapshot                 lockOn{};
+    std::vector<MirageBladeVisual>    blades;
+    std::vector<DimensionalSphereVisual> spheres;
+};

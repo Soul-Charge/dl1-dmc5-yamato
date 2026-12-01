@@ -1,0 +1,27 @@
+# 默认按文本处理并做换行规范化
+* text=auto
+
+# ---- 明确行尾 ----
+*.md    text eol=lf
+*.json  text eol=lf
+*.py    text eol=lf
+*.cpp   text eol=lf
+*.h     text eol=lf
+*.def   text eol=lf
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# ---- 二进制 / 禁止换行转换 ----
+# build/ 与 patches/ 下的脚本及补丁按字节精确匹配，绝不能被 CRLF 转换动过
+*.scr   -text
+*.patch -text
+*.bin   -text
+*.pak   -text
+*.txt   -text
+*.png   binary
+*.webp  binary
+*.dll   binary
+*.csb   binary
+*.wav   binary
+*.ymtp  binary
