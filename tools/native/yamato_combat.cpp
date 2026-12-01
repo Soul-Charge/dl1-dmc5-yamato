@@ -429,18 +429,15 @@ bool QueryActiveCamera(Mtx44& outVP, Vec3& outPos, Vec3& outFwd, Vec3& outRight)
     if (!g_gameBase || !g_fnGetCombinedMtx) return false;
     void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
     if (!IsReadablePtr(gGame, 0x548)) return false;
-    void* level = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
-    if (!IsReadablePtr(level, 0xC8)) return false;
-
-    void* cam = nullptr;
-    if (g_fnGetActiveCamera) {
-        cam = g_fnGetActiveCamera(level);
-    }
-    if (!IsValidPtr(cam)) {
-        void* view = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(level) + 0xC0);
-        if (IsReadablePtr(view, 0x58)) cam = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(view) + 0x50);
-    }
+    // gGame + 0x540 is CSessionDI* (NOT ILevel*!): read view (+0xC0) -> IBaseCamera* (+0x50)
+    void* sess = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
+    if (!IsReadablePtr(sess, 0xC8)) return false;
+    void* view = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(sess) + 0xC0);
+    if (!IsReadablePtr(view, 0x58)) return false;
+    void* cam = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(view) + 0x50);
     if (!IsReadablePtr(cam, 0x10)) return false;
+    void* camInner = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(cam) + 0x08);
+    if (!IsReadablePtr(camInner, 0x70)) return false;
 
     const Mtx44* vp = g_fnGetCombinedMtx(cam);
     if (!IsReadablePtr(vp, sizeof(Mtx44))) return false;
@@ -484,12 +481,12 @@ void FreeTtlVec(TtlPtrVec& v) {
 
 uint32_t SpawnWorldFX(const char* fxShortName, const Vec3& pos, const Vec3& dir) {
     if (!g_gameBase || !g_fnGetFXManager || !fxShortName) return 0;
-    void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    void* player = GetLocalPlayer();
     void* engRes = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_ENGRES);
-    if (!IsReadablePtr(gGame, 0x548) || !IsReadablePtr(engRes, 0x10)) return 0;
-    void* level = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
-    if (!IsReadablePtr(level, 0x10)) return 0;
-    void* fxMgr = g_fnGetFXManager(level);
+    if (!IsReadablePtr(player, 0x50) || !IsReadablePtr(engRes, 0x10)) return 0;
+    // player + 0x28 is IGSObject* -> IGSObject::GetFXManager returns ILevelInternal + 0xB0 (IFXManager*)
+    void* gsObj = reinterpret_cast<uint8_t*>(player) + 0x28;
+    void* fxMgr = g_fnGetFXManager(gsObj);
     if (!IsReadablePtr(fxMgr, 0x10)) return 0;
 
     auto** vtblRes = *reinterpret_cast<void***>(engRes);
@@ -632,7 +629,8 @@ void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, co
     if (pinDuration > 0.0f) {
         st.pinUntilSec = std::max(st.pinUntilSec, nowSec + double(pinDuration));
         if (g_fnSetDontApplyAnim && !IsTargetRagdollActive(enemy)) {
-            g_fnSetDontApplyAnim(enemy, true);
+            // enemy + 0x18 is IModelObject* / IControlObject*!
+            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(enemy) + 0x18, true);
             st.animFrozen = true;
         }
     }
@@ -651,7 +649,7 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
 
         if (deadOrInvalid || expired) {
             if (st.animFrozen && IsReadablePtr(st.enemy, 0x360) && g_fnSetDontApplyAnim) {
-                g_fnSetDontApplyAnim(st.enemy, false);
+                g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(st.enemy) + 0x18, false);
             }
             it = g_pinnedEnemies.erase(it);
             continue;
@@ -687,7 +685,7 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
 void ClearAllPinnedEnemies() {
     for (auto& kv : g_pinnedEnemies) {
         if (kv.second.animFrozen && IsReadablePtr(kv.second.enemy, 0x360) && g_fnSetDontApplyAnim) {
-            g_fnSetDontApplyAnim(kv.second.enemy, false);
+            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(kv.second.enemy) + 0x18, false);
         }
     }
     g_pinnedEnemies.clear();
@@ -2351,8 +2349,8 @@ bool Install() {
     g_gameBase   = reinterpret_cast<uintptr_t>(hGame);
 
     // Resolve exported engine procedures
-    g_fnGetFXManager     = reinterpret_cast<FnLevelGetFXManager>(GetProcAddress(hEng, "?GetFXManager@ILevel@@QEAAPEAVIFXManager@@XZ"));
-    g_fnGetActiveCamera  = reinterpret_cast<FnGetActiveCamera>(GetProcAddress(hEng, "?GetActiveCamera@ILevel@@QEBAPEAVIBaseCamera@@XZ"));
+    g_fnGetFXManager     = reinterpret_cast<FnLevelGetFXManager>(GetProcAddress(hEng, "?GetFXManager@IGSObject@@QEAAPEAVIFXManager@@XZ"));
+    g_fnGetActiveCamera  = nullptr;
     g_fnGetCombinedMtx   = reinterpret_cast<FnGetCombinedMatrix>(GetProcAddress(hEng, "?GetCombinedMatrix@IBaseCamera@@QEAAAEBVmtx44@@XZ"));
     g_fnGetCamPos        = reinterpret_cast<FnGetCamVec>(GetProcAddress(hEng, "?GetPosition@IBaseCamera@@QEBA?BVvec3@@XZ"));
     g_fnGetCamFwd        = reinterpret_cast<FnGetCamVec>(GetProcAddress(hEng, "?GetForwardVector@IBaseCamera@@QEBA?BVvec3@@XZ"));

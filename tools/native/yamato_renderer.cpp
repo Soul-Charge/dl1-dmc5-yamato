@@ -73,7 +73,7 @@ float4 PS_2D(PS_IN i) : SV_TARGET {
 const char* const kShaderBlade3DSrc = R"(
 cbuffer CBBlade : register(b0) {
     row_major float4x4 uWorld;
-    column_major float4x4 uViewProj;
+    row_major float4x4 uViewProj;
     float4 uCamAndAlpha;
     float4 uTintAndGlow;
 };
@@ -117,7 +117,7 @@ float4 PS_Blade(PS_IN i) : SV_TARGET {
 
 const char* const kShaderColor3DSrc = R"(
 cbuffer CBWorld : register(b0) {
-    column_major float4x4 uViewProj;
+    row_major float4x4 uViewProj;
 };
 struct VS_IN {
     float3 pos : POSITION;
