@@ -45,4 +45,4 @@ python tools/patcher/build_ymtp_bundle.py --run-sandbox-test
 python tools/patcher/make_release_bundle.py --version 0.1.0
 ```
 
-详细安装、卸载与参数说明见 [docs/INSTALL.md](docs/INSTALL.md)。
+详细安装、卸载与参数说明见 [docs/INSTALL.md](docs/INSTALL.md)；跨会话完整设计规划、真机部署状态与下一步测试交接清单见 [docs/HANDOFF_AND_PLAN.md](docs/HANDOFF_AND_PLAN.md)。
