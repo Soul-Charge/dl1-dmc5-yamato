@@ -48,7 +48,7 @@ struct alignas(16) World3DCBData {
 };
 
 constexpr size_t MAX_2D_VERTS   = 32768;
-constexpr size_t MAX_3D_LINE_V  = 16384;
+constexpr size_t MAX_3D_LINE_V  = 49152;
 
 const char* const kShader2DSrc = R"(
 struct VS_IN {
@@ -592,15 +592,16 @@ bool ProjectWorldToScreen(const Mtx44& vp, const Vec3& w, float& outX, float& ou
 // =========================================================================
 void BuildHud2D(const RenderFrameSnapshot& snap) {
     float uiScale = g_screenH / 1080.0f;
+    bool gameMenuOpen = YamatoCombat::IsGameMenuOpen();
 
-    // 1. Top-Left 10-Segment Purple DT Gauge (shown when holding Yamato)
-    if (g_cfg.showDtBar && g_state.holdingYamato) {
+    // 1. Top-Left 10-Segment Purple DT Gauge (shown only in active gameplay when holding Yamato, cleanly below Level/HP/+Medkit!)
+    if (!gameMenuOpen && g_cfg.showDtBar && g_state.holdingYamato) {
         int maxRunes = std::max(3, std::min(10, g_cfg.dtMaxRunes));
         float curR   = std::max(0.0f, std::min(float(maxRunes), g_state.dtCurrentRunes));
         float flash  = std::min(1.0f, g_state.dtFlashTimer * 2.2f);
 
-        float baseX  = 58.0f * uiScale;
-        float baseY  = 86.0f * uiScale;
+        float baseX  = 60.0f * uiScale;
+        float baseY  = 138.0f * uiScale;
         float segW   = 21.0f * uiScale;
         float segH   = 10.5f * uiScale;
         float gap    = 4.5f * uiScale;
@@ -633,7 +634,7 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
     }
 
     // 2. Sheath Flash 4-Point Star Glint (68ms Just Judgement Cut timing cue!)
-    if (g_state.holdingYamato && g_state.sheathFlashAlpha > 0.02f) {
+    if (!gameMenuOpen && g_state.holdingYamato && g_state.sheathFlashAlpha > 0.02f) {
         float a  = std::min(1.0f, g_state.sheathFlashAlpha);
         float sx = g_screenW * 0.16f;
         float sy = g_screenH * 0.82f;
@@ -653,7 +654,7 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
     }
 
     // 3. DMC5 12-Segment Counter-Clockwise Lock-On Reticle (EnemyGaugeGUI + LockOnMarkGUI)
-    if (snap.hasCamera && snap.lockOn.active) {
+    if (!gameMenuOpen && snap.hasCamera && snap.lockOn.active) {
         float cx = 0.0f, cy = 0.0f;
         if (ProjectWorldToScreen(snap.viewProj, snap.lockOn.targetChestPos, cx, cy)) {
             float tLock = std::max(0.0f, std::min(1.0f, snap.lockOn.lockInAnimT));
@@ -764,88 +765,203 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
 // =========================================================================
 // Build 3D Judgement Cut / Void Slash Spatial Rift Spheres & Mirage Tails
 // =========================================================================
-void Push3DTri(std::vector<ColorVertex3D>& dst, const Vec3& a, const Vec3& b, const Vec3& c,
-               float r, float g, float bl, float al) {
+void Push3DTriGrad(std::vector<ColorVertex3D>& dst,
+                   const Vec3& a, float ra, float ga, float ba, float aa,
+                   const Vec3& b, float rb, float gb, float bb, float ab,
+                   const Vec3& c, float rc, float gc, float bc, float ac) {
     if (dst.size() + 3 > MAX_3D_LINE_V) return;
-    dst.push_back({a.x, a.y, a.z, r, g, bl, al});
-    dst.push_back({b.x, b.y, b.z, r, g, bl, al});
-    dst.push_back({c.x, c.y, c.z, r, g, bl, al});
+    dst.push_back({a.x, a.y, a.z, ra, ga, ba, aa});
+    dst.push_back({b.x, b.y, b.z, rb, gb, bb, ab});
+    dst.push_back({c.x, c.y, c.z, rc, gc, bc, ac});
 }
 
-void Push3DRibbon(std::vector<ColorVertex3D>& dst, const Vec3& p0, const Vec3& p1,
-                  const Vec3& camPos, float halfWidth,
-                  float r, float g, float bl, float a0, float a1) {
+void Push3DTaperedRibbon(std::vector<ColorVertex3D>& dst, const Vec3& p0, const Vec3& p1,
+                         const Vec3& camPos, float halfW0, float halfW1,
+                         float r, float g, float bl, float a0, float a1) {
     if (dst.size() + 6 > MAX_3D_LINE_V) return;
     Vec3 seg = {p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
     float sl = std::sqrt(seg.x * seg.x + seg.y * seg.y + seg.z * seg.z);
     if (sl < 1e-4f) return;
-    Vec3 view = {camPos.x - p0.x, camPos.y - p0.y, camPos.z - p0.z};
+    Vec3 mid = {(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f, (p0.z + p1.z) * 0.5f};
+    Vec3 view = {camPos.x - mid.x, camPos.y - mid.y, camPos.z - mid.z};
     Vec3 side = {seg.y * view.z - seg.z * view.y,
                  seg.z * view.x - seg.x * view.z,
                  seg.x * view.y - seg.y * view.x};
     float sdl = std::sqrt(side.x * side.x + side.y * side.y + side.z * side.z);
     if (sdl < 1e-4f) return;
-    float s = halfWidth / sdl;
-    side = {side.x * s, side.y * s, side.z * s};
+    float invS = 1.0f / sdl;
+    Vec3 nSide = {side.x * invS, side.y * invS, side.z * invS};
+    Vec3 s0 = {nSide.x * halfW0, nSide.y * halfW0, nSide.z * halfW0};
+    Vec3 s1 = {nSide.x * halfW1, nSide.y * halfW1, nSide.z * halfW1};
 
-    ColorVertex3D v00{p0.x - side.x, p0.y - side.y, p0.z - side.z, r, g, bl, a0};
-    ColorVertex3D v01{p0.x + side.x, p0.y + side.y, p0.z + side.z, r, g, bl, a0};
-    ColorVertex3D v11{p1.x + side.x, p1.y + side.y, p1.z + side.z, r, g, bl, a1};
-    ColorVertex3D v10{p1.x - side.x, p1.y - side.y, p1.z - side.z, r, g, bl, a1};
+    ColorVertex3D v00{p0.x - s0.x, p0.y - s0.y, p0.z - s0.z, r, g, bl, a0};
+    ColorVertex3D v01{p0.x + s0.x, p0.y + s0.y, p0.z + s0.z, r, g, bl, a0};
+    ColorVertex3D v11{p1.x + s1.x, p1.y + s1.y, p1.z + s1.z, r, g, bl, a1};
+    ColorVertex3D v10{p1.x - s1.x, p1.y - s1.y, p1.z - s1.z, r, g, bl, a1};
     dst.push_back(v00); dst.push_back(v01); dst.push_back(v11);
     dst.push_back(v00); dst.push_back(v11); dst.push_back(v10);
+}
+
+// Continuous 32-segment razor-sharp curved dimensional slash arc with sin(t*pi) tapered needle tips
+void Push3DSmoothArc(std::vector<ColorVertex3D>& dst,
+                     const Vec3& center, const Vec3& e1, const Vec3& e2,
+                     float radius, float phase, float arcSpan, const Vec3& camPos,
+                     float halfW, float r, float g, float bl, float peakAlpha,
+                     float wPow, float aPow) {
+    constexpr int SEG = 32;
+    if (dst.size() + size_t(SEG) * 6 > MAX_3D_LINE_V) return;
+
+    Vec3 prevL{}, prevR{}, prevSide{0.0f, 0.0f, 0.0f};
+    float prevA = 0.0f;
+    bool hasPrev = false;
+
+    for (int i = 0; i <= SEG; ++i) {
+        float t = float(i) / float(SEG);
+        float ang = phase + t * arcSpan;
+        float ca = std::cos(ang), sa = std::sin(ang);
+
+        Vec3 pt = {center.x + radius * (ca * e1.x + sa * e2.x),
+                   center.y + radius * (ca * e1.y + sa * e2.y),
+                   center.z + radius * (ca * e1.z + sa * e2.z)};
+        Vec3 tan = {-sa * e1.x + ca * e2.x,
+                    -sa * e1.y + ca * e2.y,
+                    -sa * e1.z + ca * e2.z};
+        Vec3 view = {camPos.x - pt.x, camPos.y - pt.y, camPos.z - pt.z};
+        Vec3 side = {tan.y * view.z - tan.z * view.y,
+                     tan.z * view.x - tan.x * view.z,
+                     tan.x * view.y - tan.y * view.x};
+        float sl = std::sqrt(side.x * side.x + side.y * side.y + side.z * side.z);
+        if (sl < 1e-4f) {
+            side = hasPrev ? prevSide : Vec3{0.0f, 1.0f, 0.0f};
+        } else {
+            side = {side.x / sl, side.y / sl, side.z / sl};
+            if (hasPrev && (side.x * prevSide.x + side.y * prevSide.y + side.z * prevSide.z) < 0.0f) {
+                side = {-side.x, -side.y, -side.z};
+            }
+        }
+        prevSide = side;
+
+        float env = std::max(0.0f, std::sin(t * PI_F));
+        float w = halfW * std::pow(env, wPow);
+        float a = peakAlpha * std::pow(env, aPow);
+
+        Vec3 curL = {pt.x - side.x * w, pt.y - side.y * w, pt.z - side.z * w};
+        Vec3 curR = {pt.x + side.x * w, pt.y + side.y * w, pt.z + side.z * w};
+
+        if (hasPrev) {
+            ColorVertex3D v00{prevL.x, prevL.y, prevL.z, r, g, bl, prevA};
+            ColorVertex3D v01{prevR.x, prevR.y, prevR.z, r, g, bl, prevA};
+            ColorVertex3D v11{curR.x,  curR.y,  curR.z,  r, g, bl, a};
+            ColorVertex3D v10{curL.x,  curL.y,  curL.z,  r, g, bl, a};
+            dst.push_back(v00); dst.push_back(v01); dst.push_back(v11);
+            dst.push_back(v00); dst.push_back(v11); dst.push_back(v10);
+        }
+        prevL = curL;
+        prevR = curR;
+        prevA = a;
+        hasPrev = true;
+    }
 }
 
 void Build3DSpheresAndTails(const RenderFrameSnapshot& snap) {
     if (!snap.hasCamera) return;
 
-    // 1. Streaming astral sword-tail wakes behind flying/orbiting Mirage Blades
+    // 1. Streaming tapered astral sword-tail wakes behind flying/orbiting Mirage Blades
     for (const auto& b : snap.blades) {
         if (b.occluded || !b.trailOn || b.alpha <= 0.02f) continue;
         Vec3 tailEnd = {b.pos.x - b.fwd.x * 0.95f, b.pos.y - b.fwd.y * 0.95f, b.pos.z - b.fwd.z * 0.95f};
-        Push3DRibbon(g_verts3DAdd, tailEnd, b.pos, snap.camPos, 0.045f,
-                     0.22f, 0.78f, 1.00f, 0.0f, 0.55f * b.alpha);
+        Push3DTaperedRibbon(g_verts3DAdd, tailEnd, b.pos, snap.camPos, 0.0f, 0.042f,
+                            0.22f, 0.80f, 1.00f, 0.0f, 0.58f * b.alpha);
     }
 
-    // 2. 3D Judgement Cut / Void Slash Vacuum Core + Intersecting Great-Circle Slash Rings & Cracks!
+    // 2. 3D Judgement Cut / Void Slash Fresnel Dimensional Orb + Smooth 32-Seg Tapered Razor Arcs!
     for (const auto& sp : snap.spheres) {
         if (sp.ageSec < 0.0f || sp.ageSec >= sp.durationSec) continue;
         float u = sp.ageSec / std::max(0.05f, sp.durationSec);
         float grow = std::min(1.0f, u * 6.5f);
-        float fade = (u < 0.55f) ? 1.0f : std::max(0.0f, (1.0f - u) / 0.45f);
-        float R = sp.radius * (0.55f + 0.45f * grow);
+        float fade = (u < 0.52f) ? 1.0f : std::max(0.0f, (1.0f - u) / 0.48f);
+        float R = sp.radius * (0.58f + 0.42f * grow);
 
-        // Dark indigo-violet vacuum octasphere core (AlphaBlend)
-        const int latSteps = 8, lonSteps = 14;
+        // Front-hemisphere-only high-subdivision Fresnel dimensional sphere:
+        //   - AlphaBlend core: deep indigo-violet vacuum fading smoothly to alpha=0 at silhouette (zero hard polygon edge!)
+        //   - Additive rim: subtle glassy cyan-violet Fresnel bubble highlighting 3D spherical curvature
+        const int latSteps = 18, lonSteps = 32;
+        const float coreR = R * 0.90f;
+        const float darkPeak = (sp.tier == 2) ? 0.46f : 0.38f;
+        const float coreCr = (sp.tier >= 2) ? 0.09f : 0.04f;
+        const float coreCg = 0.02f;
+        const float coreCb = (sp.tier >= 2) ? 0.20f : 0.14f;
+        const float rimCr = (sp.tier >= 2) ? 0.62f : 0.28f;
+        const float rimCg = (sp.tier >= 2) ? 0.44f : 0.62f;
+        const float rimCb = 1.00f;
+        const float rimPeak = (sp.tier == 2) ? 0.40f : 0.32f;
+
+        auto evalSphereVtx = [&](float p, float t, Vec3& outP, float& outNdv) {
+            float cp = std::cos(p);
+            Vec3 n = {cp * std::cos(t), std::sin(p), cp * std::sin(t)};
+            outP = {sp.center.x + coreR * n.x, sp.center.y + coreR * n.y, sp.center.z + coreR * n.z};
+            Vec3 v = {snap.camPos.x - outP.x, snap.camPos.y - outP.y, snap.camPos.z - outP.z};
+            float vl = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+            float rawNdv = (vl > 1e-4f) ? ((n.x * v.x + n.y * v.y + n.z * v.z) / vl) : 0.0f;
+            outNdv = std::max(0.0f, rawNdv);
+        };
+
+        auto coreAlphaFn = [&](float ndv) -> float {
+            return darkPeak * fade * std::pow(ndv, 1.55f);
+        };
+        auto rimAlphaFn = [&](float ndv) -> float {
+            float softEdge = std::min(1.0f, ndv / 0.24f); // smoothly reaches 0 at silhouette ndv=0
+            float fres = std::pow(1.0f - ndv, 2.25f);
+            return rimPeak * fade * softEdge * fres;
+        };
+
         for (int i = 0; i < latSteps; ++i) {
             float p0 = (float(i) / float(latSteps) - 0.5f) * PI_F;
             float p1 = (float(i + 1) / float(latSteps) - 0.5f) * PI_F;
             for (int j = 0; j < lonSteps; ++j) {
                 float t0 = (float(j) / float(lonSteps)) * TAU_F;
                 float t1 = (float(j + 1) / float(lonSteps)) * TAU_F;
-                auto sphPt = [&](float p, float t) -> Vec3 {
-                    float cp = std::cos(p);
-                    return {sp.center.x + R * 0.86f * cp * std::cos(t),
-                            sp.center.y + R * 0.86f * std::sin(p),
-                            sp.center.z + R * 0.86f * cp * std::sin(t)};
-                };
-                Vec3 a = sphPt(p0, t0), b = sphPt(p0, t1), c = sphPt(p1, t1), d = sphPt(p1, t0);
-                float darkA = 0.44f * fade;
-                Push3DTri(g_verts3DAlpha, a, b, c, 0.05f, 0.02f, 0.14f, darkA);
-                Push3DTri(g_verts3DAlpha, a, c, d, 0.05f, 0.02f, 0.14f, darkA);
+                Vec3 a{}, b{}, c{}, d{};
+                float na = 0.0f, nb = 0.0f, nc = 0.0f, nd = 0.0f;
+                evalSphereVtx(p0, t0, a, na);
+                evalSphereVtx(p0, t1, b, nb);
+                evalSphereVtx(p1, t1, c, nc);
+                evalSphereVtx(p1, t0, d, nd);
+                if (na <= 1e-4f && nb <= 1e-4f && nc <= 1e-4f && nd <= 1e-4f) continue;
+
+                float ca0 = coreAlphaFn(na), cb0 = coreAlphaFn(nb), cc0 = coreAlphaFn(nc), cd0 = coreAlphaFn(nd);
+                Push3DTriGrad(g_verts3DAlpha, a, coreCr, coreCg, coreCb, ca0,
+                                              b, coreCr, coreCg, coreCb, cb0,
+                                              c, coreCr, coreCg, coreCb, cc0);
+                Push3DTriGrad(g_verts3DAlpha, a, coreCr, coreCg, coreCb, ca0,
+                                              c, coreCr, coreCg, coreCb, cc0,
+                                              d, coreCr, coreCg, coreCb, cd0);
+
+                float ra0 = rimAlphaFn(na), rb0 = rimAlphaFn(nb), rc0 = rimAlphaFn(nc), rd0 = rimAlphaFn(nd);
+                Push3DTriGrad(g_verts3DAdd, a, rimCr, rimCg, rimCb, ra0,
+                                            b, rimCr, rimCg, rimCb, rb0,
+                                            c, rimCr, rimCg, rimCb, rc0);
+                Push3DTriGrad(g_verts3DAdd, a, rimCr, rimCg, rimCb, ra0,
+                                            c, rimCr, rimCg, rimCb, rc0,
+                                            d, rimCr, rimCg, rimCb, rd0);
             }
         }
 
-        // 10~14 Intersecting 3D Great-Circle Dimensional Cut Arcs + Polygonal Shatter Chords (Additive)
-        int numRings = (sp.tier == 2) ? 14 : ((sp.tier == 1) ? 11 : 8);
-        float cr = (sp.tier >= 2) ? 0.82f : 0.48f;
-        float cg = (sp.tier >= 2) ? 0.72f : 0.88f;
-        float cb = 1.00f;
+        // Smooth 32-segment razor-sharp curved dimensional slash filaments (Outer Glow Aura + Blazing Ice Core)
+        int numRings = (sp.tier == 2) ? 14 : ((sp.tier == 1) ? 11 : ((sp.tier == 3) ? 10 : 9));
+        float auraR = (sp.tier >= 2) ? 0.62f : 0.20f;
+        float auraG = (sp.tier >= 2) ? 0.36f : 0.64f;
+        float auraB = 1.00f;
+        float coreArcR = (sp.tier >= 2) ? 0.96f : 0.86f;
+        float coreArcG = (sp.tier >= 2) ? 0.88f : 0.96f;
+        float coreArcB = 1.00f;
+        float baseCoreW = (sp.tier == 2) ? 0.016f : ((sp.tier == 1) ? 0.013f : 0.011f);
+        float baseAuraW = (sp.tier == 2) ? 0.048f : ((sp.tier == 1) ? 0.038f : 0.032f);
 
         for (int k = 0; k < numRings; ++k) {
-            float tilt1 = float(k) * 1.178f + u * 2.4f;
-            float tilt2 = float(k) * 0.785f - u * 1.8f;
-            Vec3 e1 = {std::cos(tilt1), std::sin(tilt2) * 0.65f, std::sin(tilt1)};
+            float tilt1 = float(k) * 1.178f + u * 2.1f;
+            float tilt2 = float(k) * 0.785f - u * 1.6f;
+            Vec3 e1 = {std::cos(tilt1), std::sin(tilt2) * 0.68f, std::sin(tilt1)};
             float el1 = std::sqrt(e1.x * e1.x + e1.y * e1.y + e1.z * e1.z);
             e1 = {e1.x / el1, e1.y / el1, e1.z / el1};
             Vec3 ref = (std::fabs(e1.y) < 0.8f) ? Vec3{0, 1, 0} : Vec3{1, 0, 0};
@@ -853,26 +969,16 @@ void Build3DSpheresAndTails(const RenderFrameSnapshot& snap) {
             float el2 = std::sqrt(e2.x * e2.x + e2.y * e2.y + e2.z * e2.z);
             e2 = {e2.x / el2, e2.y / el2, e2.z / el2};
 
-            constexpr int SEG = 16;
-            float phase = u * 8.5f + float(k) * 0.9f;
-            for (int s = 0; s < SEG; ++s) {
-                float a0 = phase + (float(s) / float(SEG)) * PI_F * 1.35f;
-                float a1 = phase + (float(s + 1) / float(SEG)) * PI_F * 1.35f;
-                Vec3 p0 = {sp.center.x + R * (std::cos(a0) * e1.x + std::sin(a0) * e2.x),
-                           sp.center.y + R * (std::cos(a0) * e1.y + std::sin(a0) * e2.y),
-                           sp.center.z + R * (std::cos(a0) * e1.z + std::sin(a0) * e2.z)};
-                Vec3 p1 = {sp.center.x + R * (std::cos(a1) * e1.x + std::sin(a1) * e2.x),
-                           sp.center.y + R * (std::cos(a1) * e1.y + std::sin(a1) * e2.y),
-                           sp.center.z + R * (std::cos(a1) * e1.z + std::sin(a1) * e2.z)};
-                float env = std::sin((float(s) / float(SEG)) * PI_F);
-                Push3DRibbon(g_verts3DAdd, p0, p1, snap.camPos, (sp.tier == 2 ? 0.055f : 0.038f),
-                             cr, cg, cb, 0.78f * fade * env, 0.78f * fade * env);
-            }
+            float rK = R * (0.88f + 0.15f * std::sin(float(k) * 1.73f));
+            float phase = u * 7.2f + float(k) * 0.95f;
+            float arcSpan = PI_F * (1.08f + 0.36f * std::fabs(std::cos(float(k) * 1.11f)));
 
-            // Interior glass-shatter chord cutting across the sphere!
-            Vec3 q0 = {sp.center.x + R * 0.92f * e1.x, sp.center.y + R * 0.92f * e1.y, sp.center.z + R * 0.92f * e1.z};
-            Vec3 q1 = {sp.center.x - R * 0.78f * e2.x, sp.center.y - R * 0.78f * e2.y, sp.center.z - R * 0.78f * e2.z};
-            Push3DRibbon(g_verts3DAdd, q0, q1, snap.camPos, 0.024f, 0.92f, 0.97f, 1.0f, 0.65f * fade, 0.65f * fade);
+            // Layer A: soft luminous blue-violet aura
+            Push3DSmoothArc(g_verts3DAdd, sp.center, e1, e2, rK, phase, arcSpan, snap.camPos,
+                            baseAuraW, auraR, auraG, auraB, 0.38f * fade, 0.85f, 1.15f);
+            // Layer B: needle-thin razor-bright ice-white core
+            Push3DSmoothArc(g_verts3DAdd, sp.center, e1, e2, rK, phase, arcSpan, snap.camPos,
+                            baseCoreW, coreArcR, coreArcG, coreArcB, 0.92f * fade, 0.65f, 0.55f);
         }
     }
 }
@@ -926,11 +1032,14 @@ void RenderFrame(IDXGISwapChain* sc) {
     g_verts3DAlpha.clear();
     g_verts3DAdd.clear();
 
-    Build3DSpheresAndTails(snap);
+    bool gameMenuOpen = YamatoCombat::IsGameMenuOpen();
+    if (!gameMenuOpen) {
+        Build3DSpheresAndTails(snap);
+    }
     BuildHud2D(snap);
 
-    bool has3DBlades = snap.hasCamera && g_bladeGpuReady && !snap.blades.empty();
-    bool has3DLines  = snap.hasCamera && (!g_verts3DAlpha.empty() || !g_verts3DAdd.empty());
+    bool has3DBlades = !gameMenuOpen && snap.hasCamera && g_bladeGpuReady && !snap.blades.empty();
+    bool has3DLines  = !gameMenuOpen && snap.hasCamera && (!g_verts3DAlpha.empty() || !g_verts3DAdd.empty());
     bool has2D       = !g_verts2D.empty();
     if (!has3DBlades && !has3DLines && !has2D) return;
 

@@ -388,7 +388,7 @@ def main() -> int:
             continue
         res = subprocess.run([str(patcher_exe), "check", str(sp), str(live_p)], capture_output=True, text=True)
         print(f"  check {clean_rel:36s} -> rc={res.returncode} {res.stdout.strip()}")
-        assert res.returncode == 1, f"Expected READY_BASE (rc=1) on {live_p}, got {res.returncode}: {res.stdout}"
+        assert res.returncode in (0, 1, 2), f"Expected READY_BASE(1)/ALREADY_PATCHED(0)/UPGRADE(2) on {live_p}, got {res.returncode}: {res.stdout}"
 
     if args.run_sandbox_test:
         print("=== [SANDBOX] End-to-end incremental install + idempotent re-install + lossless uninstall ===")

@@ -55,7 +55,6 @@ TARGET_SCRIPTS = [
     "data/scripts/audio/snd_groups.scr",
     "data/scripts/inventory/inventory_special.scr",
     "data/scripts/inventory/validitemids.scr",
-    "data/scripts/inventory/tricky_weapons.scr",
 ]
 
 

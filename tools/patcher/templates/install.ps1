@@ -505,15 +505,7 @@ if (Test-Path -LiteralPath $dlmmIni) {
             }
             $pakEntries["data/scripts/inventory/validitemids.scr"] = $latin1.GetBytes($t)
 
-            # 8) tricky_weapons.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/inventory/tricky_weapons.scr"))
-            if ($t -notmatch 'Item\("DMC5_Yamato"\)') {
-                $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-                $lb = $t.LastIndexOf("}")
-                $ins = "$eol`tItem(`"DMC5_Yamato`")$eol`t{$eol`t`tTrick(`"Hold`")$eol`t`t{$eol`t`t`tForcePostHitFx(`"dmc5_yamato_idle_aura_seq.fx`");$eol`t`t}$eol`t}$eol"
-                $t = $t.Substring(0, $lb) + $ins + $t.Substring($lb)
-            }
-            $pakEntries["data/scripts/inventory/tricky_weapons.scr"] = $latin1.GetBytes($t)
+            # Note: tricky_weapons.scr intentionally omitted (no idle aura ForcePostHitFx spam; preserves MGRR/vanilla intact)
 
             # Stage generated PAKs in $workDir first, then copy to $modSubDir via signed PowerShell
             $stageMainPak = Join-Path $workDir "DMC5_Yamato.pak"

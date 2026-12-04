@@ -13,6 +13,7 @@ void CopyRenderSnapshot(RenderFrameSnapshot& outSnap);
 // Optional helper actions for F9 tuning menu
 void RefillDevilTriggerFull();
 void ResetResonanceDamage();
+bool IsGameMenuOpen();
 bool IsInAnyGameMenu();
 
 } // namespace YamatoCombat

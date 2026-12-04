@@ -185,49 +185,47 @@ def build_yamato_fx_maps() -> Dict[str, Tuple[Image.Image, int, bool]]:
     r = np.sqrt(nx * nx + ny * ny)
     ang = np.arctan2(ny, nx)  # -pi .. pi
 
-    # Sweep crescent across upper-half arc (-0.82*pi .. -0.18*pi, centered at -0.5*pi top)
+    # Sweep crescent across upper-half arc (-0.84*pi .. -0.16*pi, centered at -0.5*pi top)
     ang_dist = np.abs(ang + 0.5 * math.pi)
-    ang_env = np.clip(1.0 - (ang_dist / (0.44 * math.pi)) ** 1.8, 0.0, 1.0)
-    # Razor outer rim at r = 0.80, trailing brushed wake inward to r = 0.42
-    outer_rim = np.exp(-((r - 0.80) / 0.022) ** 2)
-    inner_wake = np.exp(-((r - 0.70) / 0.11) ** 2) * np.clip((0.81 - r) / 0.12, 0.0, 1.0)
-    # Fine high-frequency angular speed streaks (dimensional cut striations)
-    streaks = 0.65 + 0.35 * np.sin(ang * 46.0 + r * 18.0) ** 2
-    arc_val = (outer_rim * 1.15 + inner_wake * 0.58 * streaks) * ang_env
+    ang_env = np.clip(1.0 - (ang_dist / (0.44 * math.pi)) ** 1.7, 0.0, 1.0)
+    # Razor outer rim at r = 0.80, sleek brushed tangential energy wake inward to r = 0.46 (no zebra comb teeth!)
+    outer_rim = np.exp(-((r - 0.80) / 0.020) ** 2)
+    inner_wake = np.exp(-((r - 0.68) / 0.12) ** 2) * np.clip((0.81 - r) / 0.08, 0.0, 1.0)
+    brushed = 0.82 + 0.18 * np.sin(r * 42.0 + ang * 3.0) ** 2
+    arc_val = (outer_rim * 1.18 + inner_wake * 0.52 * brushed) * ang_env
     arc_val = _zero_border_guard(np.clip(arc_val, 0.0, 1.0), pad=16, zero_px=6)
     arc_val = np.where(arc_val < (3.0 / 255.0), 0.0, arc_val)
 
     arc_u8 = np.full((S, S, 4), 255, dtype=np.uint8)
     arc_u8[:, :, :3] = np.round(arc_val * 255.0).astype(np.uint8)[:, :, None]
 
-    # 2. dmc5_fx_space_crack (512x512 Additive): sharp shattered-space polygonal rift lines for JC/JJC!
-    rng = np.random.RandomState(20261201)
+    # 2. dmc5_fx_space_crack (512x512 Additive): sleek organic curved DMC5 dimensional rift wisps (ZERO wireframe polygon web!)
     crack = np.zeros((S, S), dtype=np.float32)
-    # Deterministic sharp glass fracture segments radiating & intersecting inside r < 0.82
-    pts = []
-    for k in range(18):
-        a0 = (k / 18.0) * 2.0 * math.pi + rng.uniform(-0.12, 0.12)
-        rad = rng.uniform(0.28, 0.78)
-        pts.append((S * (0.5 + 0.5 * rad * math.cos(a0)), S * (0.5 + 0.5 * rad * math.sin(a0))))
-    # Draw crisp glowing segments between chord pairs + center star
-    segments = []
-    for k in range(len(pts)):
-        segments.append(((S * 0.5, S * 0.5), pts[k], 1.6 if k % 3 == 0 else 1.0))
-        segments.append((pts[k], pts[(k + 5) % len(pts)], 1.3))
-        segments.append((pts[k], pts[(k + 2) % len(pts)], 0.9))
+    # 5 tapered curved slash arcs slicing across the sphere at varied radii/angles + soft central astral distortion glow
+    arc_defs = [
+        (0.08, -0.10, 0.56, -0.35, 1.05, 0.016, 1.00),
+        (-0.12, 0.06, 0.52, 1.25, 2.55, 0.015, 0.92),
+        (0.05, 0.14, 0.48, -2.50, -1.15, 0.014, 0.88),
+        (-0.06, -0.04, 0.36, 0.35, 1.95, 0.013, 0.80),
+        (0.02, 0.04, 0.64, -1.85, -0.55, 0.014, 0.85),
+    ]
+    for cx0, cy0, rad0, a_start, a_end, thick, gain in arc_defs:
+        dx = nx - cx0
+        dy = ny - cy0
+        rr = np.sqrt(dx * dx + dy * dy)
+        aa = np.arctan2(dy, dx)
+        a_mid = 0.5 * (a_start + a_end)
+        a_half = 0.5 * abs(a_end - a_start)
+        da = np.abs(np.arctan2(np.sin(aa - a_mid), np.cos(aa - a_mid)))
+        taper = np.clip(1.0 - (da / max(0.05, a_half)) ** 1.6, 0.0, 1.0)
+        core_l = np.exp(-((rr - rad0) / thick) ** 2)
+        halo_l = 0.32 * np.exp(-((rr - rad0) / (thick * 4.0)) ** 2)
+        crack = np.maximum(crack, (core_l + halo_l) * taper * gain)
 
-    for (x1, y1), (x2, y2), width_px in segments:
-        vx, vy = x2 - x1, y2 - y1
-        ln2 = max(1.0, vx * vx + vy * vy)
-        t = np.clip(((xx - x1) * vx + (yy - y1) * vy) / ln2, 0.0, 1.0)
-        px = x1 + t * vx
-        py = y1 + t * vy
-        dist = np.sqrt((xx - px) ** 2 + (yy - py) ** 2)
-        line_i = np.exp(-((dist / width_px) ** 2)) + 0.35 * np.exp(-((dist / (width_px * 3.2)) ** 2))
-        crack = np.maximum(crack, line_i)
-
-    radial_fade = np.clip(1.0 - (r / 0.86) ** 3.0, 0.0, 1.0)
-    crack = _zero_border_guard(np.clip(crack * radial_fade, 0.0, 1.0), pad=18, zero_px=6)
+    # Subtle radial spatial shimmer glow at rift core
+    center_glow = 0.24 * np.exp(-((r / 0.28) ** 2))
+    radial_fade = np.clip(1.0 - (r / 0.86) ** 2.6, 0.0, 1.0)
+    crack = _zero_border_guard(np.clip((crack + center_glow) * radial_fade, 0.0, 1.0), pad=18, zero_px=6)
     crack = np.where(crack < (3.0 / 255.0), 0.0, crack)
     crack_u8 = np.full((S, S, 4), 255, dtype=np.uint8)
     crack_u8[:, :, :3] = np.round(crack * 255.0).astype(np.uint8)[:, :, None]

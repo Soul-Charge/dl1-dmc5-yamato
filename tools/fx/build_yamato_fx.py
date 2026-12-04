@@ -281,42 +281,31 @@ def build_all_yamato_fx() -> List[FxRecord]:
     for tag, rx, ry, rz0, rz1 in slash_configs:
         s_sun = f"dmc5_yamato_slash_{tag}_sun_std"
         s_glow = f"dmc5_yamato_slash_{tag}_glow_std"
-        s_crack = f"dmc5_yamato_slash_{tag}_crack_std"
-        sc_keys = [(0.0, 1.18, 1.18, 1.0), (0.055, 1.52, 1.52, 1.0), (0.175, 1.66, 1.66, 1.0)]
-        rt_keys = [(0.0, rx, ry, rz0), (0.065, rx, ry, (rz0 + rz1) * 0.5), (0.175, rx, ry, rz1)]
-        ps_keys = [(0.0, 0.0, 0.0, 0.0), (0.175, -0.08, 0.0, -0.05)]
+        # Clean 1P DMC5 katana crescent arc (NO wireframe crack plane on regular swings!)
+        sc_keys = [(0.0, 0.78, 0.78, 1.0), (0.055, 1.04, 1.04, 1.0), (0.165, 1.14, 1.14, 1.0)]
+        rt_keys = [(0.0, rx, ry, rz0), (0.060, rx, ry, (rz0 + rz1) * 0.5), (0.165, rx, ry, rz1)]
+        ps_keys = [(0.0, 0.0, 0.0, 0.0), (0.165, -0.05, 0.0, -0.03)]
 
         recs.append(
             make_standard_plane(
                 s_sun,
                 "dmc5_fx_yamato_arc_sun.mat",
-                0.175,
+                0.165,
                 sc_keys,
                 rt_keys,
                 ps_keys,
-                [(0.0, c_ice_white, 0.0), (0.014, c_azure, 0.66), (0.110, c_cobalt, 0.42), (0.175, c_deep_violet, 0.0)],
+                [(0.0, c_ice_white, 0.0), (0.014, c_azure, 0.62), (0.100, c_cobalt, 0.36), (0.165, c_deep_violet, 0.0)],
             )
         )
         recs.append(
             make_standard_plane(
                 s_glow,
                 "dmc5_fx_yamato_arc.mat",
-                0.170,
-                sc_keys[:-1] + [(0.170, 1.66, 1.66, 1.0)],
-                [(0.0, rx, ry + 3.0, rz0), (0.170, rx, ry + 3.0, rz1)],
-                ps_keys[:-1] + [(0.170, -0.08, 0.0, -0.05)],
-                [(0.0, c_ice_white, 0.0), (0.014, c_ice_white, 0.44), (0.105, c_azure, 0.28), (0.170, c_violet, 0.0)],
-            )
-        )
-        recs.append(
-            make_standard_plane(
-                s_crack,
-                "dmc5_fx_space_crack.mat",
-                0.150,
-                [(0.0, 0.95, 0.95, 1.0), (0.150, 1.38, 1.38, 1.0)],
-                [(0.0, rx, ry - 4.0, rz0 + 8.0), (0.150, rx, ry - 4.0, rz1 + 12.0)],
-                [(0.0, 0.0, 0.0, 0.0)],
-                [(0.0, c_violet, 0.0), (0.015, c_ice_white, 0.34), (0.150, c_violet, 0.0)],
+                0.160,
+                sc_keys[:-1] + [(0.160, 1.14, 1.14, 1.0)],
+                [(0.0, rx, ry + 3.0, rz0), (0.160, rx, ry + 3.0, rz1)],
+                ps_keys[:-1] + [(0.160, -0.05, 0.0, -0.03)],
+                [(0.0, c_ice_white, 0.0), (0.014, c_ice_white, 0.40), (0.095, c_azure, 0.24), (0.160, c_violet, 0.0)],
             )
         )
         recs.append(
@@ -325,10 +314,9 @@ def build_all_yamato_fx() -> List[FxRecord]:
                 [
                     {"delay": 0.0, "kind": "standard", "standard": s_sun},
                     {"delay": 0.0, "kind": "standard", "standard": s_glow},
-                    {"delay": 0.008, "kind": "standard", "standard": s_crack},
                 ],
                 pos_xyz=(0.0, 0.0, 0.0),
-                lifetime=0.21,
+                lifetime=0.19,
                 repeat=1,
             )
         )
