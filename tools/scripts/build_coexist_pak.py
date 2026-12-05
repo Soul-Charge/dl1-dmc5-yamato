@@ -63,18 +63,13 @@ def detect_eol(text: str) -> str:
 
 
 def inject_default_player_setup(text: str) -> str:
-    if 'Craftplan_DMC5_Yamato"' in text:
-        return text
-    eol = detect_eol(text)
-    m = re.search(r"(sub\s+Items_Common\s*\(\s*\)\s*\{)", text)
-    if not m:
-        raise ValueError("default_player_setup.scr: could not find 'sub Items_Common(){'")
-    ins = (
-        f"{eol}\tItem(\"Craftplan_DMC5_Yamato\", 1);"
-        f"{eol}\tItem(\"Craftplan_DMC5_Yamato_Resonance\", 1);"
+    # Blueprints retired: never auto-grant Yamato craftplans; strip any legacy lines if present in overlay
+    return re.sub(
+        r'^[ \t]*Item\("Craftplan_DMC5_Yamato(?:_Resonance)?",\s*\d+\);\r?\n?',
+        "",
+        text,
+        flags=re.MULTILINE,
     )
-    pos = m.end()
-    return text[:pos] + ins + text[pos:]
 
 
 def inject_restclient(text: str) -> str:

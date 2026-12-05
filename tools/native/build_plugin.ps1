@@ -10,6 +10,7 @@ $srcs = @(
     (Join-Path $here "config.cpp"),
     (Join-Path $here "yamato_combat.cpp"),
     (Join-Path $here "yamato_renderer.cpp"),
+    (Join-Path $here "yamato_shrine.cpp"),
     (Join-Path $here "msacm32.def")
 )
 

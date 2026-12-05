@@ -266,6 +266,17 @@ def get_yamato_material_specs() -> List[MaterialSpec]:
                 },
             )
         )
+    # Shrine prop material: Vergil's iconic weathered white plastic chair (dielectric 2-tex PBR)
+    specs.append(
+        MaterialSpec(
+            new_name="dmc5_plastic_chair.mat",
+            template_name="chair_rattan_a.mat",
+            tex_map={
+                "chair_rattan_a.dds": "dmc5_plastic_chair_dif.dds",
+                "chair_rattan_a_nrm.dds": "dmc5_plastic_chair_nrm.dds",
+            },
+        )
+    )
     # FX materials (Additive + Daylight _sun auto-exposure + AlphaBlend void core)
     specs.extend(
         [

@@ -201,10 +201,17 @@ def build_anims_spec(vanilla_anims_rpack: Path, anims_build_dir: Path) -> bytes:
             anim_raw += build_one_anim_merge_entry(lname, o_d0, o_d1, n_d0, n_d1)
 
     z_anim = zlib.compress(bytes(anim_raw), 9)
+    anm2_files = sorted(anims_build_dir.glob("m_fpp_dmc5_yamato_*.anm2"))
     out = bytearray()
     out += struct.pack("<B", 0)  # has_fx=0
     out += struct.pack("<BII", 1, len(anim_raw), len(z_anim)) + z_anim
-    out += struct.pack("<I", 0)  # added_logicals=0
+    out += struct.pack("<I", len(anm2_files))
+    for af in anm2_files:
+        raw_anm = af.read_bytes()
+        z_anm = zlib.compress(raw_anm, 9)
+        out += pack_u16_ascii(af.stem)
+        out += struct.pack("<II", 0x1400001, 1)
+        out += struct.pack("<BBII", 64, 0, len(raw_anm), len(z_anm)) + z_anm
     return wrap_single_ymtp(1, bytes(out))
 
 
@@ -295,22 +302,26 @@ def main() -> int:
     single_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== [1/3] Building 8 single YMTP v2 dynamic container specs ===")
-    # 1. common_meshes_PC.rpack
+    # 1. common_meshes_PC.rpack (Yamato world mesh + Tower rooftop shrine chair & sheathed Yamato)
     p_cm = single_dir / "common_meshes_PC.rpack.ymtp"
     p_cm.write_bytes(
         build_added_logicals_spec(
             [
                 ("dmc5_yamato", 0x01100005, load_mesh_5parts(build_dir / "msh" / "low", "dmc5_yamato")),
+                ("dmc5_plastic_chair", 0x01100005, load_mesh_5parts(build_dir / "msh" / "shrine", "dmc5_plastic_chair")),
+                ("dmc5_yamato_sheathed", 0x01100005, load_mesh_5parts(build_dir / "msh" / "shrine", "dmc5_yamato_sheathed")),
             ]
         )
     )
 
-    # 2. weapons_PC.rpack (1P HQ mesh + 4 Yamato textures + 3 FX textures)
+    # 2. weapons_PC.rpack (1P HQ mesh + 4 Yamato textures + 2 shrine chair textures + 3 FX textures)
     wp_tex_names = [
         "dmc5_yamato_dif",
         "dmc5_yamato_nrm",
         "dmc5_yamato_spc",
         "dmc5_yamato_ems",
+        "dmc5_plastic_chair_dif",
+        "dmc5_plastic_chair_nrm",
         "dmc5_fx_yamato_arc",
         "dmc5_fx_space_crack",
         "dmc5_fx_void_core",
@@ -415,7 +426,8 @@ def main() -> int:
         for rel, _ in fast_targets:
             if rel.startswith("?"):
                 continue
-            src = game_root / rel
+            pre_bk = game_root / f"{rel}.backup-pre-yamato"
+            src = pre_bk if pre_bk.is_file() else (game_root / rel)
             dst = sb / rel
             shutil.copy2(src, dst)
             orig_hashes[rel] = sha256_file(dst)
@@ -427,6 +439,8 @@ def main() -> int:
         with rpack.Rpack(str(sb / r"DW\Data\common_meshes_PC.rpack")) as rp:
             assert rp.find_logical("mgr_hf_murasama") is not None, "MGRR Murasama lost!"
             assert rp.find_logical("dmc5_yamato") is not None, "DMC5 Yamato missing!"
+            assert rp.find_logical("dmc5_plastic_chair") is not None, "DMC5 Plastic Chair missing!"
+            assert rp.find_logical("dmc5_yamato_sheathed") is not None, "DMC5 Sheathed Yamato missing!"
         with rpack.Rpack(str(sb / r"DW\Data\common_anims_PC.rpack")) as rp:
             li = rp.find_logical("anims_player")
             d0, d1 = rp.logical_parts(li)

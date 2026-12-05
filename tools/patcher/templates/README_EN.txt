@@ -1,5 +1,5 @@
 ========================================================================
-  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.1.0)
+  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.2.0)
 ========================================================================
 
 [1. One-Click Installation & Lossless Coexistence]
@@ -12,10 +12,12 @@
      Yamato while leaving all your other mods untouched!
 4. Play in Single-Player / Offline mode with VAC Secure Game & Be the Zombie disabled.
 
-[2. How to Obtain Yamato In-Game]
-Open Inventory [I] -> [Blueprints] (unlocked automatically):
-  - [Yamato]: Craft directly from common materials (unbreakable, zero stamina cost, no wall bounce).
-  - [Yamato - Demonic Resonance]: Imprint base damage from any melee weapon (up to 1.60x rarity bonus).
+[2. How to Obtain & Save Compatibility]
+- Tower Rooftop Shrine: Visit the Slums Tower Rooftop overlooking the mountains and yellow crane to find Vergil's
+  white plastic chair with the sheathed Yamato leaning on its left side. Walk up, look at the sword, and press [F]
+  to claim Yamato (chair/sword placement can be live-tuned anytime via [Shrine] in dmc5_yamato.ini).
+- Legacy Yamato crafting/resonance blueprints have been retired and converted to hidden save-compatibility stubs.
+- Existing saves with Yamato or old blueprint records load cleanly, and the plugin automatically purges legacy blueprint items on entry while preserving any Yamato blade you already own.
 
 [3. Authentic DMC5 PC Controls]
 - LMB (Melee / Judgement Cut):

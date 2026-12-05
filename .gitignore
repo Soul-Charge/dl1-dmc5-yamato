@@ -14,9 +14,10 @@ dist/*.dll
 dist/*.exe
 dist/*.ymtp
 
-# ---- 临时 / 隔离 / 备份 ----
+# ---- 临时 / 隔离 / 备份 / 本地参考录屏 ----
 temp/
 Trash/
+reference/
 *.bak
 *.old
 .backup-*/

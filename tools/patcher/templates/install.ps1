@@ -21,7 +21,7 @@ function Msg([string]$cn, [string]$en) {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host (Msg "  DL1 x DMC5 维吉尔【阎魔刀 & 幻影剑】一键安装程序 (v0.1.0)" "  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Installer (v0.1.0)") -ForegroundColor Cyan
+Write-Host (Msg "  DL1 x DMC5 维吉尔【阎魔刀 & 幻影剑】一键安装程序 (v0.2.0)" "  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Installer (v0.2.0)") -ForegroundColor Cyan
 Write-Host (Msg "  特性: 无损多模组叠注 (.backup-pre-yamato) + DLMM 动态合并共存" "  Features: Lossless Multi-Mod Stacking + Dynamic DLMM VFS Merge") -ForegroundColor Yellow
 Write-Host (Msg "  提示: 安装前建议先双击 Backup_Saves.bat 备份游戏存档" "  Tip: Run Backup_Saves.bat first to back up your saves!") -ForegroundColor Yellow
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -273,6 +273,8 @@ $modSfxDir  = Join-Path $modSubDir "sfx"
 New-Item -ItemType Directory -Force -Path $modSfxDir | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $filesDir "mirage_blade_gpu.bin") -Destination (Join-Path $modSubDir "mirage_blade_gpu.bin") -Force
+Copy-Item -LiteralPath (Join-Path $filesDir "yamato_vfx_gpu.bin") -Destination (Join-Path $modSubDir "yamato_vfx_gpu.bin") -Force
+Copy-Item -LiteralPath (Join-Path $filesDir "scabbard_gpu.bin") -Destination (Join-Path $modSubDir "scabbard_gpu.bin") -Force
 Copy-Item -Path (Join-Path $filesDir "sfx\*.wav") -Destination $modSfxDir -Force
 $wavCount = @(Get-ChildItem -LiteralPath $modSfxDir -Filter "*.wav").Count
 Write-Host (Msg "  [OK] 已部署幻影剑 GPU 网格与 $wavCount 条原版维吉尔音效 -> mods\DMC5_Yamato\" "  [OK] Deployed Mirage Blade GPU mesh & $wavCount Vergil WAVs -> mods\DMC5_Yamato\") -ForegroundColor Green
@@ -445,12 +447,9 @@ if (Test-Path -LiteralPath $dlmmIni) {
             $pakEntries = @{}
             $pakEntries["data/scripts/audio/dmc5_snd_groups.scr"] = [System.IO.File]::ReadAllBytes($sndGrpPath)
 
-            # 1) default_player_setup.scr
+            # 1) default_player_setup.scr (blueprints retired: strip any legacy Yamato craftplan grants)
             $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/default_player_setup.scr"))
-            if ($t -notmatch 'Craftplan_DMC5_Yamato"') {
-                $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-                $t = [regex]::Replace($t, '(sub\s+Items_Common\s*\(\s*\)\s*\{)', ('$1' + $eol + "`tItem(`"Craftplan_DMC5_Yamato`", 1);" + $eol + "`tItem(`"Craftplan_DMC5_Yamato_Resonance`", 1);"), 1)
-            }
+            $t = [regex]::Replace($t, '(?m)^[ \t]*Item\("Craftplan_DMC5_Yamato(?:_Resonance)?",\s*\d+\);\r?\n?', '')
             $pakEntries["data/default_player_setup.scr"] = $latin1.GetBytes($t)
 
             # 2) restclient.scr
@@ -581,7 +580,7 @@ if (Test-Path -LiteralPath $dlmmIni) {
 }
 
 $manifestPath = Join-Path $modSubDir "install_manifest.json"
-$manifestJson = "{`n  `"version`": `"0.1.0`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
+$manifestJson = "{`n  `"version`": `"0.2.0`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
 [System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host ""
@@ -589,14 +588,12 @@ Write-Host "============================================================" -Foreg
 Write-Host (Msg "  安装成功！现在可以启动《消逝的光芒》化身维吉尔了！" "  Installation Complete! Launch Dying Light and unleash Vergil's power!") -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
 if ($isEn) {
-    Write-Host "  [How to Craft Yamato In-Game]" -ForegroundColor Cyan
-    Write-Host "  Press [I] -> [Blueprints] (2 blueprints unlocked automatically):"
-    Write-Host "  1. Yamato                     : Craft directly from Metal Parts / Blades / String / Gauze / Alcohol"
-    Write-Host "  2. Yamato - Demonic Resonance : Imprint damage from any melee weapon (up to 1.60x rarity bonus)"
+    Write-Host "  [Tower Rooftop Shrine & Save Compatibility]" -ForegroundColor Cyan
+    Write-Host "  Find Vergil's white plastic chair on the Slums Tower Rooftop and press [F] to take the sheathed Yamato."
+    Write-Host "  Legacy crafting blueprints have been retired into hidden save-compatibility stubs (zero save crashes)."
 } else {
-    Write-Host "  【游戏内获取阎魔刀】" -ForegroundColor Cyan
-    Write-Host "  进入游戏按 I 打开【蓝图】页面（初始已自动解锁 2 张蓝图）:"
-    Write-Host "  1. 阎魔刀            : 使用金属零件/剃须刀片/细绳/纱布/酒精直接锻造（无限耐久）"
-    Write-Host "  2. 阎魔刀·魔力共鸣   : 消耗任意近战武器继承其面板伤害（按品质享最高 1.60x 加成）"
+    Write-Host "  【获取方式与旧档兼容说明】" -ForegroundColor Cyan
+    Write-Host "  前往贫民窟【塔楼楼顶】即可找到维吉尔的白色塑料椅与左侧斜靠的收鞘阎魔刀，靠近按 [F] 即可入手。"
+    Write-Host "  已停用并清理旧版锻造/共鸣蓝图，改为隐藏旧档兼容桩（旧存档读档零崩溃，进图自动清理残留蓝图）。"
 }
 exit 0

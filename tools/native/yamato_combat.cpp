@@ -3,13 +3,16 @@
 #include "chain_detour.h"
 #include "config.h"
 #include "yamato_renderer.h"
+#include "yamato_shrine.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +48,7 @@ constexpr uintptr_t RVA_GAME_GET_SKILL_MODS    = 0x004298A0; // GetItemSkillMult
 constexpr uintptr_t RVA_GAME_GET_EQUIPPED_ITEM = 0x00BA7BF0; // PlayerDI::GetEquippedItem
 constexpr uintptr_t RVA_GAME_CRAFT_ITEM        = 0x0037BDC0; // CraftItem (7 args!)
 constexpr uintptr_t RVA_GAME_HUD_ENEMY_HP      = 0x005D0740; // CHudEnemyHpItem::Update
+constexpr uintptr_t RVA_GAME_FPP_CAM_UPDATE    = 0x003431D0; // CameraFPPDI::Update (14B prologue, chainable)
 
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP1 = 0x00BB5811;
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP2 = 0x00BB5961;
@@ -67,6 +71,13 @@ using FnLevelGetFXManager   = void*       (__fastcall*)(void* level);
 using FnGetActiveCamera     = void*       (__fastcall*)(void* level);
 using FnGetCombinedMatrix   = const Mtx44*(__fastcall*)(void* cam);
 using FnGetCamVec           = Vec3*       (__fastcall*)(void* cam, Vec3* out);
+using FnCamUpdate           = void        (__fastcall*)(void* cam);
+using FnCamGetFov           = float       (__fastcall*)(void* cam);
+using FnCamSetFov           = void        (__fastcall*)(void* cam, float fovDeg);
+using FnCamForceFrame       = void        (__fastcall*)(void* cam);
+using FnModelGetElemID      = int         (__fastcall*)(void* modelObj, const char* name);
+using FnModelPointL2W       = Vec3*       (__fastcall*)(void* modelObj, Vec3* outPos, int elemId, const Vec3* localPos);
+using FnModelIsHidden       = bool        (__fastcall*)(void* modelObj, int elemId);
 using FnCtrlGetWorldPos     = Vec3*       (__fastcall*)(void* ctrlObj, Vec3* out);
 using FnCtrlSetWorldPos     = void        (__fastcall*)(void* ctrlObj, const Vec3* pos);
 using FnCtrlPhysicsBind     = void*       (__fastcall*)(void* ctrlObj);
@@ -115,6 +126,12 @@ FnGetCombinedMatrix   g_fnGetCombinedMtx   = nullptr;
 FnGetCamVec           g_fnGetCamPos        = nullptr;
 FnGetCamVec           g_fnGetCamFwd        = nullptr;
 FnGetCamVec           g_fnGetCamLeft       = nullptr;
+FnCamGetFov           g_fnCamGetFov        = nullptr;
+FnCamSetFov           g_fnCamSetFov        = nullptr;
+FnCamForceFrame       g_fnCamForceFrame    = nullptr;
+FnModelGetElemID      g_fnModelGetElemID   = nullptr;
+FnModelPointL2W       g_fnModelPointL2W    = nullptr;
+FnModelIsHidden       g_fnModelIsHidden    = nullptr;
 FnCtrlGetWorldPos     g_fnCtrlGetWorldPos  = nullptr;
 FnCtrlSetWorldPos     g_fnCtrlSetWorldPos  = nullptr;
 FnCtrlPhysicsBind     g_fnCtrlPhysicsBind  = nullptr;
@@ -143,6 +160,7 @@ ChainDetour64 g_detItemGetDamage;
 ChainDetour64 g_detCraftItem;
 ChainDetour64 g_detHudEnemyHp;
 ChainDetour64 g_detTakeDamage;
+ChainDetour64 g_detFppCamUpdate;
 
 // VTable hooks (chained safely after avifil32.dll)
 void**           g_ctxVtbl              = nullptr;
@@ -259,7 +277,10 @@ void LoadAllSfx() {
 }
 
 inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, float pitch = 1.0f, int tag = 0) {
-    g_audio.Play(clip, g_cfg.masterSfxVolume * relVol, pitch, tag);
+    // Keep ~4.2 dB headroom so concurrent JC / Noto / Mirage voices never clip [-1, 1]
+    constexpr float kHeadroomMul = 0.62f;
+    float vol = g_cfg.masterSfxVolume * std::min(1.0f, relVol) * kHeadroomMul;
+    g_audio.Play(clip, vol, pitch, tag);
 }
 
 // =========================================================================
@@ -285,6 +306,77 @@ const TtlString* GetItemDescName(void* desc) {
 bool IsYamatoDesc(void* desc) {
     const TtlString* s = GetItemDescName(desc);
     return s && s->len == 11 && std::strncmp(s->ptr, "DMC5_Yamato", 11) == 0;
+}
+
+bool IsLegacyYamatoCraftplanName(const TtlString* s) {
+    if (!s || !s->ptr) return false;
+    if (s->len == 21 && std::strncmp(s->ptr, "Craftplan_DMC5_Yamato", 21) == 0) return true;
+    if (s->len == 31 && std::strncmp(s->ptr, "Craftplan_DMC5_Yamato_Resonance", 31) == 0) return true;
+    return false;
+}
+
+void*  g_lastPurgedPlayer  = nullptr;
+int    g_purgePassCount    = 0;
+double g_lastPurgeCheckSec = 0.0;
+
+void FreeTtlVec(TtlPtrVec& v);
+
+void MaybePurgeLegacyYamatoCraftplans(void* player, double nowSec) {
+    if (!IsReadablePtr(player, 0x940) || !g_gameBase) return;
+    if (player != g_lastPurgedPlayer) {
+        g_lastPurgedPlayer  = player;
+        g_purgePassCount    = 0;
+        g_lastPurgeCheckSec = 0.0;
+    }
+    if (g_purgePassCount >= 2) return;
+    // Pass 0 immediately upon entering world; Pass 1 after 2.0s in case save restore finishes late
+    if (g_purgePassCount > 0 && (nowSec - g_lastPurgeCheckSec) < 2.0) return;
+    g_lastPurgeCheckSec = nowSec;
+    g_purgePassCount++;
+
+    void* inv = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(player) + 0x938);
+    if (!IsReadablePtr(inv, 0x90)) return;
+    void** vtbl = *reinterpret_cast<void***>(inv);
+    if (!IsReadablePtr(vtbl, 0x80)) return;
+
+    using FnGetAllItems = TtlPtrVec* (__fastcall*)(void*, TtlPtrVec*, int);
+    using FnRemoveOne   = uint8_t    (__fastcall*)(void*, void*, int);
+    auto fnGetAll    = reinterpret_cast<FnGetAllItems>(vtbl[0x78 / 8]);
+    auto fnRemoveOne = reinterpret_cast<FnRemoveOne>(vtbl[0x48 / 8]);
+    if (!IsValidPtr(reinterpret_cast<void*>(fnGetAll)) ||
+        !IsValidPtr(reinterpret_cast<void*>(fnRemoveOne))) {
+        return;
+    }
+
+    struct LegacyHit {
+        void*       item;
+        std::string name;
+    };
+    std::vector<LegacyHit> toPurge;
+
+    TtlPtrVec vec{};
+    fnGetAll(inv, &vec, 10 /*all 10 inventory subcontainers incl. CategoryType_Collectable*/);
+    if (IsValidPtr(vec.data) && vec.count > 0 && vec.count < 8192) {
+        for (uint32_t i = 0; i < vec.count; ++i) {
+            void* item = vec.data[i];
+            if (!IsReadablePtr(item, 0x68)) continue;
+            void* desc = reinterpret_cast<uint8_t*>(item) + 0x58;
+            const TtlString* nm = GetItemDescName(desc);
+            if (IsLegacyYamatoCraftplanName(nm)) {
+                toPurge.push_back({item, std::string(nm->ptr, nm->len)});
+            }
+        }
+    }
+    FreeTtlVec(vec);
+
+    for (const auto& hit : toPurge) {
+        uint8_t ok = fnRemoveOne(inv, hit.item, 0);
+        LogMsg("Legacy blueprint cleanup (pass=%d): removed '%s' (%p) ok=%u",
+               g_purgePassCount, hit.name.c_str(), hit.item, static_cast<unsigned>(ok));
+    }
+    if (toPurge.empty() && g_purgePassCount == 1) {
+        LogMsg("Legacy blueprint cleanup (pass=1): no Craftplan_DMC5_Yamato entries in player inventory");
+    }
 }
 
 void* GetLocalPlayer() {
@@ -530,6 +622,407 @@ bool QueryActiveCamera(Mtx44& outVP, Vec3& outPos, Vec3& outFwd, Vec3& outRight)
     return true;
 }
 
+bool IsSteadyYamatoGuard();
+
+Vec3 ComputeCameraTsubaAnchor(const Mtx44& vp, const Vec3& camPos, const Vec3& camFwd,
+                              const Vec3& camRight, float targetNdcX, float targetNdcY, float depth) {
+    Vec3 camUp = VNorm(VCross(camRight, camFwd), {0.0f, 1.0f, 0.0f});
+    Vec3 probeU = VAdd(VAdd(camPos, VMul(camFwd, 4.0f)), camUp);
+    Vec3 probeF = VAdd(camPos, VMul(camFwd, 4.0f));
+    float cyU = vp.m[1][0] * probeU.x + vp.m[1][1] * probeU.y + vp.m[1][2] * probeU.z + vp.m[1][3];
+    float cyF = vp.m[1][0] * probeF.x + vp.m[1][1] * probeF.y + vp.m[1][2] * probeF.z + vp.m[1][3];
+    if ((cyU - cyF) < 0.0f) {
+        camUp = VMul(camUp, -1.0f);
+    }
+    Vec3 base   = VAdd(camPos, VMul(camFwd, depth));
+    float bx    = vp.m[0][0] * base.x + vp.m[0][1] * base.y + vp.m[0][2] * base.z + vp.m[0][3];
+    float by    = vp.m[1][0] * base.x + vp.m[1][1] * base.y + vp.m[1][2] * base.z + vp.m[1][3];
+    float dClipX = vp.m[0][0] * camRight.x + vp.m[0][1] * camRight.y + vp.m[0][2] * camRight.z;
+    float dClipY = vp.m[1][0] * camUp.x    + vp.m[1][1] * camUp.y    + vp.m[1][2] * camUp.z;
+    float bw    = vp.m[3][0] * base.x + vp.m[3][1] * base.y + vp.m[3][2] * base.z + vp.m[3][3];
+    float rx    = (std::fabs(dClipX) > 1e-4f) ? ((targetNdcX * bw - bx) / dClipX) : 0.0f;
+    float uy    = (std::fabs(dClipY) > 1e-4f) ? ((targetNdcY * bw - by) / dClipY) : 0.0f;
+    return VAdd(base, VAdd(VMul(camRight, rx), VMul(camUp, uy)));
+}
+
+inline void MulMtx34(const float a[3][4], const float b[3][4], float out[3][4]) {
+    for (int r = 0; r < 3; ++r) {
+        out[r][0] = a[r][0] * b[0][0] + a[r][1] * b[1][0] + a[r][2] * b[2][0];
+        out[r][1] = a[r][0] * b[0][1] + a[r][1] * b[1][1] + a[r][2] * b[2][1];
+        out[r][2] = a[r][0] * b[0][2] + a[r][1] * b[1][2] + a[r][2] * b[2][2];
+        out[r][3] = a[r][0] * b[0][3] + a[r][1] * b[1][3] + a[r][2] * b[2][3] + a[r][3];
+    }
+}
+
+inline Vec3 TransformMtx34(const float m[3][4], const Vec3& p) {
+    return {
+        m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
+    };
+}
+
+// Pure read-only bone world matrix reader supporting cross-object BoneEntry parent chains
+// (zero writes to engine dirtyFlags/worldMats; never calls PointLocalToWorld).
+bool TryReadBoneWorldMtxReadOnly(void* modelObj, int elemId, float outM[3][4]) {
+    if (!IsReadablePtr(modelObj, 0x10) || elemId < 0) return false;
+    const uint8_t* cModel = *reinterpret_cast<const uint8_t* const*>(
+        reinterpret_cast<const uint8_t*>(modelObj) + 0x08);
+    if (!IsReadablePtr(cModel, 0x3A0)) return false;
+
+    const uint8_t* stateObj = *reinterpret_cast<const uint8_t* const*>(cModel + 0x398);
+    if (!IsReadablePtr(stateObj, 0x2C)) return false;
+
+    const uint16_t numBones = *reinterpret_cast<const uint16_t*>(stateObj + 0x28);
+    if (elemId >= static_cast<int>(numBones)) return false;
+
+    const uint8_t* tbl = *reinterpret_cast<const uint8_t* const*>(stateObj + 0x20);
+    if (!IsReadablePtr(tbl, 0x48)) return false;
+
+    const uint8_t* entries = *reinterpret_cast<const uint8_t* const*>(tbl + 0x38);
+    if (!IsReadablePtr(entries, static_cast<size_t>(numBones) * 48)) return false;
+
+    struct ChainStep {
+        const uint8_t* entry;
+        const uint8_t* tbl;
+        uint32_t       bIdx;
+    };
+    ChainStep stack[32]{};
+    ChainStep cleanStep{};
+    bool hitCleanAncestor = false;
+    int depth = 0;
+
+    const uint8_t* curEntry = entries + static_cast<size_t>(elemId) * 48;
+    while (depth < 32 && curEntry != nullptr) {
+        if (!IsReadablePtr(curEntry, 0x30)) return false;
+        const uint8_t* curTbl = *reinterpret_cast<const uint8_t* const*>(curEntry + 0x20);
+        if (!IsReadablePtr(curTbl, 0x48)) return false;
+
+        const uint32_t bIdx = *reinterpret_cast<const uint32_t*>(curEntry + 0x28) & 0xFFFU;
+        const float*   localMats  = *reinterpret_cast<const float* const*>(curTbl + 0x20);
+        const float*   worldMats  = *reinterpret_cast<const float* const*>(curTbl + 0x30);
+        const uint8_t* dirtyFlags = *reinterpret_cast<const uint8_t* const*>(curTbl + 0x40);
+
+        if (!IsReadablePtr(dirtyFlags + bIdx, 1) ||
+            !IsReadablePtr(localMats + static_cast<size_t>(bIdx) * 12, 48) ||
+            !IsReadablePtr(worldMats + static_cast<size_t>(bIdx) * 12, 48)) {
+            return false;
+        }
+        if ((dirtyFlags[bIdx] & 0x02U) == 0) {
+            cleanStep = {curEntry, curTbl, bIdx};
+            hitCleanAncestor = true;
+            break;
+        }
+        stack[depth++] = {curEntry, curTbl, bIdx};
+        const uint8_t* parent = *reinterpret_cast<const uint8_t* const*>(curEntry + 0x00);
+        if (parent == curEntry) return false;
+        curEntry = parent;
+    }
+    if (!hitCleanAncestor && depth == 32) return false;
+
+    float acc[3][4]{};
+    if (depth == 0) {
+        const float* worldMats = *reinterpret_cast<const float* const*>(cleanStep.tbl + 0x30);
+        std::memcpy(acc, worldMats + static_cast<size_t>(cleanStep.bIdx) * 12, sizeof(acc));
+    } else {
+        int startIdx = depth - 1;
+        if (hitCleanAncestor) {
+            const float* worldMats = *reinterpret_cast<const float* const*>(cleanStep.tbl + 0x30);
+            std::memcpy(acc, worldMats + static_cast<size_t>(cleanStep.bIdx) * 12, sizeof(acc));
+        } else {
+            const float* localMats = *reinterpret_cast<const float* const*>(stack[startIdx].tbl + 0x20);
+            std::memcpy(acc, localMats + static_cast<size_t>(stack[startIdx].bIdx) * 12, sizeof(acc));
+            --startIdx;
+        }
+        for (int k = startIdx; k >= 0; --k) {
+            const float* localMats = *reinterpret_cast<const float* const*>(stack[k].tbl + 0x20);
+            float localM[3][4]{};
+            std::memcpy(localM, localMats + static_cast<size_t>(stack[k].bIdx) * 12, sizeof(localM));
+            float nextM[3][4]{};
+            MulMtx34(acc, localM, nextM);
+            std::memcpy(acc, nextM, sizeof(acc));
+        }
+    }
+
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(acc[r][c])) return false;
+            outM[r][c] = acc[r][c];
+        }
+    }
+    return true;
+}
+
+bool ResolveYamatoWeaponModel(void* player, void*& outWpnModel, int& outBodyId,
+                              int& outEnd1Id, bool& outHidden) {
+    outWpnModel = nullptr;
+    outBodyId   = -1;
+    outEnd1Id   = -1;
+    outHidden   = false;
+    if (!IsReadablePtr(player, 0x340) || !g_fnModelGetElemID) return false;
+
+    void* animOwner = reinterpret_cast<uint8_t*>(player) + 0x330;
+    if (!IsReadablePtr(animOwner, 0x10)) return false;
+    void** vtblOwner = *reinterpret_cast<void***>(animOwner);
+    if (!IsReadablePtr(vtblOwner, 0x10) || !IsValidPtr(vtblOwner[1])) return false;
+    using FnGetPlayerAnim = void* (__fastcall*)(void*);
+    void* playerAnim = reinterpret_cast<FnGetPlayerAnim>(vtblOwner[1])(animOwner);
+    if (!IsReadablePtr(playerAnim, 0x1038)) return false;
+
+    auto findElem2 = [](void* mdl, const char* a, const char* b) -> int {
+        int id = g_fnModelGetElemID(mdl, a);
+        return (id >= 0) ? id : g_fnModelGetElemID(mdl, b);
+    };
+
+    void* slots[2] = {
+        *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(playerAnim) + 0x1020),
+        *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(playerAnim) + 0x1028),
+    };
+    void* foundWpn  = nullptr;
+    int   foundEnd1 = -1;
+    int   foundBody = -1;
+    for (void* cand : slots) {
+        if (!IsReadablePtr(cand, 0x18)) continue;
+        int e1 = findElem2(cand, "dtrailend1", "DTrailEnd1");
+        if (e1 >= 0) {
+            foundWpn  = cand;
+            foundEnd1 = e1;
+            foundBody = findElem2(cand, "body", "Body");
+            break;
+        }
+    }
+    if (!foundWpn) return false;
+
+    bool hidden = (foundBody >= 0 && g_fnModelIsHidden)
+        ? g_fnModelIsHidden(foundWpn, foundBody)
+        : (g_fnModelIsHidden ? g_fnModelIsHidden(foundWpn, foundEnd1) : false);
+
+    static void* s_cachedWpn = nullptr;
+    if (foundWpn != s_cachedWpn) {
+        s_cachedWpn = foundWpn;
+        float mtx[3][4]{};
+        Vec3 worldEnd{};
+        float logScale = 1.0f;
+        if (TryReadBoneWorldMtxReadOnly(foundWpn, foundEnd1, mtx)) {
+            worldEnd = {mtx[0][3], mtx[1][3], mtx[2][3]};
+            Vec3 rawY{mtx[0][1], mtx[1][1], mtx[2][1]};
+            float s = VLen(rawY);
+            if (std::isfinite(s) && s > 1e-4f) logScale = std::max(0.25f, std::min(2.5f, s));
+        }
+        LogMsg("WpnModelProbe: player=%p playerAnim=%p wpnModel=%p bodyId=%d end1Id=%d hidden=%d scale=%.3f worldEnd=(%.2f,%.2f,%.2f)",
+               player, playerAnim, foundWpn, foundBody, foundEnd1,
+               hidden ? 1 : 0, logScale, worldEnd.x, worldEnd.y, worldEnd.z);
+    }
+
+    outWpnModel = foundWpn;
+    outBodyId   = foundBody;
+    outEnd1Id   = foundEnd1;
+    outHidden   = hidden;
+    return true;
+}
+
+bool ResolveFppHandHolderModel(void* player, void*& outModel, int& outElemId, bool& outHidden) {
+    outModel  = nullptr;
+    outElemId = -1;
+    outHidden = false;
+    if (!IsReadablePtr(player, 0x340) || !g_fnModelGetElemID) return false;
+
+    // Verified in gamedll 0x180dc93d8..0x180dc9433:
+    //   player + 0x330 is an EMBEDDED subobject (lea), whose vtbl[1] returns playerAnim;
+    //   playerAnim + 0x40 is an EMBEDDED subobject (lea), whose vtbl[2] returns 1P IModelObject* fppModel!
+    void* animOwner = reinterpret_cast<uint8_t*>(player) + 0x330;
+    if (!IsReadablePtr(animOwner, 0x10)) return false;
+    void** vtblOwner = *reinterpret_cast<void***>(animOwner);
+    if (!IsReadablePtr(vtblOwner, 0x10) || !IsValidPtr(vtblOwner[1])) return false;
+    using FnGetPlayerAnim = void* (__fastcall*)(void*);
+    void* playerAnim = reinterpret_cast<FnGetPlayerAnim>(vtblOwner[1])(animOwner);
+    if (!IsReadablePtr(playerAnim, 0x48)) return false;
+
+    void* fppBind = reinterpret_cast<uint8_t*>(playerAnim) + 0x40;
+    void** vtblBind = *reinterpret_cast<void***>(fppBind);
+    if (!IsReadablePtr(vtblBind, 0x18) || !IsValidPtr(vtblBind[2])) return false;
+    using FnGetFppModel = void* (__fastcall*)(void*);
+    void* fppModel = reinterpret_cast<FnGetFppModel>(vtblBind[2])(fppBind);
+    if (!IsReadablePtr(fppModel, 0x18)) return false;
+
+    static const char* const kBoneCands[] = {
+        "r_handholder", "R_HandHolder", "Bip01 R Hand", "r_hand", "weapon_r"
+    };
+    static void*       s_cachedModel = nullptr;
+    static int         s_handElemId  = -1;
+    static const char* s_handBoneName = "none";
+    static bool        s_loggedProbe = false;
+
+    if (fppModel != s_cachedModel || s_handElemId < 0) {
+        s_cachedModel  = fppModel;
+        s_handElemId   = -1;
+        s_handBoneName = "none";
+        for (const char* bname : kBoneCands) {
+            int id = g_fnModelGetElemID(fppModel, bname);
+            if (id >= 0) {
+                s_handElemId   = id;
+                s_handBoneName = bname;
+                break;
+            }
+        }
+        s_loggedProbe = false;
+    }
+
+    bool hidden = (s_handElemId >= 0 && g_fnModelIsHidden) ? g_fnModelIsHidden(fppModel, s_handElemId) : false;
+    if (!s_loggedProbe && s_handElemId >= 0) {
+        s_loggedProbe = true;
+        const Vec3 localTsuba = {0.0f, 0.152f, 0.022f};
+        float mtx[3][4]{};
+        Vec3 worldPos{};
+        if (TryReadBoneWorldMtxReadOnly(fppModel, s_handElemId, mtx)) {
+            worldPos = TransformMtx34(mtx, localTsuba);
+        }
+        LogMsg("HiltModelProbe: player=%p animOwner=%p playerAnim=%p fppBind=%p fppModel=%p bone=%s elemId=%d hidden=%d world=(%.2f,%.2f,%.2f)",
+               player, animOwner, playerAnim, fppBind, fppModel, s_handBoneName, s_handElemId,
+               hidden ? 1 : 0, worldPos.x, worldPos.y, worldPos.z);
+    }
+    if (s_handElemId < 0) return false;
+
+    outModel  = fppModel;
+    outElemId = s_handElemId;
+    outHidden = hidden;
+    return true;
+}
+
+bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
+                               const Vec3& camFwd, const Vec3& camRight,
+                               Vec3& outHiltWorld, Vec3* outNdc = nullptr) {
+    if (outNdc) *outNdc = {0.0f, 0.0f, 0.0f};
+    Vec3 worldPos{};
+    bool gotWorld = false;
+
+    void* wpnModel = nullptr;
+    int   bodyId   = -1;
+    int   end1Id   = -1;
+    bool  wpnHidden = false;
+    if (ResolveYamatoWeaponModel(player, wpnModel, bodyId, end1Id, wpnHidden)) {
+        if (wpnHidden) return false;
+        float mtx[3][4]{};
+        if (TryReadBoneWorldMtxReadOnly(wpnModel, end1Id, mtx)) {
+            worldPos = {mtx[0][3], mtx[1][3], mtx[2][3]};
+            gotWorld = true;
+        }
+    }
+    if (!gotWorld) {
+        void* fppModel = nullptr;
+        int   elemId   = -1;
+        bool  hidden   = false;
+        if (!ResolveFppHandHolderModel(player, fppModel, elemId, hidden) || hidden) return false;
+        float mtx[3][4]{};
+        if (!TryReadBoneWorldMtxReadOnly(fppModel, elemId, mtx)) return false;
+        const Vec3 localTsuba = {0.0f, 0.152f, 0.022f};
+        worldPos = TransformMtx34(mtx, localTsuba);
+    }
+    if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z)) return false;
+
+    auto projectNdc = [&](const Vec3& wp, float& ox, float& oy, float& ow) -> bool {
+        float cx = vp.m[0][0] * wp.x + vp.m[0][1] * wp.y + vp.m[0][2] * wp.z + vp.m[0][3];
+        float cy = vp.m[1][0] * wp.x + vp.m[1][1] * wp.y + vp.m[1][2] * wp.z + vp.m[1][3];
+        float cw = vp.m[3][0] * wp.x + vp.m[3][1] * wp.y + vp.m[3][2] * wp.z + vp.m[3][3];
+        ow = cw;
+        if (!std::isfinite(cw) || cw <= 0.03f) { ox = 0.0f; oy = 0.0f; return false; }
+        ox = cx / cw;
+        oy = cy / cw;
+        return std::isfinite(ox) && std::isfinite(oy);
+    };
+
+    float ndcX = 0.0f, ndcY = 0.0f, clipW = 0.0f;
+    bool projOk = projectNdc(worldPos, ndcX, ndcY, clipW);
+
+    // During calm ground iaido guard (m_fpp_dmc5_yamato_idle, outside swings), reject severe pre-camera/TPP bone
+    // outliers while letting normal 1P low-iaido tsuba projections pass unmodified.
+    if (IsSteadyYamatoGuard()) {
+        bool inSteadyBand = projOk && clipW >= 0.10f && clipW <= 0.85f &&
+                            ndcX >= -0.38f && ndcX <= 0.88f && ndcY >= -0.95f && ndcY <= -0.10f;
+        if (!inSteadyBand) {
+            worldPos = ComputeCameraTsubaAnchor(vp, camPos, camFwd, camRight, 0.36f, -0.48f, 0.42f);
+            projOk   = projectNdc(worldPos, ndcX, ndcY, clipW);
+        }
+    }
+
+    if (!projOk || clipW <= 0.04f) {
+        if (outNdc) *outNdc = {0.0f, 0.0f, clipW};
+        return false;
+    }
+    if (outNdc) *outNdc = {ndcX, ndcY, clipW};
+    if (std::fabs(ndcX) > 0.98f || std::fabs(ndcY) > 0.98f) return false;
+
+    outHiltWorld = worldPos;
+    return true;
+}
+
+bool TryComputeScabbardTransform(void* player, const Vec3& camPos, const Vec3& camFwd,
+                                 const Vec3& camRight, float openT, YamatoScabbardVisual& outScab) {
+    outScab = YamatoScabbardVisual{};
+    void* wpnModel = nullptr;
+    int   bodyId   = -1;
+    int   end1Id   = -1;
+    bool  hidden   = false;
+    if (!ResolveYamatoWeaponModel(player, wpnModel, bodyId, end1Id, hidden) || hidden) return false;
+
+    const int elemId = (bodyId >= 0) ? bodyId : end1Id;
+    float mtx[3][4]{};
+    if (!TryReadBoneWorldMtxReadOnly(wpnModel, elemId, mtx)) return false;
+
+    Vec3 wElem{mtx[0][3], mtx[1][3], mtx[2][3]};
+    Vec3 rawX{mtx[0][0], mtx[1][0], mtx[2][0]};
+    Vec3 rawY{mtx[0][1], mtx[1][1], mtx[2][1]};
+    Vec3 rawZ{mtx[0][2], mtx[1][2], mtx[2][2]};
+
+    float rawScale = VLen(rawY);
+    if (!std::isfinite(rawScale) || rawScale < 1e-4f) {
+        rawScale = 1.0f;
+    } else {
+        rawScale = std::max(0.25f, std::min(2.5f, rawScale));
+    }
+
+    Vec3 handY = VNorm(rawY, {0.0f, 1.0f, 0.0f});
+    Vec3 handX = VNorm(VSub(rawX, VMul(handY, VDot(rawX, handY))), {1.0f, 0.0f, 0.0f});
+    float handSgn = (VDot(VCross(handX, handY), rawZ) >= 0.0f) ? 1.0f : -1.0f;
+    Vec3 handZ = VNorm(VMul(VCross(handX, handY), handSgn), rawZ);
+
+    Vec3 w0 = (bodyId >= 0)
+        ? wElem
+        : VSub(wElem, VAdd(VMul(rawY, 0.1498f), VMul(rawZ, 0.0215f)));
+
+    Vec3 relCam = VSub(w0, camPos);
+    if (VDot(relCam, relCam) > 3.24f || VDot(relCam, camFwd) < -0.25f) return false;
+
+    float clampedT = std::max(0.0f, std::min(1.0f, openT));
+    if (clampedT >= 0.48f) return false;
+
+    float alpha = 1.0f;
+    if (clampedT > 0.15f) {
+        float u  = std::max(0.0f, std::min(1.0f, (clampedT - 0.15f) / (0.48f - 0.15f)));
+        float su = u * u * (3.0f - 2.0f * u);
+        alpha = 1.0f - su;
+    }
+    if (alpha <= 0.01f) return false;
+
+    float t = clampedT * clampedT * (3.0f - 2.0f * clampedT);
+    outScab.axisX = handX;
+    outScab.axisY = handY;
+    outScab.axisZ = handZ;
+    if (t <= 0.001f) {
+        outScab.origin = w0;
+    } else {
+        Vec3 worldUp{0.0f, 1.0f, 0.0f};
+        Vec3 camUp = VNorm(VSub(worldUp, VMul(camFwd, VDot(worldUp, camFwd))), {0.0f, 1.0f, 0.0f});
+        Vec3 bias  = VMul(VAdd(VMul(camRight, -0.10f), VMul(camUp, -0.12f)), t * t);
+        outScab.origin = VAdd(w0, VAdd(VMul(handY, 0.42f * t), bias));
+    }
+
+    outScab.visible = true;
+    outScab.scale   = rawScale;
+    outScab.alpha   = alpha;
+    return true;
+}
+
 void* GetSpatialMgr() {
     if (!g_gameBase) return nullptr;
     void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
@@ -606,7 +1099,8 @@ void AddDevilTrigger(float baseRunes, bool isNotoClick = false) {
     float maxR = static_cast<float>(g_cfg.dtMaxRunes);
     g_state.dtCurrentRunes = std::min(maxR, g_state.dtCurrentRunes + gain);
     if (isNotoClick) {
-        g_state.dtFlashTimer = 0.45f;
+        g_state.dtFlashTimer      = 0.45f;
+        g_state.jcClickFlashAlpha = 1.0f;
     }
 }
 
@@ -979,23 +1473,87 @@ void UpdateLockOnHudState(double nowSec, float dt, LockOnHudSnapshot& outHud) {
 }
 
 // =========================================================================
-// Yamato Iai State Machine, Noto Click & Judgement Cut / Triple JJC
+// Yamato Iai State Machine, Noto Click & DMC5 1:1 Judgement Cut / Triple JJC
+// (Dual-Track Decoupled Architecture: Background ChargeTracker + MoveTimeline/AttackBuffer)
 // =========================================================================
 enum class YamatoMove {
     None = 0,
     ComboA_1,
     ComboA_2,
     ComboA_3,
+    AerialRave_1,
+    AerialRave_2,
     RapidSlash,
     UpperSlash,
     VoidSlash,
-    AerialRave_1,
-    AerialRave_2,
     AerialCleave,
-    JC_Normal,
-    JJC_Cut,
-    JJC_ChainCharge
+    JC_Normal_Ground,   // Mot 400+401+402 T0 (796.7ms draw, 830.0ms shell, 3 hits, JR [1280,1380)ms)
+    JC_Normal_Air,      // Mot 410+411+412 T0 (83.3ms draw, 116.7ms shell, 3 hits, JR [600,700)ms)
+    JJC_Ground,         // Mot 403+404+402 T1 (100.0ms draw, 109.5ms shell, 9 hits, JR [526.2,626.2)ms)
+    JJC_Ground_Max,     // Mot 403+404 T1+402 T2 (Filter=64: NO flash, NO JR, NO charge; AR 442.9 / AS 509.5ms)
+    JJC_Air,            // Mot 413+414+412 T1 (83.3ms draw, 95.0ms shell, 9 hits, JR [624.3,724.3)ms)
+    JJC_Air_Max         // Mot 413+414 T1+412 T2 (Filter=64: NO flash, NO JR, NO charge; AR 457.6 / AS 524.3ms)
 };
+
+struct MoveSpec {
+    const char* name;
+    bool   isJcMove;
+    bool   isMaxCap;
+    bool   isAir;
+    double drawMs;         // <0 for non-JC moves
+    double shellMs;        // <0 for non-JC moves
+    double sheathFlashMs;  // <0 when disabled (MAX)
+    double jrStartMs;      // [jrStartMs, jrEndMs)
+    double jrEndMs;
+    double jcStartMs;      // [jcStartMs, jcEndMs] (<0 for JC/JJC chain moves)
+    double jcEndMs;
+    double chargeEndMs;    // <0 when forbidden (MAX Filter=64)
+    double arStartMs;      // AttackReserve start
+    double asMs;           // AttackStart (cancel into next attack)
+    double jsMs;           // JumpStart (jump cancel)
+    double moveEndMs;      // Logical timeline end
+    float  wmcDurMs;       // Visual WMC 1P animation duration
+    double notoMs;         // Noto sheath click offset from moveStartSec
+};
+
+const MoveSpec& GetMoveSpec(YamatoMove m) {
+    // Exact FPS-independent millisecond constants @ 60fps = 16.6667ms/f per Part 3 (§3.4.2 & §3.4.3)
+    static const MoveSpec kNone          = {"None",             false, false, false,   -1.0,   -1.0,    -1.0,    -1.0,    -1.0,   -1.0,    -1.0,    -1.0,    0.0,    0.0,    0.0,    0.0, 500.0f,    0.0};
+    static const MoveSpec kComboA1       = {"ComboA_1",         false, false, false,   -1.0,   -1.0,   516.7,   533.3,   583.3,  583.3,  1383.3,  1383.3,  133.3,  250.0,  250.0, 1383.3, 540.0f,  880.0};
+    static const MoveSpec kComboA2       = {"ComboA_2",         false, false, false,   -1.0,   -1.0,   633.3,   650.0,   700.0,  700.0,  1766.7,  1766.7,  266.7,  416.7,  416.7, 1766.7, 560.0f,  900.0};
+    static const MoveSpec kComboA3       = {"ComboA_3",         false, false, false,   -1.0,   -1.0,   650.0,   666.7,   733.3,  733.3,  1400.0,  1400.0,  400.0,  566.7,  483.3, 1400.0, 760.0f, 1120.0};
+    static const MoveSpec kAir1          = {"AerialRave_1",     false, false, true,    -1.0,   -1.0,   500.0,   516.7,   600.0,  600.0,  1066.7,  1066.7,  100.0,  233.3,  233.3, 1066.7, 560.0f,  850.0};
+    static const MoveSpec kAir2          = {"AerialRave_2",     false, false, true,    -1.0,   -1.0,   500.0,   516.7,   600.0,  600.0,  1300.0,  1300.0,  133.3,  300.0,  300.0, 1300.0, 560.0f,  850.0};
+    static const MoveSpec kRapid         = {"RapidSlash",       false, false, false,   -1.0,   -1.0,   500.0,   516.7,   616.7,  616.7,  1100.0,  1100.0,  450.0,  640.0,  500.0, 1100.0, 640.0f,  880.0};
+    static const MoveSpec kUpper         = {"UpperSlash",       false, false, false,   -1.0,   -1.0,   566.7,   583.3,   666.7,  666.7,  1200.0,  1200.0,  500.0,  680.0,  333.3, 1200.0, 680.0f,  900.0};
+    static const MoveSpec kVoid          = {"VoidSlash",        false, false, false,   -1.0,   -1.0,   650.0,   666.7,   766.7,  766.7,  1400.0,  1400.0,  650.0,  820.0,  650.0, 1400.0, 820.0f, 1020.0};
+    static const MoveSpec kCleave        = {"AerialCleave",     false, false, true,    -1.0,   -1.0,   500.0,   516.7,   616.7,  616.7,  1100.0,  1100.0,  450.0,  780.0,  400.0, 1100.0, 780.0f,  920.0};
+    static const MoveSpec kJcNormGnd     = {"JC_Normal_Ground", true,  false, false,  796.7,  830.0,  1263.3,  1280.0,  1380.0,   -1.0,    -1.0,  1446.7, 1446.7, 1530.0, 1446.7, 2230.0, 720.0f, 1280.0};
+    static const MoveSpec kJcNormAir     = {"JC_Normal_Air",    true,  false, true,    83.3,  116.7,   583.3,   600.0,   700.0,   -1.0,    -1.0,   700.0,  683.3,  766.7,  683.3, 1133.3, 600.0f,  950.0};
+    static const MoveSpec kJjcGnd        = {"JJC_Ground",       true,  false, false,  100.0,  109.5,   509.5,   526.2,   626.2,   -1.0,    -1.0,   709.5,  526.2,  609.5,  526.2, 1476.2, 560.0f, 1050.0};
+    static const MoveSpec kJjcGndMax     = {"JJC_Ground_Max",   true,  true,  false,  100.0,  109.5,    -1.0,    -1.0,    -1.0,   -1.0,    -1.0,    -1.0,  442.9,  509.5,  442.9, 1476.2, 560.0f, 1120.0};
+    static const MoveSpec kJjcAir        = {"JJC_Air",          true,  false, true,    83.3,   95.0,   607.6,   624.3,   724.3,   -1.0,    -1.0,   724.3,  541.0,  624.3,  541.0, 1157.7, 540.0f, 1020.0};
+    static const MoveSpec kJjcAirMax     = {"JJC_Air_Max",      true,  true,  true,    83.3,   95.0,    -1.0,    -1.0,    -1.0,   -1.0,    -1.0,    -1.0,  457.6,  524.3,  457.6, 1157.7, 540.0f, 1080.0};
+
+    switch (m) {
+        case YamatoMove::ComboA_1:         return kComboA1;
+        case YamatoMove::ComboA_2:         return kComboA2;
+        case YamatoMove::ComboA_3:         return kComboA3;
+        case YamatoMove::AerialRave_1:     return kAir1;
+        case YamatoMove::AerialRave_2:     return kAir2;
+        case YamatoMove::RapidSlash:       return kRapid;
+        case YamatoMove::UpperSlash:       return kUpper;
+        case YamatoMove::VoidSlash:        return kVoid;
+        case YamatoMove::AerialCleave:     return kCleave;
+        case YamatoMove::JC_Normal_Ground: return kJcNormGnd;
+        case YamatoMove::JC_Normal_Air:    return kJcNormAir;
+        case YamatoMove::JJC_Ground:       return kJjcGnd;
+        case YamatoMove::JJC_Ground_Max:   return kJjcGndMax;
+        case YamatoMove::JJC_Air:          return kJjcAir;
+        case YamatoMove::JJC_Air_Max:      return kJjcAirMax;
+        default:                           return kNone;
+    }
+}
 
 struct ScheduledCutPulse {
     double fireAtSec     = 0.0;
@@ -1014,61 +1572,150 @@ struct DelayedSlashWake {
 };
 
 struct YamatoSm {
-    void*      lastWmc              = nullptr;
-    YamatoMove move                 = YamatoMove::None;
-    int        comboStep            = 0;     // 1..3
-    int        pingPongNormal       = 0;     // alternates 1 (LR) <-> 0 (RL)
-    int        pingPongIai          = 10;    // alternates 10 (CH_RL) <-> 11 (CH_LR)
-    double     moveStartSec         = 0.0;
-    double     moveEndSec           = 0.0;
-    float      curMoveDur           = 0.75f;
-    float      curAnimSpeed         = 1.25f;
+    void*      lastWmc               = nullptr;
+    YamatoMove move                  = YamatoMove::None;
+    int        comboStep             = 0;     // 1..3
+    double     comboChainExpireSec   = 0.0;   // WMC end + comboResetGraceMs
+    int        pingPongNormal        = 0;     // alternates 1 (LR) <-> 0 (RL)
+    int        pingPongIai           = 10;    // alternates 10 (CH_RL) <-> 11 (CH_LR)
+    double     moveStartSec          = 0.0;
+    double     moveEndSec            = 0.0;
+    float      curMoveDur            = 0.75f;
+    float      curAnimSpeed          = 1.25f;
 
     // Melee hit scheduling within current swing
-    bool       hit1Pending          = false;
-    double     hit1AtSec            = 0.0;
-    bool       hit2Pending          = false;
-    double     hit2AtSec            = 0.0;
-    bool       upperJumpChecked     = false;
-    bool       aerialCleaveLanded   = false;
-    double     rapidDashUntilSec    = 0.0;
-    Vec3       rapidDashDir         = {0.0f, 0.0f, 1.0f};
+    bool       hit1Pending           = false;
+    double     hit1AtSec             = 0.0;
+    bool       hit2Pending           = false;
+    double     hit2AtSec             = 0.0;
+    bool       upperJumpChecked      = false;
+    bool       aerialCleaveLanded    = false;
+    double     rapidDashUntilSec     = 0.0;
+    Vec3       rapidDashDir          = {0.0f, 0.0f, 1.0f};
 
     // Complete Sheath ("Noto" click) DT reward
-    bool       notoPending          = false;
-    double     notoAtSec            = 0.0;
-    float      notoRewardRunes      = 0.0f;
-    bool       notoIsFull           = false;
+    bool       notoPending           = false;
+    bool       notoSuppressVisual    = false; // True on JJC_Max so no phantom 5th glint/SFX fires!
+    double     notoAtSec             = 0.0;
+    float      notoRewardRunes       = 0.0f;
+    bool       notoIsFull            = false;
 
-    // Parallel LMB Hold -> Sheath Flash -> JC / Triple JJC
-    bool       lmbHeld              = false;
-    double     lmbPressedAtSec      = 0.0;
-    double     flashAtSec           = 0.0;
-    bool       flashPinged          = false;
-    int        jjcChainCount        = 0;     // 0..3
-    bool       normalJcUsedInChain  = false;
-    double     jcChainAcceptUntil   = 0.0;
+    // Track A: Decoupled Background ChargeTracker (equivalent to app.ChargeChecker, 500.0ms hard threshold)
+    bool       lmbHeld               = false;
+    double     lmbPressedAtSec       = 0.0;
+    double     chargeAccumMs         = 0.0;
+    bool       chargeCompletePinged  = false;
+    bool       sheathFlashPinged     = false;
+    bool       silentAirPreCharge    = false;
+
+    // Track B: Deferred JC PreRoll / Draw / Shell / Shatter stages & AttackReserve Buffer
+    bool       jcPreRollPending      = false;
+    double     jcPreRollAtSec        = 0.0;
+    bool       jcDrawPending         = false;
+    double     jcDrawAtSec           = 0.0;
+    bool       jcShellPending        = false;
+    double     jcShellAtSec          = 0.0;
+    bool       jcShatterPending      = false;
+    double     jcShatterAtSec        = 0.0;
+    Vec3       jcShatterCenter       = {0.0f, 0.0f, 0.0f};
+    bool       jcDrawAnchorValid     = false;
+    Vec3       jcDrawAnchorWorld     = {0.0f, 0.0f, 0.0f};
+    bool       jcPendingPerfect      = false;
+    bool       jcPendingFinisher     = false;
+    bool       jcPendingAir          = false;
+    int        jcPendingChain        = 0;
+    float      jcPendingWmcDurMs     = 600.0f;
+    float      fovPunchDeg           = 0.0f;
+    float      jcBurstVignette       = 0.0f;
+    double     worldHitstopUntilSec  = 0.0;
+    double     lastWmcSwingUntilSec  = 0.0;
+    double     scabSwingStartSec     = 0.0;
+    double     scabSwingUntilSec     = 0.0;
+    float      scabOpenT             = 0.0f;
+    char       lastAnimTrack[96]     = "none";
+    struct PendingHiltLog {
+        char eventTag[32]{};
+        char moveName[64]{};
+    };
+    PendingHiltLog pendingHiltLogs[4]{};
+    int        pendingHiltLogCount   = 0;
+
+    bool       bufferedMeleeAttack   = false;
+    double     bufferedAtSec         = 0.0;
+    bool       bufferedWDown         = false;
+    bool       bufferedSDown         = false;
+    bool       bufferedShiftDown     = false;
+    bool       bufferedBackToFwd     = false;
+    int        aerialSwingLiftUsed   = 0;
+    bool       prevSpaceDown         = false;
+    double     spacePressedAtSec     = -10.0;
+    bool       hasPrevPlayerY        = false;
+    float      prevPlayerY           = 0.0f;
+
+    // Perfect JJC chain counter (0..3; ONLY incremented on Perfect JJC, NOT on Normal JC!)
+    int        jjcChainCount         = 0;
 
     // Back -> Forward (S -> W) 280ms motion buffer (shared by Void Slash & Heavy Rain!)
-    bool       sWasDown             = false;
-    double     sLastDownSec         = 0.0;
-    bool       wWasDown             = false;
-    double     backToFwdUntilSec    = 0.0;
+    bool       sWasDown              = false;
+    double     sLastDownSec          = 0.0;
+    bool       wWasDown              = false;
+    double     backToFwdUntilSec     = 0.0;
     // 120ms simultaneous-release grace window for Shift + W/S + RMB (Blistering / Storm)
-    double     shiftLastDownSec     = 0.0;
-    double     shiftWLastDownSec    = 0.0;
-    double     shiftSLastDownSec    = 0.0;
+    double     shiftLastDownSec      = 0.0;
+    double     shiftWLastDownSec     = 0.0;
+    double     shiftSLastDownSec     = 0.0;
 
     std::vector<ScheduledCutPulse>  cutPulses;
     std::vector<DelayedSlashWake>   slashWakes;
     std::vector<DimensionalSphereVisual> activeSpheres;
 } g_ymt;
 
+bool IsSteadyYamatoGuard() {
+    if (GetNowSec() < g_ymt.lastWmcSwingUntilSec) return false;
+    const char* tn = g_ymt.lastAnimTrack;
+    if (std::strstr(tn, "_jump_") != nullptr || std::strstr(tn, "ballance") != nullptr) {
+        return false;
+    }
+    if (std::strstr(tn, "_melee_attack_") != nullptr &&
+        std::strstr(tn, "_rest") == nullptr &&
+        std::strstr(tn, "_begin") == nullptr &&
+        std::strstr(tn, "_loop") == nullptr) {
+        return false;
+    }
+    return true;
+}
+
+bool ShouldYamatoBladeBeUnsheathed(double nowSec) {
+    const char* tn = g_ymt.lastAnimTrack;
+    const bool inRestOrIdle = (std::strstr(tn, "_rest") != nullptr ||
+                               std::strstr(tn, "_begin") != nullptr ||
+                               std::strstr(tn, "_loop") != nullptr ||
+                               std::strstr(tn, "_stand") != nullptr ||
+                               std::strstr(tn, "idle") != nullptr);
+    if (!inRestOrIdle && std::strstr(tn, "_melee_attack_") != nullptr) {
+        return true;
+    }
+    if (nowSec < g_ymt.scabSwingUntilSec) {
+        if (nowSec - g_ymt.scabSwingStartSec > 0.14 &&
+            (std::strstr(tn, "_rest") != nullptr || std::strstr(tn, "_stand") != nullptr)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 void TriggerWmcSlot(void* wmc, int slot, float durSec, float animSpeed) {
     if (!IsReadablePtr(wmc, 0x330) || !g_fnSetCurrentAttack) return;
-    g_ymt.lastWmc      = wmc;
-    g_ymt.curMoveDur   = durSec;
-    g_ymt.curAnimSpeed = animSpeed;
+    const double now = GetNowSec();
+    g_ymt.lastWmc              = wmc;
+    g_ymt.curMoveDur           = durSec;
+    g_ymt.curAnimSpeed         = animSpeed;
+    g_ymt.lastWmcSwingUntilSec = now + static_cast<double>(durSec) + 0.14;
+    g_ymt.scabSwingStartSec    = now;
+    g_ymt.scabSwingUntilSec    = now + ((slot == 10 || slot == 11)
+        ? 0.125
+        : std::min(static_cast<double>(durSec) * 0.62, 0.34));
     // Clear bounce state (+0x278 = -1) & charge substate (+0x328 = 0 so slots 10/11 resolve cleanly to *_empty!)
     *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(wmc) + 0x278) = -1;
     *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(wmc) + 0x328) = 0;
@@ -1076,8 +1723,24 @@ void TriggerWmcSlot(void* wmc, int slot, float durSec, float animSpeed) {
 }
 
 void CancelPendingNoto() {
-    g_ymt.notoPending = false;
-    g_ymt.notoRewardRunes = 0.0f;
+    g_ymt.notoPending        = false;
+    g_ymt.notoSuppressVisual = false;
+    g_ymt.notoRewardRunes    = 0.0f;
+}
+
+void QueueHiltProbeLog(const char* eventTag, const char* moveName) {
+    if (g_ymt.pendingHiltLogCount >= 4) return;
+    auto& slot = g_ymt.pendingHiltLogs[g_ymt.pendingHiltLogCount++];
+    std::snprintf(slot.eventTag, sizeof(slot.eventTag), "%s", eventTag ? eventTag : "Event");
+    std::snprintf(slot.moveName, sizeof(slot.moveName), "%s", moveName ? moveName : "None");
+}
+
+bool CanAccumulateCharge(double nowSec) {
+    if (g_ymt.move == YamatoMove::None) return true;
+    const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+    if (sp.isMaxCap || sp.chargeEndMs < 0.0) return false;
+    double elMs = (nowSec - g_ymt.moveStartSec) * 1000.0;
+    return elMs <= sp.chargeEndMs;
 }
 
 Vec3 ResolveJudgementCutCenter(void* player, const Vec3& camPos, const Vec3& camFwd) {
@@ -1087,7 +1750,7 @@ Vec3 ResolveJudgementCutCenter(void* player, const Vec3& camPos, const Vec3& cam
             return {foot.x, foot.y * 0.45f + head.y * 0.55f, foot.z};
         }
     }
-    // Unlocked fallback: nearest hostile along aim ray up to 14m, else 6.2m ahead of camera
+    // Unlocked fallback: nearest hostile along aim ray up to 14m, else 6.0m ahead of camera
     void* sm = GetSpatialMgr();
     if (sm && g_fnSpatialSphere) {
         Vec3 probe = VAdd(camPos, VMul(camFwd, 6.5f));
@@ -1117,105 +1780,255 @@ Vec3 ResolveJudgementCutCenter(void* player, const Vec3& camPos, const Vec3& cam
             if (GetActorPos(bestE, ep)) return {ep.x, ep.y + 0.95f, ep.z};
         }
     }
-    return VAdd(camPos, VMul(camFwd, 6.0f));
+    // Unlocked aim fallback: ~4.8m forward standoff clamped by wall raytest with min safe standoff >= 2.8m
+    constexpr float kDesiredStandoff = 4.8f;
+    constexpr float kMinSafeStandoff = 2.8f;
+    float standoff = kDesiredStandoff;
+    Vec3 target = VAdd(camPos, VMul(camFwd, kDesiredStandoff));
+    if (IsValidPtr(player) && !HasLineOfSight(player, camPos, target)) {
+        float lo = 0.8f;
+        float hi = kDesiredStandoff;
+        for (int it = 0; it < 6; ++it) {
+            float mid = 0.5f * (lo + hi);
+            Vec3 probe = VAdd(camPos, VMul(camFwd, mid));
+            if (HasLineOfSight(player, camPos, probe)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        standoff = std::max(kMinSafeStandoff, lo - 0.65f);
+    }
+    return VAdd(camPos, VMul(camFwd, standoff));
 }
 
-void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect) {
-    Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
-    Mtx44 vp{};
-    if (!QueryActiveCamera(vp, camPos, camFwd, camRight)) {
-        GetActorPos(player, camPos);
-        camPos.y += 1.6f;
-    }
-
+void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect, bool forceAir = false) {
     CancelPendingNoto();
-    g_ymt.hit1Pending = g_ymt.hit2Pending = false;
+    g_ymt.hit1Pending           = false;
+    g_ymt.hit2Pending           = false;
+    g_ymt.bufferedMeleeAttack   = false;
+    g_ymt.sheathFlashPinged     = false;
+    g_ymt.chargeCompletePinged  = false;
+    g_ymt.silentAirPreCharge    = false;
 
-    // Ping-pong 10 <-> 11 so consecutive JJCs restart instantly from frame 0!
-    g_ymt.pingPongIai = (g_ymt.pingPongIai == 10) ? 11 : 10;
-    Vec3 center = ResolveJudgementCutCenter(player, camPos, camFwd);
+    // Immediately clear prior glints so no star/sheath/click glint ever bleeds across consecutive cuts
+    g_state.sheathFlashAlpha    = 0.0f;
+    g_state.jcClickFlashAlpha   = 0.0f;
+    g_state.jcDrawFlashAlpha    = 0.0f;
 
-    // Brief aerial micro-hover when firing JC/JJC in mid-air
-    if (!IsPlayerOnGround(player)) {
-        ApplyActorImpulse(player, {0.0f, 2.6f, 0.0f});
+    bool onGnd = forceAir ? false : IsPlayerOnGround(player);
+    bool isAir = !onGnd;
+
+    if (isPerfect) {
+        g_ymt.jjcChainCount = std::min(g_cfg.jjcMaxChain, g_ymt.jjcChainCount + 1);
     }
-
-    if (!isPerfect) {
-        // Normal JC: 0.20s windup, 2.5m sphere, 3 hits (25% + 25% + 50% of NormalDamageMul)
-        g_ymt.move = YamatoMove::JC_Normal;
-        g_ymt.normalJcUsedInChain = true;
-        g_ymt.moveStartSec = nowSec;
-        g_ymt.moveEndSec   = nowSec + 0.72;
-        TriggerWmcSlot(wmc, g_ymt.pingPongIai, 0.72f, 1.35f);
-        PlaySfx(g_sfx.jcNormal, 1.0f);
-
-        float tot = g_cfg.jcBaseDamageMul;
-        float r   = g_cfg.jcNormalRadius;
-        double t0 = nowSec + 0.18;
-        g_ymt.cutPulses.push_back({t0 + 0.00, center, r, tot * 0.25f, false, 0.0f});
-        g_ymt.cutPulses.push_back({t0 + 0.09, center, r, tot * 0.25f, false, 0.0f});
-        g_ymt.cutPulses.push_back({t0 + 0.18, center, r, tot * 0.50f, false, 0.0f});
-        g_ymt.activeSpheres.push_back({center, r, -0.04f, 0.46f, 0});
-        uint32_t fxH = SpawnWorldFX("dmc5_jc_normal_sphere_seq", center, camFwd);
-        float cw = vp.m[3][0] * center.x + vp.m[3][1] * center.y + vp.m[3][2] * center.z + vp.m[3][3];
-        LogMsg("JC Normal fired: center=(%.1f,%.1f,%.1f) r=%.1f camPos=(%.1f,%.1f,%.1f) camFwd=(%.2f,%.2f,%.2f) clipW=%.2f fx=%u",
-               center.x, center.y, center.z, r, camPos.x, camPos.y, camPos.z, camFwd.x, camFwd.y, camFwd.z, cw, fxH);
-
-        // DMC5 authentic rule: Normal JC starter can STILL chain into up to 3 Perfect JJCs!
-        g_ymt.jcChainAcceptUntil = nowSec + 0.34;
-        g_ymt.notoPending        = true;
-        g_ymt.notoAtSec          = nowSec + 0.88;
-        g_ymt.notoRewardRunes    = g_cfg.dtGainNotoSkill;
-        g_ymt.notoIsFull         = true;
-        return;
-    }
-
-    // Perfect Just Judgement Cut (#1 -> #2 -> #3)!
-    g_ymt.jjcChainCount = std::min(g_cfg.jjcMaxChain, g_ymt.jjcChainCount + 1);
     g_state.currentJjcChain = g_ymt.jjcChainCount;
-    bool isFinisher = (g_ymt.jjcChainCount >= g_cfg.jjcMaxChain);
+    bool isFinisher = isPerfect && (g_ymt.jjcChainCount >= g_cfg.jjcMaxChain);
 
-    g_ymt.move         = YamatoMove::JJC_Cut;
-    g_ymt.moveStartSec = nowSec;
-    g_ymt.moveEndSec   = nowSec + 0.58;
-    TriggerWmcSlot(wmc, g_ymt.pingPongIai, 0.58f, 1.85f);
-
-    if (g_ymt.jjcChainCount == 1) {
-        PlaySfx(g_sfx.jjc00, 1.0f);
-    } else if (g_ymt.jjcChainCount == 2) {
-        PlaySfx(g_sfx.jjc01, 1.02f);
+    YamatoMove nextMove = YamatoMove::JC_Normal_Ground;
+    if (!isPerfect) {
+        nextMove = isAir ? YamatoMove::JC_Normal_Air : YamatoMove::JC_Normal_Ground;
+    } else if (isFinisher) {
+        nextMove = isAir ? YamatoMove::JJC_Air_Max : YamatoMove::JJC_Ground_Max;
     } else {
-        PlaySfx(g_sfx.jjc02, 1.08f);
-        PlaySfx(g_sfx.spaceShatter, 0.95f);
+        nextMove = isAir ? YamatoMove::JJC_Air : YamatoMove::JJC_Ground;
     }
 
-    float tot = isFinisher ? g_cfg.jjc3FinisherDamageMul : g_cfg.jjc12DamageMul;
-    float r   = isFinisher ? g_cfg.jjc3Radius : g_cfg.jjc12Radius;
-    double t0 = nowSec + 0.085; // 85ms instant burst (~5 frames @ 60fps)!
+    const MoveSpec& spec = GetMoveSpec(nextMove);
+    g_ymt.move           = nextMove;
+    g_ymt.moveStartSec   = nowSec;
+    g_ymt.moveEndSec     = nowSec + spec.moveEndMs * 0.001;
+    g_ymt.comboStep      = 0;
 
-    // Hits 1 & 2 always Force=0 so enemies stay locked inside the sphere;
-    // Hit 3 of JJC #3 Finisher unleashes full 2-pass Ragdoll burst & dismemberment!
-    g_ymt.cutPulses.push_back({t0 + 0.00, center, r, tot * 0.25f, false, 0.0f});
-    g_ymt.cutPulses.push_back({t0 + 0.08, center, r, tot * 0.25f, false, 0.0f});
-    g_ymt.cutPulses.push_back({t0 + 0.16, center, r, tot * 0.50f, isFinisher, isFinisher ? g_cfg.jjcFinisherForce : 0.0f});
-
-    g_ymt.activeSpheres.push_back({center, r, -0.02f, isFinisher ? 0.56f : 0.46f, isFinisher ? 2 : 1});
-    uint32_t fxH = SpawnWorldFX(isFinisher ? "dmc5_jjc_finisher_sphere_seq" : "dmc5_jjc_sphere_seq", center, camFwd);
-
-    AddDevilTrigger(g_cfg.dtGainPerfectJjc, false);
-    float cw = vp.m[3][0] * center.x + vp.m[3][1] * center.y + vp.m[3][2] * center.z + vp.m[3][3];
-    LogMsg("JJC #%d%s fired: center=(%.1f,%.1f,%.1f) r=%.1f clipW=%.2f dt=%.2f fx=%u",
-           g_ymt.jjcChainCount, isFinisher ? " FINISHER" : "", center.x, center.y, center.z, r, cw, g_state.dtCurrentRunes, fxH);
-
-    if (!isFinisher) {
-        g_ymt.jcChainAcceptUntil = nowSec + 0.32;
+    // Schedule 1P animation pre-roll so blade crosses center-screen at exact drawMs (~86ms JJC / ~94ms Normal)
+    double preRollLeadMs    = isPerfect ? 86.0 : 94.0;
+    g_ymt.jcPendingWmcDurMs = isPerfect ? 115.0f : 135.0f;
+    if (spec.drawMs <= preRollLeadMs + 5.0) {
+        g_ymt.jcPreRollPending = false;
+        g_ymt.pingPongIai = (g_ymt.pingPongIai == 10) ? 11 : 10;
+        TriggerWmcSlot(wmc, g_ymt.pingPongIai, g_ymt.jcPendingWmcDurMs * 0.001f,
+                       isPerfect ? 1.48f : 1.22f);
     } else {
-        g_ymt.jcChainAcceptUntil = 0.0;
+        g_ymt.jcPreRollPending = true;
+        g_ymt.jcPreRollAtSec   = nowSec + (spec.drawMs - preRollLeadMs) * 0.001;
     }
-    g_ymt.notoPending     = true;
-    g_ymt.notoAtSec       = nowSec + (isFinisher ? 0.95 : 0.82);
-    g_ymt.notoRewardRunes = isFinisher ? g_cfg.dtGainNotoFull : g_cfg.dtGainNotoSkill;
-    g_ymt.notoIsFull      = true;
+
+    // Schedule exact DMC5 deferred DrawFlash & ShellSpawn stages (keep log contracts untouched!)
+    g_ymt.jcDrawPending     = true;
+    g_ymt.jcDrawAtSec       = nowSec + spec.drawMs * 0.001;
+    g_ymt.jcShellPending    = true;
+    g_ymt.jcShellAtSec      = nowSec + spec.shellMs * 0.001;
+    g_ymt.jcShatterPending  = false;
+    g_ymt.jcDrawAnchorValid = false;
+    g_ymt.jcPendingPerfect  = isPerfect;
+    g_ymt.jcPendingFinisher = isFinisher;
+    g_ymt.jcPendingAir      = isAir;
+    g_ymt.jcPendingChain    = g_ymt.jjcChainCount;
+
+    // Ground Normal JC: subtle DMC5 Mot=400 backstep windup at T_fire=0ms (sphere & draw fire at +796.7/+830ms!)
+    if (nextMove == YamatoMove::JC_Normal_Ground) {
+        Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
+        Mtx44 vp{};
+        if (QueryActiveCamera(vp, camPos, camFwd, camRight)) {
+            Vec3 flatFwd = VNorm({camFwd.x, 0.0f, camFwd.z}, {0.0f, 0.0f, 1.0f});
+            Vec3 pPos{};
+            if (GetActorPos(player, pPos)) {
+                Vec3 waist = {pPos.x, pPos.y + 0.95f, pPos.z};
+                Vec3 behind = VSub(waist, VMul(flatFwd, 1.4f));
+                if (HasLineOfSight(player, waist, behind)) {
+                    ApplyActorImpulse(player, VMul(flatFwd, -4.5f));
+                }
+            }
+        }
+    }
+
+    // Air JC/JJC: single clean upward lift per cut (hover loop in TickCombatFrame keeps 4-chain air JC suspended!)
+    if (isAir) {
+        ApplyActorImpulse(player, {0.0f, 2.2f, 0.0f});
+    }
+
+    if (isPerfect) {
+        AddDevilTrigger(g_cfg.dtGainPerfectJjc, false);
+    }
+
+    // Suppress visual/audio 5th phantom glint on JJC_Max finisher while preserving DT reward cleanly
+    g_ymt.notoPending        = true;
+    g_ymt.notoSuppressVisual = isFinisher;
+    g_ymt.notoAtSec          = nowSec + spec.notoMs * 0.001;
+    g_ymt.notoRewardRunes    = isFinisher ? g_cfg.dtGainNotoFull : g_cfg.dtGainNotoSkill;
+    g_ymt.notoIsFull         = true;
+
+    int numPulses = isPerfect ? g_cfg.jjcPerfectHitCount : g_cfg.jcNormalHitCount;
+    LogMsg("JC_Fire: kind=%s onGnd=%d chain=%d drawAt=+%.1fms shellAt=+%.1fms pulses=%d",
+           spec.name, onGnd ? 1 : 0, g_ymt.jjcChainCount, spec.drawMs, spec.shellMs, numPulses);
+}
+
+void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
+
+    auto fireIaiWmc = [&]() {
+        g_ymt.jcPreRollPending = false;
+        // Ping-pong 10 (CH_RL) <-> 11 (CH_LR) so consecutive draws alternate strokes & restart from frame 0!
+        g_ymt.pingPongIai = (g_ymt.pingPongIai == 10) ? 11 : 10;
+        TriggerWmcSlot(wmc, g_ymt.pingPongIai, g_ymt.jcPendingWmcDurMs * 0.001f,
+                       g_ymt.jcPendingPerfect ? 1.48f : 1.22f);
+    };
+
+    if (g_ymt.jcPreRollPending && nowSec >= g_ymt.jcPreRollAtSec) {
+        fireIaiWmc();
+    }
+
+    if (g_ymt.jcDrawPending && nowSec >= g_ymt.jcDrawAtSec) {
+        g_ymt.jcDrawPending = false;
+        if (g_ymt.jcPreRollPending) {
+            fireIaiWmc();
+        }
+
+        Vec3 drawCamPos{}, drawCamFwd{0, 0, 1}, drawCamRight{1, 0, 0};
+        Mtx44 drawVp{};
+        if (!QueryActiveCamera(drawVp, drawCamPos, drawCamFwd, drawCamRight)) {
+            GetActorPos(player, drawCamPos);
+            drawCamPos.y += 1.6f;
+        }
+        g_ymt.jcDrawAnchorWorld = ResolveJudgementCutCenter(player, drawCamPos, drawCamFwd);
+        g_ymt.jcDrawAnchorValid = true;
+
+        if (!g_ymt.jcPendingPerfect) {
+            PlaySfx(g_sfx.jcNormal, 0.92f);
+            g_ymt.jcBurstVignette = std::max(g_ymt.jcBurstVignette, 0.45f);
+        } else if (g_ymt.jcPendingChain <= 1) {
+            PlaySfx(g_sfx.jjc00, 0.94f);
+            g_ymt.jcBurstVignette = std::max(g_ymt.jcBurstVignette, 0.65f);
+        } else if (g_ymt.jcPendingChain == 2) {
+            PlaySfx(g_sfx.jjc01, 0.96f);
+            g_ymt.jcBurstVignette = std::max(g_ymt.jcBurstVignette, 0.72f);
+        } else {
+            PlaySfx(g_sfx.jjc02, 0.98f);
+            g_ymt.jcBurstVignette = std::max(g_ymt.jcBurstVignette, 0.90f);
+        }
+
+        g_state.jcDrawFlashAlpha   = 1.0f;
+        g_state.jcDrawFlashPerfect = g_ymt.jcPendingPerfect;
+    }
+
+    if (g_ymt.jcShellPending && nowSec >= g_ymt.jcShellAtSec) {
+        g_ymt.jcShellPending = false;
+
+        Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
+        Mtx44 vp{};
+        if (!QueryActiveCamera(vp, camPos, camFwd, camRight)) {
+            GetActorPos(player, camPos);
+            camPos.y += 1.6f;
+        }
+        Vec3 center = ResolveJudgementCutCenter(player, camPos, camFwd);
+        g_ymt.jcDrawAnchorWorld = center;
+        g_ymt.jcDrawAnchorValid = true;
+        bool isPerfect  = g_ymt.jcPendingPerfect;
+        bool isFinisher = g_ymt.jcPendingFinisher;
+
+        static const float kCycleWeights[3] = {0.25f, 0.25f, 0.50f};
+        float r = !isPerfect ? g_cfg.jcNormalRadius : (isFinisher ? g_cfg.jjc3Radius : g_cfg.jjc12Radius);
+
+        if (!isPerfect) {
+            // Normal JC: 3 hits (21f = 350ms, +66.7ms first hit, +116.7ms step, 25/25/50%)
+            int nHits = std::max(1, g_cfg.jcNormalHitCount);
+            float tot = g_cfg.jcBaseDamageMul;
+            double t0 = nowSec + double(g_cfg.jcNormalPulseWaitMs * 0.001f);
+            double stepSec = double(g_cfg.jcNormalPulseStepMs * 0.001f);
+            for (int p = 0; p < nHits; ++p) {
+                float w = (nHits == 3) ? kCycleWeights[p] : (1.0f / float(nHits));
+                g_ymt.cutPulses.push_back({t0 + double(p) * stepSec, center, r, tot * w, false, 0.0f});
+            }
+            static uint32_t s_sphereSeed = 100u;
+            g_ymt.activeSpheres.push_back({center, r, 0.0f, 0.74f, 0, ++s_sphereSeed, 0});
+            uint32_t fxH = SpawnWorldFX("dmc5_jc_normal_sphere_seq", center, camFwd);
+            float cw = vp.m[3][0] * center.x + vp.m[3][1] * center.y + vp.m[3][2] * center.z + vp.m[3][3];
+            LogMsg("JC Normal shell spawned: center=(%.1f,%.1f,%.1f) r=%.1f clipW=%.2f pulses=%d fx=%u",
+                   center.x, center.y, center.z, r, cw, nHits, fxH);
+        } else {
+            // Perfect JJC: 9 hits (45f = 750ms, +50.0ms first hit, +83.3ms step, 3.0x Normal total dmg!)
+            // Hits 1..8 keep Force=0 so enemies stay locked inside sphere; hit 9 of JJC #3 MAX unleashes Ragdoll burst!
+            int nHits = std::max(1, g_cfg.jjcPerfectHitCount);
+            float tot = isFinisher
+                ? std::max(g_cfg.jjc3FinisherDamageMul, g_cfg.jcBaseDamageMul * 3.0f)
+                : std::max(g_cfg.jjc12DamageMul, g_cfg.jcBaseDamageMul * 3.0f);
+            double t0 = nowSec + double(g_cfg.jjcPerfectPulseWaitMs * 0.001f);
+            double stepSec = double(g_cfg.jjcPerfectPulseStepMs * 0.001f);
+            float weightSum = 0.0f;
+            for (int p = 0; p < nHits; ++p) weightSum += kCycleWeights[p % 3];
+            for (int p = 0; p < nHits; ++p) {
+                float w = (weightSum > 0.0f) ? (kCycleWeights[p % 3] / weightSum) : (1.0f / float(nHits));
+                bool burst = isFinisher && (p == nHits - 1);
+                g_ymt.cutPulses.push_back({t0 + double(p) * stepSec, center, r, tot * w,
+                                           burst, burst ? g_cfg.jjcFinisherForce : 0.0f});
+            }
+            if (isFinisher) {
+                g_ymt.jcShatterPending = true;
+                g_ymt.jcShatterAtSec   = nowSec + 0.44;
+                g_ymt.jcShatterCenter  = center;
+            }
+            static uint32_t s_jjcSphereSeed = 500u;
+            uint8_t stepVal = isFinisher ? 3 : static_cast<uint8_t>(std::max(1, std::min(2, g_ymt.jcPendingChain)));
+            g_ymt.activeSpheres.push_back({center, r, 0.0f, isFinisher ? 0.88f : 0.78f,
+                                           isFinisher ? 2 : 1, ++s_jjcSphereSeed, stepVal});
+            uint32_t fxH = SpawnWorldFX(isFinisher ? "dmc5_jjc_finisher_sphere_seq" : "dmc5_jjc_sphere_seq",
+                                        center, camFwd);
+            float cw = vp.m[3][0] * center.x + vp.m[3][1] * center.y + vp.m[3][2] * center.z + vp.m[3][3];
+            LogMsg("JJC #%d%s shell spawned: center=(%.1f,%.1f,%.1f) r=%.1f clipW=%.2f pulses=%d dt=%.2f fx=%u",
+                   g_ymt.jcPendingChain, isFinisher ? " FINISHER" : "",
+                   center.x, center.y, center.z, r, cw, nHits, g_state.dtCurrentRunes, fxH);
+        }
+    }
+
+    if (g_ymt.jcShatterPending && nowSec >= g_ymt.jcShatterAtSec) {
+        g_ymt.jcShatterPending = false;
+        PlaySfx(g_sfx.spaceShatter, 0.88f);
+        Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
+        Mtx44 vp{};
+        QueryActiveCamera(vp, camPos, camFwd, camRight);
+        SpawnWorldFX("dmc5_jc_shatter_shake_seq", g_ymt.jcShatterCenter, camFwd);
+        g_ymt.jcBurstVignette = 1.0f;
+    }
 }
 
 void ExecuteArcSlashDamage(void* wmc, void* player, float range, float cosHalfCone, float dmgMul,
@@ -1265,28 +2078,27 @@ void ExecuteArcSlashDamage(void* wmc, void* player, float range, float cosHalfCo
     FreeTtlVec(hits);
 }
 
-void OnYamatoMeleePress(void* wmc, void* player, double nowSec, bool wDown, bool sDown) {
+void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown, bool sDown,
+                    bool shiftDown, bool backToFwd, bool fromBuffer, double prevElapsedMs) {
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
-    g_ymt.lmbHeld         = true;
-    g_ymt.lmbPressedAtSec = nowSec;
-    g_ymt.flashPinged     = false;
 
-    // 1. Check consecutive Just Judgement Cut chain window!
-    if (nowSec <= g_ymt.jcChainAcceptUntil && g_ymt.jjcChainCount < g_cfg.jjcMaxChain) {
-        CancelPendingNoto();
-        g_ymt.move = YamatoMove::JJC_ChainCharge;
-        bool onGnd = IsPlayerOnGround(player);
-        float intervalMs = !onGnd
-            ? 460.0f
-            : (g_ymt.jjcChainCount == 0 ? 480.0f : (g_ymt.jjcChainCount == 1 ? 450.0f : 420.0f));
-        g_ymt.flashAtSec = nowSec + double(intervalMs * 0.001f);
-        return;
-    }
+    YamatoMove prevMove = g_ymt.move;
 
-    // Starting a fresh move resets previous JC chain & cancels any unfinished Noto sheath click!
-    g_ymt.jjcChainCount       = 0;
-    g_ymt.normalJcUsedInChain = false;
-    g_state.currentJjcChain   = 0;
+    // Starting any fresh melee move resets any prior JC chain & cancels pending Noto/JC stages!
+    g_ymt.jjcChainCount         = 0;
+    g_state.currentJjcChain     = 0;
+    g_ymt.jcPreRollPending      = false;
+    g_ymt.jcDrawPending         = false;
+    g_ymt.jcShellPending        = false;
+    g_ymt.jcShatterPending      = false;
+    g_ymt.jcDrawAnchorValid     = false;
+    g_ymt.sheathFlashPinged     = false;
+    g_ymt.chargeCompletePinged  = false;
+    g_ymt.silentAirPreCharge    = false;
+    g_ymt.hit1Pending           = false;
+    g_ymt.hit2Pending           = false;
+    g_state.sheathFlashAlpha    = 0.0f;
+    g_state.jcClickFlashAlpha   = 0.0f;
     CancelPendingNoto();
 
     Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
@@ -1295,90 +2107,106 @@ void OnYamatoMeleePress(void* wmc, void* player, double nowSec, bool wDown, bool
     Vec3 flatFwd = VNorm({camFwd.x, 0.0f, camFwd.z}, {0.0f, 0.0f, 1.0f});
 
     bool onGround = IsPlayerOnGround(player);
-    bool backToFwd = g_lock.shiftHeld && (nowSec <= g_ymt.backToFwdUntilSec);
 
-    // 2. Aerial Moves (Aerial Cleave / Aerial Rave)
+    // 1. Aerial Moves (Aerial Cleave / Aerial Rave_1 / Aerial Rave_2)
     if (!onGround) {
-        if (g_lock.shiftHeld && sDown) {
+        g_ymt.comboStep = 0;
+        if (shiftDown && sDown) {
+            const MoveSpec& sp       = GetMoveSpec(YamatoMove::AerialCleave);
             g_ymt.move               = YamatoMove::AerialCleave;
             g_ymt.aerialCleaveLanded = false;
             g_ymt.moveStartSec       = nowSec;
-            g_ymt.moveEndSec         = nowSec + 0.78;
-            g_ymt.flashAtSec         = nowSec + 0.48;
-            TriggerWmcSlot(wmc, 2 /*UD*/, 0.78f, 1.55f);
+            g_ymt.moveEndSec         = nowSec + sp.moveEndMs * 0.001;
+            TriggerWmcSlot(wmc, 2 /*UD*/, 0.215f, 1.55f);
             PlaySfx(g_sfx.aerialCleave, 1.0f);
             ApplyActorImpulse(player, {0.0f, -14.5f, 0.0f});
+            LogMsg("YamatoAttack: move=%s step=0 onGnd=0 buffered=%d elapsed=%.1fms",
+                   sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
             LogMsg("Yamato move: AerialCleave (onGnd=0 pwFlags=0x%X)", GetActorPhysicsFlags(player));
             g_ymt.hit1Pending     = true;
             g_ymt.hit1AtSec       = nowSec + 0.14;
             g_ymt.notoPending     = true;
-            g_ymt.notoAtSec       = nowSec + 0.92;
+            g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
             g_ymt.notoRewardRunes = g_cfg.dtGainNotoSkill;
             g_ymt.notoIsFull      = true;
         } else {
             g_ymt.pingPongNormal  = (g_ymt.pingPongNormal == 1) ? 0 : 1;
-            g_ymt.move            = (g_ymt.pingPongNormal == 1) ? YamatoMove::AerialRave_1 : YamatoMove::AerialRave_2;
+            YamatoMove airMove    = (g_ymt.pingPongNormal == 1) ? YamatoMove::AerialRave_1 : YamatoMove::AerialRave_2;
+            const MoveSpec& sp    = GetMoveSpec(airMove);
+            g_ymt.move            = airMove;
             g_ymt.moveStartSec    = nowSec;
-            g_ymt.moveEndSec      = nowSec + 0.56;
-            g_ymt.flashAtSec      = nowSec + 0.42;
-            TriggerWmcSlot(wmc, g_ymt.pingPongNormal, 0.56f, 1.45f);
+            g_ymt.moveEndSec      = nowSec + sp.moveEndMs * 0.001;
+            TriggerWmcSlot(wmc, g_ymt.pingPongNormal, (g_ymt.pingPongNormal == 1) ? 0.125f : 0.135f, 1.45f);
             PlaySfx((g_ymt.pingPongNormal == 1) ? g_sfx.slash1 : g_sfx.slash2, 0.95f);
-            ApplyActorImpulse(player, {0.0f, 2.8f, 0.0f});
-            LogMsg("Yamato move: AerialRave_%d (slot=%d onGnd=0 pwFlags=0x%X)",
-                   (g_ymt.pingPongNormal == 1) ? 1 : 2, g_ymt.pingPongNormal, GetActorPhysicsFlags(player));
+            // Cap AerialRave upward micro-lifts per jump (aerialLiftMaxCount = 3) so rapid spam cannot fly infinitely!
+            if (g_ymt.aerialSwingLiftUsed < g_cfg.aerialLiftMaxCount) {
+                g_ymt.aerialSwingLiftUsed += 1;
+                ApplyActorImpulse(player, {0.0f, 2.8f, 0.0f});
+            }
+            int airStep = (airMove == YamatoMove::AerialRave_1) ? 1 : 2;
+            LogMsg("YamatoAttack: move=%s step=%d onGnd=0 buffered=%d elapsed=%.1fms",
+                   sp.name, airStep, fromBuffer ? 1 : 0, prevElapsedMs);
+            LogMsg("Yamato move: AerialRave_%d (slot=%d onGnd=0 pwFlags=0x%X lifts=%d/%d)",
+                   airStep, g_ymt.pingPongNormal, GetActorPhysicsFlags(player),
+                   g_ymt.aerialSwingLiftUsed, g_cfg.aerialLiftMaxCount);
             g_ymt.hit1Pending     = true;
-            g_ymt.hit1AtSec       = nowSec + 0.10;
+            g_ymt.hit1AtSec       = nowSec + ((airStep == 1) ? 0.1000 : 0.1333);
             g_ymt.notoPending     = true;
-            g_ymt.notoAtSec       = nowSec + 0.85;
+            g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
             g_ymt.notoRewardRunes = g_cfg.dtGainNotoShort;
             g_ymt.notoIsFull      = false;
         }
         return;
     }
 
-    // 3. Void Slash (Shift + S->W + LMB): dimensional rift time-slow & gather!
+    // 2. Void Slash (Shift + S->W + LMB): dimensional rift time-slow & gather!
     if (backToFwd) {
         g_ymt.backToFwdUntilSec = 0.0;
+        g_ymt.comboStep         = 0;
+        const MoveSpec& sp      = GetMoveSpec(YamatoMove::VoidSlash);
         g_ymt.move              = YamatoMove::VoidSlash;
         g_ymt.moveStartSec      = nowSec;
-        g_ymt.moveEndSec        = nowSec + 0.82;
-        g_ymt.flashAtSec        = nowSec + 0.50;
+        g_ymt.moveEndSec        = nowSec + sp.moveEndMs * 0.001;
         g_ymt.pingPongIai       = (g_ymt.pingPongIai == 10) ? 11 : 10;
-        TriggerWmcSlot(wmc, g_ymt.pingPongIai, 0.82f, 1.25f);
+        TriggerWmcSlot(wmc, g_ymt.pingPongIai, 0.135f, 1.25f);
         PlaySfx(g_sfx.voidSlash, 1.0f);
 
         Vec3 pPos{};
         GetActorPos(player, pPos);
         Vec3 riftPos = {pPos.x + flatFwd.x * 2.4f, pPos.y + 1.05f, pPos.z + flatFwd.z * 2.4f};
         uint32_t fxH = SpawnWorldFX("dmc5_void_slash_seq", riftPos, flatFwd);
-        g_ymt.activeSpheres.push_back({riftPos, 2.6f, 0.0f, 0.44f, 3});
+        static uint32_t s_voidSeed = 900u;
+        g_ymt.activeSpheres.push_back({riftPos, 2.6f, 0.0f, 0.54f, 3, ++s_voidSeed});
+        LogMsg("YamatoAttack: move=%s step=0 onGnd=1 buffered=%d elapsed=%.1fms",
+               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         LogMsg("Yamato move: VoidSlash fx=%u", fxH);
 
         g_ymt.hit1Pending     = true;
         g_ymt.hit1AtSec       = nowSec + 0.12;
         g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + 1.02;
+        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
         g_ymt.notoRewardRunes = 1.00f;
         g_ymt.notoIsFull      = true;
         return;
     }
 
-    // 4. Rapid Slash (Shift + W + LMB): high-speed forward dash + delayed multi-hit wake!
-    if (g_lock.shiftHeld && wDown) {
+    // 3. Rapid Slash (Shift + W + LMB): high-speed forward dash + delayed multi-hit wake!
+    if (shiftDown && wDown) {
+        g_ymt.comboStep    = 0;
+        const MoveSpec& sp = GetMoveSpec(YamatoMove::RapidSlash);
         g_ymt.move         = YamatoMove::RapidSlash;
         g_ymt.moveStartSec = nowSec;
-        g_ymt.moveEndSec   = nowSec + 0.64;
-        g_ymt.flashAtSec   = nowSec + 0.40;
-        TriggerWmcSlot(wmc, 1 /*LR*/, 0.64f, 1.75f);
+        g_ymt.moveEndSec   = nowSec + sp.moveEndMs * 0.001;
+        TriggerWmcSlot(wmc, 1 /*LR*/, 0.105f, 1.75f);
         PlaySfx(g_sfx.rapidSlash, 1.0f);
 
-        // Verified: RVA 0x00D45B90 is camera look-angle restriction, NOT step-move!
-        // Drive clean collision-safe forward dash strictly via engine AddVelocity (vcall[+0x418]).
         float dist = g_cfg.rapidSlashDashDist;
         g_ymt.rapidDashDir      = flatFwd;
         g_ymt.rapidDashUntilSec = nowSec + 0.22;
         ApplyActorImpulse(player, VMul(flatFwd, 15.5f));
 
+        LogMsg("YamatoAttack: move=%s step=0 onGnd=1 buffered=%d elapsed=%.1fms",
+               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         Vec3 pPos{};
         if (GetActorPos(player, pPos)) {
             LogMsg("Yamato move: RapidSlash (pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
@@ -1394,117 +2222,249 @@ void OnYamatoMeleePress(void* wmc, void* player, double nowSec, bool wDown, bool
         g_ymt.hit1Pending     = true;
         g_ymt.hit1AtSec       = nowSec + 0.08;
         g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + 0.88;
+        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
         g_ymt.notoRewardRunes = g_cfg.dtGainNotoSkill;
         g_ymt.notoIsFull      = true;
         return;
     }
 
-    // 5. Upper Slash (Shift + S + LMB): vertical upward Ragdoll launch + hold-to-jump!
-    if (g_lock.shiftHeld && sDown) {
+    // 4. Upper Slash (Shift + S + LMB): vertical upward Ragdoll launch + hold-to-jump!
+    if (shiftDown && sDown) {
+        g_ymt.comboStep        = 0;
+        const MoveSpec& sp     = GetMoveSpec(YamatoMove::UpperSlash);
         g_ymt.move             = YamatoMove::UpperSlash;
         g_ymt.upperJumpChecked = false;
         g_ymt.moveStartSec     = nowSec;
-        g_ymt.moveEndSec       = nowSec + 0.68;
-        g_ymt.flashAtSec       = nowSec + 0.44;
-        TriggerWmcSlot(wmc, 0 /*RL*/, 0.68f, 1.50f);
+        g_ymt.moveEndSec       = nowSec + sp.moveEndMs * 0.001;
+        TriggerWmcSlot(wmc, 0 /*RL*/, 0.130f, 1.50f);
         PlaySfx(g_sfx.upperSlash, 1.0f);
+        LogMsg("YamatoAttack: move=%s step=0 onGnd=1 buffered=%d elapsed=%.1fms",
+               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         LogMsg("Yamato move: UpperSlash");
 
         g_ymt.hit1Pending     = true;
         g_ymt.hit1AtSec       = nowSec + 0.10;
         g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + 0.90;
+        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
         g_ymt.notoRewardRunes = g_cfg.dtGainNotoSkill;
         g_ymt.notoIsFull      = true;
         return;
     }
 
-    // 6. Ground Neutral Yamato Combo A (1 -> 2 -> 3)
-    if (nowSec > g_ymt.moveEndSec + 0.42 || g_ymt.comboStep >= 3 || g_ymt.comboStep < 0) {
-        g_ymt.comboStep = 1;
-    } else {
+    // 5. Ground Neutral Yamato Combo A (1 -> 2 -> 3)
+    bool canAdvanceCombo = (prevMove == YamatoMove::ComboA_1 || prevMove == YamatoMove::ComboA_2) &&
+                           (nowSec <= g_ymt.comboChainExpireSec) &&
+                           (g_ymt.comboStep >= 1 && g_ymt.comboStep < 3);
+    if (canAdvanceCombo) {
         g_ymt.comboStep += 1;
+    } else {
+        g_ymt.comboStep = 1;
     }
 
     if (g_ymt.comboStep == 1) {
-        g_ymt.move            = YamatoMove::ComboA_1;
-        g_ymt.moveStartSec    = nowSec;
-        g_ymt.moveEndSec      = nowSec + 0.54;
-        g_ymt.flashAtSec      = nowSec + double(g_cfg.jcFlashChargeMs * 0.001f); // 440ms!
-        TriggerWmcSlot(wmc, 1 /*LR*/, 0.54f, 1.42f);
+        const MoveSpec& sp        = GetMoveSpec(YamatoMove::ComboA_1);
+        g_ymt.move                = YamatoMove::ComboA_1;
+        g_ymt.moveStartSec        = nowSec;
+        g_ymt.moveEndSec          = nowSec + sp.moveEndMs * 0.001;
+        g_ymt.comboChainExpireSec = nowSec + double((sp.wmcDurMs + g_cfg.comboResetGraceMs) * 0.001f);
+        TriggerWmcSlot(wmc, 1 /*LR*/, 0.125f, 1.42f);
         PlaySfx(g_sfx.slash1, 0.95f);
+        LogMsg("YamatoAttack: move=%s step=1 onGnd=1 buffered=%d elapsed=%.1fms",
+               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         LogMsg("Yamato move: ComboA_1 (slot=1 onGnd=1 pwFlags=0x%X wmc=%p)", GetActorPhysicsFlags(player), wmc);
         g_ymt.hit1Pending     = true;
-        g_ymt.hit1AtSec       = nowSec + 0.10;
+        g_ymt.hit1AtSec       = nowSec + 0.1667; // 10f
         g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + 0.88;
+        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
         g_ymt.notoRewardRunes = g_cfg.dtGainNotoShort;
         g_ymt.notoIsFull      = false;
     } else if (g_ymt.comboStep == 2) {
-        g_ymt.move            = YamatoMove::ComboA_2;
-        g_ymt.moveStartSec    = nowSec;
-        g_ymt.moveEndSec      = nowSec + 0.56;
-        g_ymt.flashAtSec      = nowSec + 0.45;
-        TriggerWmcSlot(wmc, 0 /*RL*/, 0.56f, 1.42f);
+        const MoveSpec& sp        = GetMoveSpec(YamatoMove::ComboA_2);
+        g_ymt.move                = YamatoMove::ComboA_2;
+        g_ymt.moveStartSec        = nowSec;
+        g_ymt.moveEndSec          = nowSec + sp.moveEndMs * 0.001;
+        g_ymt.comboChainExpireSec = nowSec + double((sp.wmcDurMs + g_cfg.comboResetGraceMs) * 0.001f);
+        TriggerWmcSlot(wmc, 0 /*RL*/, 0.135f, 1.42f);
         PlaySfx(g_sfx.slash2, 0.98f);
+        LogMsg("YamatoAttack: move=%s step=2 onGnd=1 buffered=%d elapsed=%.1fms",
+               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         LogMsg("Yamato move: ComboA_2 (slot=0 wmc=%p)", wmc);
         g_ymt.hit1Pending     = true;
-        g_ymt.hit1AtSec       = nowSec + 0.11;
+        g_ymt.hit1AtSec       = nowSec + 0.1167; // 7f
         g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + 0.90;
+        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
         g_ymt.notoRewardRunes = g_cfg.dtGainNotoShort;
         g_ymt.notoIsFull      = false;
     } else {
-        g_ymt.move            = YamatoMove::ComboA_3;
-        g_ymt.moveStartSec    = nowSec;
-        g_ymt.moveEndSec      = nowSec + 0.76;
-        g_ymt.flashAtSec      = nowSec + 0.52;
-        g_ymt.pingPongIai     = (g_ymt.pingPongIai == 10) ? 11 : 10;
-        TriggerWmcSlot(wmc, g_ymt.pingPongIai, 0.76f, 1.28f);
+        const MoveSpec& sp        = GetMoveSpec(YamatoMove::ComboA_3);
+        g_ymt.move                = YamatoMove::ComboA_3;
+        g_ymt.moveStartSec        = nowSec;
+        g_ymt.moveEndSec          = nowSec + sp.moveEndMs * 0.001;
+        g_ymt.comboChainExpireSec = 0.0;
+        g_ymt.pingPongIai         = (g_ymt.pingPongIai == 10) ? 11 : 10;
+        TriggerWmcSlot(wmc, g_ymt.pingPongIai, 0.130f, 1.28f);
         PlaySfx(g_sfx.slash3, 1.0f);
+        LogMsg("YamatoAttack: move=%s step=3 onGnd=1 buffered=%d elapsed=%.1fms",
+               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         LogMsg("Yamato move: ComboA_3 (slot=%d wmc=%p)", g_ymt.pingPongIai, wmc);
         g_ymt.hit1Pending     = true;
-        g_ymt.hit1AtSec       = nowSec + 0.10;
+        g_ymt.hit1AtSec       = nowSec + 0.1333; // 8f
         g_ymt.hit2Pending     = true;
-        g_ymt.hit2AtSec       = nowSec + 0.27;
+        g_ymt.hit2AtSec       = nowSec + 0.3333; // 20f
         g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + 1.12;
+        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
         g_ymt.notoRewardRunes = g_cfg.dtGainNotoFull; // Full Chiburi + Noto click +1.20 DT!
         g_ymt.notoIsFull      = true;
+    }
+}
+
+void OnYamatoMeleePress(void* wmc, void* player, double nowSec, bool wDown, bool sDown) {
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
+
+    // Track A: Always begin fresh background charge hold on LMB positive edge (unless MAX Filter=64 forbids it)
+    g_ymt.lmbHeld              = true;
+    g_ymt.lmbPressedAtSec      = nowSec;
+    g_ymt.chargeAccumMs        = 0.0;
+    g_ymt.chargeCompletePinged = false;
+
+    bool shiftDown = g_lock.shiftHeld;
+    bool backToFwd = shiftDown && (nowSec <= g_ymt.backToFwdUntilSec);
+
+    // Jump_Startup silent pre-charge grace (Space jump <= 85ms): hold LMB silently without swinging AerialRave_1!
+    if (g_ymt.move == YamatoMove::None) {
+        double sinceJumpMs = (nowSec - g_ymt.spacePressedAtSec) * 1000.0;
+        if (sinceJumpMs >= 0.0 && sinceJumpMs <= double(g_cfg.jumpPreChargeGraceMs)) {
+            g_ymt.silentAirPreCharge = true;
+            g_ymt.sheathFlashPinged  = false;
+            LogMsg("YamatoInput: JUMP_PRECHARGE elapsed=%.1fms (<= %.1fms)",
+                   sinceJumpMs, g_cfg.jumpPreChargeGraceMs);
+            return;
+        }
+        // Neutral idle -> fire melee move immediately!
+        StartMeleeMove(wmc, player, nowSec, wDown, sDown, shiftDown, backToFwd, false, 0.0);
+        return;
+    }
+
+    // Active move: enforce strict startup protection (< AR) vs AttackReserve buffer ([AR, AS)) vs cancel (>= AS)!
+    const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+    double elapsedMs   = (nowSec - g_ymt.moveStartSec) * 1000.0;
+
+    if (elapsedMs >= sp.asMs) {
+        StartMeleeMove(wmc, player, nowSec, wDown, sDown, shiftDown, backToFwd, false, elapsedMs);
+    } else if (elapsedMs >= sp.arStartMs) {
+        // Inside AttackReserve window: buffer cleanly (never interrupt active swing or drop hit!)
+        g_ymt.bufferedMeleeAttack = true;
+        g_ymt.bufferedAtSec       = nowSec;
+        g_ymt.bufferedWDown       = wDown;
+        g_ymt.bufferedSDown       = sDown;
+        g_ymt.bufferedShiftDown   = shiftDown;
+        g_ymt.bufferedBackToFwd   = backToFwd;
+    } else {
+        // Inside startup/active protection (< AR): ignore new attack trigger (Track A still charges silently!)
+        if (!sp.isJcMove || sp.isMaxCap) {
+            LogMsg("YamatoInput: IGNORED_IN_STARTUP move=%s elapsed=%.1fms (< reserve=%.1fms)",
+                   sp.name, elapsedMs, sp.arStartMs);
+        }
     }
 }
 
 void OnYamatoMeleeRelease(void* wmc, void* player, double nowSec) {
     if (!g_ymt.lmbHeld) return;
     g_ymt.lmbHeld = false;
-    if (!IsValidPtr(wmc) || !IsValidPtr(player) || g_ymt.flashAtSec <= 0.0) return;
 
-    double delta = nowSec - g_ymt.flashAtSec;
-    bool onGnd = IsPlayerOnGround(player);
-    double justWin = double((onGnd ? g_cfg.jcJustWindowGroundMs : g_cfg.jcJustWindowAirMs) * 0.001f);
-    bool inChainOnlyJust = (g_ymt.move == YamatoMove::JJC_ChainCharge) ||
-                           (g_ymt.jjcChainCount > 0) || g_ymt.normalJcUsedInChain;
+    double holdMs    = (nowSec - g_ymt.lmbPressedAtSec) * 1000.0;
+    double chargeMs  = g_ymt.chargeAccumMs;
+    g_ymt.chargeAccumMs = 0.0;
 
-    if (delta >= -0.016 && delta <= justWin) {
-        // Frame-perfect Just Judgement Cut!
-        FireJudgementCut(wmc, player, nowSec, true);
-    } else if (delta > justWin) {
-        // Late release: 1st cut becomes Normal JC; 2nd+ cut strictly ends chain per DMC5 rules!
-        if (!inChainOnlyJust) {
-            FireJudgementCut(wmc, player, nowSec, false);
-        } else {
-            g_ymt.move = YamatoMove::None;
-            g_ymt.jjcChainCount = 0;
-            g_ymt.normalJcUsedInChain = false;
-            g_state.currentJjcChain = 0;
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
+
+    YamatoMove curMove = g_ymt.move;
+    const MoveSpec& sp = GetMoveSpec(curMove);
+    double elapsedMs   = (curMove == YamatoMove::None) ? 0.0 : (nowSec - g_ymt.moveStartSec) * 1000.0;
+    bool onGnd         = IsPlayerOnGround(player);
+    double threshMs    = double(g_cfg.jcChargeThresholdMs);
+
+    auto logRel = [&](const char* verdict, int chainOut) {
+        LogMsg("YamatoRelease: move=%s onGnd=%d hold=%.1fms charge=%.1fms elapsed=%.1fms verdict=%s chain=%d",
+               sp.name, onGnd ? 1 : 0, holdMs, chargeMs, elapsedMs, verdict, chainOut);
+    };
+
+    // Case 1: Inside any Judgement Cut / JJC move timeline (400..414)
+    if (sp.isJcMove) {
+        // 1a. MAX Cap (JJC #3 Filter=64): NO 4th JJC possible!
+        if (sp.isMaxCap) {
+            if (holdMs >= threshMs && !g_ymt.bufferedMeleeAttack) {
+                logRel("CHAIN_MAX_CAP", g_ymt.jjcChainCount);
+            } else {
+                logRel("NONE_SUB500", g_ymt.jjcChainCount);
+            }
+            return;
         }
-    } else if (g_ymt.move == YamatoMove::JJC_ChainCharge) {
-        // Released too early during chain charge -> chain ends cleanly
-        g_ymt.move = YamatoMove::None;
-        g_ymt.jjcChainCount = 0;
-        g_ymt.normalJcUsedInChain = false;
-        g_state.currentJjcChain = 0;
+        // 1b. Non-MAX JC/JJC: if user tapped in [AR, AS) to queue neutral slash, preserve buffer & never misfire JC!
+        if (g_ymt.bufferedMeleeAttack) {
+            logRel("NONE_SUB500", g_ymt.jjcChainCount);
+            return;
+        }
+        // 1c. Inside JR window [jrStartMs, jrEndMs)
+        if (elapsedMs >= sp.jrStartMs && elapsedMs < sp.jrEndMs) {
+            if (chargeMs >= threshMs) {
+                int nextChain = std::min(g_cfg.jjcMaxChain, g_ymt.jjcChainCount + 1);
+                logRel("JJC_PERFECT", nextChain);
+                FireJudgementCut(wmc, player, nowSec, true, sp.isAir);
+            } else {
+                // E7: Re-press gap was too wide (e.g. ground gap > 126.2ms) -> charge < 500ms!
+                logRel("CHAIN_CHARGE_SHORT", g_ymt.jjcChainCount);
+            }
+            return;
+        }
+        // 1d. Released BEFORE JR window opened (E6)
+        if (elapsedMs < sp.jrStartMs) {
+            if (holdMs >= 150.0) {
+                logRel("CHAIN_TOO_EARLY", g_ymt.jjcChainCount);
+            } else {
+                logRel("NONE_SUB500", g_ymt.jjcChainCount);
+            }
+            return;
+        }
+        // 1e. Released AFTER JR window closed (E8): NEVER downgrade Cut #2/#3/#4 to Normal JC!
+        if (chargeMs >= threshMs || holdMs >= 200.0) {
+            logRel("CHAIN_TOO_LATE", g_ymt.jjcChainCount);
+        } else {
+            logRel("NONE_SUB500", g_ymt.jjcChainCount);
+        }
+        return;
+    }
+
+    // Case 2: Neutral idle / Jump_Startup silent pre-charge / non-JC melee move
+    if (chargeMs < threshMs) {
+        logRel("NONE_SUB500", 0);
+        return;
+    }
+
+    // Charged >= 500.0ms while idle / Jump_Startup silent pre-charge (E5)
+    if (curMove == YamatoMove::None) {
+        bool useAir = !onGnd || (g_ymt.silentAirPreCharge && (nowSec - g_ymt.spacePressedAtSec) <= 0.85);
+        logRel("JC_NORMAL", 0);
+        FireJudgementCut(wmc, player, nowSec, false, useAir);
+        return;
+    }
+
+    // Charged >= 500.0ms during neutral melee move (ComboA_1/2/3, AerialRave_1/2, or compat skill)
+    if (sp.jrStartMs >= 0.0 && elapsedMs >= sp.jrStartMs && elapsedMs < sp.jrEndMs) {
+        // E3: Frame-perfect Just Release -> Perfect JJC #1!
+        logRel("JJC_PERFECT", 1);
+        FireJudgementCut(wmc, player, nowSec, true, sp.isAir);
+    } else if (sp.jcStartMs >= 0.0 && elapsedMs >= sp.jcStartMs && elapsedMs <= sp.jcEndMs) {
+        // E4: After JR window -> Normal JC (chain stays 0, still allows +3 JJCs!)
+        logRel("JC_NORMAL", 0);
+        FireJudgementCut(wmc, player, nowSec, false, sp.isAir);
+    } else if (sp.jrStartMs >= 0.0 && elapsedMs < sp.jrStartMs) {
+        // Released before JR window opened -> no JC!
+        logRel("CHAIN_TOO_EARLY", 0);
+    } else {
+        // Past move timeline end while still holding charged LMB -> fallback Normal JC!
+        logRel("JC_NORMAL", 0);
+        FireJudgementCut(wmc, player, nowSec, false, !onGnd);
     }
 }
 
@@ -2190,6 +3150,238 @@ bool g_prevHoldingLog = false;
 int  g_prevInputGateLog = -1;
 int  g_prevMenuLog = -1;
 
+// =========================================================================
+// Opt-in In-Process QPC Preset Player (strictly disabled unless EnableTestPresetPlayback=1)
+// =========================================================================
+enum class PresetEvtType {
+    LmbDown, LmbUp, RmbDown, RmbUp,
+    SpaceDown, SpaceUp, ShiftDown, ShiftUp,
+    WDown, WUp, SDown, SUp
+};
+
+struct PresetEvent {
+    double        tMs  = 0.0;
+    PresetEvtType type = PresetEvtType::LmbDown;
+};
+
+struct PresetBlock {
+    std::string              name;
+    double                   postWaitMs = 1200.0;
+    std::vector<PresetEvent> events;
+};
+
+struct PresetPlayerState {
+    double                   lastPollSec   = 0.0;
+    std::vector<PresetBlock> queue;
+    size_t                   curBlockIdx   = 0;
+    bool                     active        = false;
+    bool                     inBlock       = false;
+    double                   waitStartSec  = 0.0;
+    double                   blockStartSec = 0.0;
+    size_t                   nextEventIdx  = 0;
+    double                   lastEventMs   = 0.0;
+
+    bool vLmb   = false;
+    bool vRmb   = false;
+    bool vSpace = false;
+    bool vShift = false;
+    bool vW     = false;
+    bool vS     = false;
+
+    void ClearVirtualButtons() {
+        vLmb = vRmb = vSpace = vShift = vW = vS = false;
+    }
+} g_presetPlayer;
+
+bool ParsePresetEventToken(const char* tok, PresetEvtType& outType) {
+    if (!tok || !tok[0]) return false;
+    if (_stricmp(tok, "LMB_DOWN")   == 0) { outType = PresetEvtType::LmbDown;   return true; }
+    if (_stricmp(tok, "LMB_UP")     == 0) { outType = PresetEvtType::LmbUp;     return true; }
+    if (_stricmp(tok, "RMB_DOWN")   == 0) { outType = PresetEvtType::RmbDown;   return true; }
+    if (_stricmp(tok, "RMB_UP")     == 0) { outType = PresetEvtType::RmbUp;     return true; }
+    if (_stricmp(tok, "SPACE_DOWN") == 0) { outType = PresetEvtType::SpaceDown; return true; }
+    if (_stricmp(tok, "SPACE_UP")   == 0) { outType = PresetEvtType::SpaceUp;   return true; }
+    if (_stricmp(tok, "SHIFT_DOWN") == 0) { outType = PresetEvtType::ShiftDown; return true; }
+    if (_stricmp(tok, "SHIFT_UP")   == 0) { outType = PresetEvtType::ShiftUp;   return true; }
+    if (_stricmp(tok, "W_DOWN")     == 0) { outType = PresetEvtType::WDown;     return true; }
+    if (_stricmp(tok, "W_UP")       == 0) { outType = PresetEvtType::WUp;       return true; }
+    if (_stricmp(tok, "S_DOWN")     == 0) { outType = PresetEvtType::SDown;     return true; }
+    if (_stricmp(tok, "S_UP")       == 0) { outType = PresetEvtType::SUp;       return true; }
+    return false;
+}
+
+void TryPollPresetQueue(double nowSec) {
+    if (!g_cfg.enableTestPresetPlayback || g_presetPlayer.active || !g_modDir[0]) return;
+    if (g_presetPlayer.lastPollSec > 0.0 && (nowSec - g_presetPlayer.lastPollSec) < 0.25) return;
+    g_presetPlayer.lastPollSec = nowSec;
+
+    char qPath[MAX_PATH] = {};
+    char donePath[MAX_PATH] = {};
+    std::snprintf(qPath, sizeof(qPath), "%s\\preset_queue.txt", g_modDir);
+    DWORD attr = GetFileAttributesA(qPath);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    FILE* fp = std::fopen(qPath, "rb");
+    if (!fp) return;
+
+    std::vector<PresetBlock> parsed;
+    bool inCur = false;
+    PresetBlock cur{};
+    char lineBuf[512] = {};
+    while (std::fgets(lineBuf, sizeof(lineBuf), fp)) {
+        char* p = lineBuf;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        // Strip UTF-8 BOM if present on first line
+        if (static_cast<unsigned char>(p[0]) == 0xEF &&
+            static_cast<unsigned char>(p[1]) == 0xBB &&
+            static_cast<unsigned char>(p[2]) == 0xBF) {
+            p += 3;
+        }
+        if (*p == '\0' || *p == '#' || *p == ';') continue;
+
+        char tok1[128] = {};
+        char tok2[128] = {};
+        double val3 = 1200.0;
+        int n = std::sscanf(p, "%127s %127s %lf", tok1, tok2, &val3);
+        if (n <= 0) continue;
+
+        if (_stricmp(tok1, "PRESET") == 0 && n >= 2) {
+            if (inCur) {
+                std::stable_sort(cur.events.begin(), cur.events.end(),
+                                 [](const PresetEvent& a, const PresetEvent& b) { return a.tMs < b.tMs; });
+                parsed.push_back(std::move(cur));
+            }
+            cur = PresetBlock{};
+            cur.name = tok2;
+            cur.postWaitMs = (n >= 3 && val3 >= 0.0) ? val3 : 1200.0;
+            inCur = true;
+        } else if (_stricmp(tok1, "END") == 0) {
+            if (inCur) {
+                std::stable_sort(cur.events.begin(), cur.events.end(),
+                                 [](const PresetEvent& a, const PresetEvent& b) { return a.tMs < b.tMs; });
+                parsed.push_back(std::move(cur));
+                cur = PresetBlock{};
+                inCur = false;
+            }
+        } else if (inCur && n >= 2) {
+            char* endPtr = nullptr;
+            double tMs = std::strtod(tok1, &endPtr);
+            PresetEvtType evtType{};
+            if (endPtr != tok1 && ParsePresetEventToken(tok2, evtType)) {
+                cur.events.push_back({std::max(0.0, tMs), evtType});
+            }
+        }
+    }
+    std::fclose(fp);
+
+    if (inCur && !cur.name.empty()) {
+        std::stable_sort(cur.events.begin(), cur.events.end(),
+                         [](const PresetEvent& a, const PresetEvent& b) { return a.tMs < b.tMs; });
+        parsed.push_back(std::move(cur));
+    }
+
+    std::snprintf(donePath, sizeof(donePath), "%s\\preset_queue.done.txt", g_modDir);
+    MoveFileExA(qPath, donePath, MOVEFILE_REPLACE_EXISTING);
+
+    if (parsed.empty()) {
+        LogMsg("PresetQueue: preset_queue.txt contained 0 valid blocks (moved to preset_queue.done.txt)");
+        return;
+    }
+
+    g_presetPlayer.queue        = std::move(parsed);
+    g_presetPlayer.curBlockIdx  = 0;
+    g_presetPlayer.active       = true;
+    g_presetPlayer.inBlock      = false;
+    g_presetPlayer.waitStartSec = nowSec;
+    g_presetPlayer.ClearVirtualButtons();
+    LogMsg("PresetQueue: loaded %zu preset(s) from preset_queue.txt", g_presetPlayer.queue.size());
+}
+
+void TickPresetPlayer(double nowSec, bool onGndNow) {
+    if (!g_presetPlayer.active) return;
+    if (g_presetPlayer.curBlockIdx >= g_presetPlayer.queue.size()) {
+        g_presetPlayer.ClearVirtualButtons();
+        g_presetPlayer.active = false;
+        g_presetPlayer.inBlock = false;
+        g_presetPlayer.queue.clear();
+        return;
+    }
+
+    const PresetBlock& blk = g_presetPlayer.queue[g_presetPlayer.curBlockIdx];
+
+    if (!g_presetPlayer.inBlock) {
+        bool ready = (g_ymt.move == YamatoMove::None && onGndNow) ||
+                     ((nowSec - g_presetPlayer.waitStartSec) >= 3.0);
+        if (!ready) {
+            g_presetPlayer.ClearVirtualButtons();
+            return;
+        }
+
+        // Start preset block from pristine idle grounded state
+        g_presetPlayer.ClearVirtualButtons();
+        g_ymt.jjcChainCount       = 0;
+        g_state.currentJjcChain   = 0;
+        g_ymt.comboStep           = 0;
+        g_ymt.comboChainExpireSec = 0.0;
+        g_ymt.bufferedMeleeAttack = false;
+
+        g_presetPlayer.inBlock       = true;
+        g_presetPlayer.blockStartSec = nowSec;
+        g_presetPlayer.nextEventIdx  = 0;
+        g_presetPlayer.lastEventMs   = blk.events.empty() ? 0.0 : blk.events.back().tMs;
+        LogMsg("PresetStart: %s events=%zu postWaitMs=%.1f",
+               blk.name.c_str(), blk.events.size(), blk.postWaitMs);
+    }
+
+    double elMs = (nowSec - g_presetPlayer.blockStartSec) * 1000.0;
+    bool lmbChg = false, rmbChg = false, spcChg = false, shfChg = false, wChg = false, sChg = false;
+    while (g_presetPlayer.nextEventIdx < blk.events.size() &&
+           blk.events[g_presetPlayer.nextEventIdx].tMs <= elMs) {
+        const PresetEvent& ev = blk.events[g_presetPlayer.nextEventIdx];
+        // Prevent opposite edges of the same button from cancelling each other inside a single frame
+        bool conflict = false;
+        switch (ev.type) {
+            case PresetEvtType::LmbDown:   case PresetEvtType::LmbUp:   conflict = lmbChg; break;
+            case PresetEvtType::RmbDown:   case PresetEvtType::RmbUp:   conflict = rmbChg; break;
+            case PresetEvtType::SpaceDown: case PresetEvtType::SpaceUp: conflict = spcChg; break;
+            case PresetEvtType::ShiftDown: case PresetEvtType::ShiftUp: conflict = shfChg; break;
+            case PresetEvtType::WDown:     case PresetEvtType::WUp:     conflict = wChg;   break;
+            case PresetEvtType::SDown:     case PresetEvtType::SUp:     conflict = sChg;   break;
+        }
+        if (conflict) break;
+
+        switch (ev.type) {
+            case PresetEvtType::LmbDown:   g_presetPlayer.vLmb   = true;  lmbChg = true; break;
+            case PresetEvtType::LmbUp:     g_presetPlayer.vLmb   = false; lmbChg = true; break;
+            case PresetEvtType::RmbDown:   g_presetPlayer.vRmb   = true;  rmbChg = true; break;
+            case PresetEvtType::RmbUp:     g_presetPlayer.vRmb   = false; rmbChg = true; break;
+            case PresetEvtType::SpaceDown: g_presetPlayer.vSpace = true;  spcChg = true; break;
+            case PresetEvtType::SpaceUp:   g_presetPlayer.vSpace = false; spcChg = true; break;
+            case PresetEvtType::ShiftDown: g_presetPlayer.vShift = true;  shfChg = true; break;
+            case PresetEvtType::ShiftUp:   g_presetPlayer.vShift = false; shfChg = true; break;
+            case PresetEvtType::WDown:     g_presetPlayer.vW     = true;  wChg   = true; break;
+            case PresetEvtType::WUp:       g_presetPlayer.vW     = false; wChg   = true; break;
+            case PresetEvtType::SDown:     g_presetPlayer.vS     = true;  sChg   = true; break;
+            case PresetEvtType::SUp:       g_presetPlayer.vS     = false; sChg   = true; break;
+        }
+        g_presetPlayer.nextEventIdx += 1;
+    }
+
+    if (g_presetPlayer.nextEventIdx >= blk.events.size() &&
+        elMs >= (g_presetPlayer.lastEventMs + blk.postWaitMs)) {
+        g_presetPlayer.ClearVirtualButtons();
+        LogMsg("PresetEnd: %s elapsedMs=%.1f", blk.name.c_str(), elMs);
+        g_presetPlayer.inBlock      = false;
+        g_presetPlayer.curBlockIdx += 1;
+        g_presetPlayer.waitStartSec = nowSec;
+        if (g_presetPlayer.curBlockIdx >= g_presetPlayer.queue.size()) {
+            g_presetPlayer.active = false;
+            g_presetPlayer.queue.clear();
+            LogMsg("PresetQueue: all presets completed.");
+        }
+    }
+}
+
 struct AtomicTickGuard {
     std::atomic<bool>& flag;
     ~AtomicTickGuard() { flag.store(false, std::memory_order_release); }
@@ -2218,9 +3410,18 @@ void TickCombatFrame() {
     dt = std::max(0.0005f, std::min(0.10f, dt));
 
     if (g_state.dtFlashTimer > 0.0f) g_state.dtFlashTimer = std::max(0.0f, g_state.dtFlashTimer - dt);
-    if (g_state.sheathFlashAlpha > 0.0f) g_state.sheathFlashAlpha = std::max(0.0f, g_state.sheathFlashAlpha - dt * 4.2f);
+    if (g_state.sheathFlashAlpha > 0.0f) g_state.sheathFlashAlpha = std::max(0.0f, g_state.sheathFlashAlpha - dt * 9.0f);
+    if (g_state.jcDrawFlashAlpha > 0.0f) g_state.jcDrawFlashAlpha = std::max(0.0f, g_state.jcDrawFlashAlpha - dt * 10.0f);
+    if (g_state.jcClickFlashAlpha > 0.0f) g_state.jcClickFlashAlpha = std::max(0.0f, g_state.jcClickFlashAlpha - dt * 9.0f);
+    g_ymt.fovPunchDeg = 0.0f;
+    if (g_ymt.jcBurstVignette > 0.0f) {
+        g_ymt.jcBurstVignette = std::max(0.0f, g_ymt.jcBurstVignette - dt * 4.5f);
+    }
 
     void* player = GetLocalPlayer();
+    if (IsValidPtr(player) && !menuActive) {
+        MaybePurgeLegacyYamatoCraftplans(player, nowSec);
+    }
     void* eqWpn  = GetEquippedWeapon(player);
     bool holding = IsYamatoDesc(eqWpn);
     g_state.holdingYamato = holding;
@@ -2255,8 +3456,12 @@ void TickCombatFrame() {
     DWORD fgPid = 0;
     if (fg) GetWindowThreadProcessId(fg, &fgPid);
     bool fgOk = (fgPid == GetCurrentProcessId());
-    bool appActive = fgOk && !YamatoCombat::IsInAnyGameMenu();
+    bool menuBlocked = YamatoCombat::IsInAnyGameMenu();
     bool readOk = IsReadablePtr(player, 0x2888);
+    if (g_cfg.enableTestPresetPlayback && holding && readOk && !menuBlocked) {
+        TryPollPresetQueue(nowSec);
+    }
+    bool appActive = (fgOk || (g_cfg.enableTestPresetPlayback && g_presetPlayer.active)) && !menuBlocked;
 
     if (holding) {
         int gateNow = (appActive && readOk) ? 1 : 0;
@@ -2274,16 +3479,89 @@ void TickCombatFrame() {
         // Keep stamina full & right-click aim flag 0 while holding Yamato!
         float* stam = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(player) + 0x2884);
         if (*stam < 1.0f) *stam = 1.0f;
-        *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(player) + 0xB22) = 0;
+        uint8_t* aimFlag = reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(player) + 0xB22);
+        if (*aimFlag != 0) *aimFlag = 0;
 
-        bool shiftDown = (GetAsyncKeyState(g_cfg.lockOnKeyVK) & 0x8000) != 0 ||
-                         (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        bool wDown     = (GetAsyncKeyState('W') & 0x8000) != 0;
-        bool sDown     = (GetAsyncKeyState('S') & 0x8000) != 0;
-        bool lmbDown   = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        bool rmbDown   = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-        bool swDown    = ((GetAsyncKeyState(g_cfg.switchTargetKeyVK) & 0x8000) != 0) ||
-                         ((GetAsyncKeyState(g_cfg.switchTargetAltKeyVK) & 0x8000) != 0);
+        // 1. Mandatory Move Expiration Cleanup (fixes D4 stale state residue!)
+        if (g_ymt.move != YamatoMove::None && nowSec >= g_ymt.moveEndSec) {
+            bool wasJc = GetMoveSpec(g_ymt.move).isJcMove;
+            g_ymt.move = YamatoMove::None;
+            if (wasJc) {
+                g_ymt.jjcChainCount     = 0;
+                g_state.currentJjcChain = 0;
+            }
+        }
+
+        // 2. Landing Reset & Space Jump_Startup / Jump Cancel tracking
+        bool onGndNow = IsPlayerOnGround(player);
+        double sinceSpaceSec = nowSec - g_ymt.spacePressedAtSec;
+        if (onGndNow && sinceSpaceSec > 0.18) {
+            g_ymt.aerialSwingLiftUsed = 0;
+        }
+        if (onGndNow && (!g_ymt.lmbHeld || sinceSpaceSec > 0.85)) {
+            g_ymt.silentAirPreCharge = false;
+        }
+        Vec3 curPlayerPos{};
+        float playerVy = 0.0f;
+        if (GetActorPos(player, curPlayerPos)) {
+            if (g_ymt.hasPrevPlayerY && dt > 0.0005f) {
+                playerVy = (curPlayerPos.y - g_ymt.prevPlayerY) / dt;
+            }
+            g_ymt.prevPlayerY    = curPlayerPos.y;
+            g_ymt.hasPrevPlayerY = true;
+        }
+        bool presetOverride = g_cfg.enableTestPresetPlayback && g_presetPlayer.active;
+        if (presetOverride) {
+            TickPresetPlayer(nowSec, onGndNow);
+        }
+
+        bool spaceDown = presetOverride ? g_presetPlayer.vSpace
+                                        : ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
+        if (spaceDown && !g_ymt.prevSpaceDown) {
+            g_ymt.spacePressedAtSec = nowSec;
+            if (presetOverride && onGndNow) {
+                ApplyActorImpulse(player, {0.0f, 7.6f, 0.0f});
+            }
+            if (g_ymt.move != YamatoMove::None) {
+                const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+                double elMs = (nowSec - g_ymt.moveStartSec) * 1000.0;
+                if (sp.jsMs >= 0.0 && elMs >= sp.jsMs) {
+                    CancelPendingNoto();
+                    g_ymt.hit1Pending         = false;
+                    g_ymt.hit2Pending         = false;
+                    g_ymt.bufferedMeleeAttack = false;
+                    g_ymt.jcDrawPending       = false;
+                    g_ymt.jcShellPending      = false;
+                    g_ymt.move                = YamatoMove::None;
+                    g_ymt.jjcChainCount       = 0;
+                    g_state.currentJjcChain   = 0;
+                }
+            }
+        }
+        g_ymt.prevSpaceDown = spaceDown;
+
+        // 3. Track A: Accumulate background charge BEFORE release edge so final frame dt is counted accurately!
+        if (g_ymt.lmbHeld) {
+            const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+            if (sp.isMaxCap) {
+                g_ymt.chargeAccumMs = 0.0; // Filter=64 strictly forbids charging!
+            } else if (CanAccumulateCharge(nowSec)) {
+                g_ymt.chargeAccumMs += double(dt) * 1000.0;
+            }
+        } else {
+            g_ymt.chargeAccumMs = 0.0;
+        }
+
+        bool shiftDown = presetOverride ? g_presetPlayer.vShift
+                                        : ((GetAsyncKeyState(g_cfg.lockOnKeyVK) & 0x8000) != 0 ||
+                                           (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+        bool wDown     = presetOverride ? g_presetPlayer.vW   : ((GetAsyncKeyState('W') & 0x8000) != 0);
+        bool sDown     = presetOverride ? g_presetPlayer.vS   : ((GetAsyncKeyState('S') & 0x8000) != 0);
+        bool lmbDown   = presetOverride ? g_presetPlayer.vLmb : ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        bool rmbDown   = presetOverride ? g_presetPlayer.vRmb : ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        bool swDown    = presetOverride ? false
+                                        : (((GetAsyncKeyState(g_cfg.switchTargetKeyVK) & 0x8000) != 0) ||
+                                           ((GetAsyncKeyState(g_cfg.switchTargetAltKeyVK) & 0x8000) != 0));
 
         // Track S -> W (280ms) motion input & 120ms Shift+W/S release grace while holding Shift!
         if (shiftDown) {
@@ -2330,11 +3608,80 @@ void TickCombatFrame() {
         g_prevWinLmb = lmbDown;
         g_prevWinRmb = rmbDown;
 
-        // Check Sheath Flash ping while holding LMB!
-        if (g_ymt.lmbHeld && !g_ymt.flashPinged && g_ymt.flashAtSec > 0.0 && nowSec >= g_ymt.flashAtSec) {
-            g_ymt.flashPinged        = true;
-            g_state.sheathFlashAlpha = 1.0f;
-            PlaySfx(g_sfx.chargePing, 0.95f);
+        // 4. Consume AttackReserve input buffer cleanly on reaching AS (zero stuttering, zero swallowed taps!)
+        if (g_ymt.bufferedMeleeAttack) {
+            double bufAgeMs = (nowSec - g_ymt.bufferedAtSec) * 1000.0;
+            if (bufAgeMs > double(g_cfg.attackBufferMaxAgeMs)) {
+                g_ymt.bufferedMeleeAttack = false;
+            } else {
+                const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+                double elMs = (g_ymt.move == YamatoMove::None) ? 0.0 : (nowSec - g_ymt.moveStartSec) * 1000.0;
+                if (g_ymt.move == YamatoMove::None || elMs >= sp.asMs) {
+                    g_ymt.bufferedMeleeAttack = false;
+                    StartMeleeMove(wmc, player, nowSec, g_ymt.bufferedWDown, g_ymt.bufferedSDown,
+                                   g_ymt.bufferedShiftDown, g_ymt.bufferedBackToFwd, true, elMs);
+                }
+            }
+        }
+
+        // 5. Execute deferred JC DrawFlash & ShellSpawn stages on exact DMC5 timeline
+        ProcessPendingJcStages(wmc, player, nowSec);
+
+        // 6. Air suspension for Aerial JC/JJC chains (measured via true vertical speed playerVy!)
+        if (!IsPlayerOnGround(player)) {
+            const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+            double elMs = (g_ymt.move == YamatoMove::None) ? 0.0 : (nowSec - g_ymt.moveStartSec) * 1000.0;
+            if (sp.isJcMove && sp.isAir) {
+                double hoverEndMs = sp.isMaxCap ? 530.0 : (sp.jrEndMs + 25.0);
+                if (elMs < hoverEndMs && playerVy < -0.35f) {
+                    float lift = std::min(2.2f, (-playerVy) * 0.55f + 9.5f * dt);
+                    ApplyActorImpulse(player, {0.0f, lift, 0.0f});
+                }
+            } else if (g_ymt.silentAirPreCharge && g_ymt.lmbHeld && (nowSec - g_ymt.spacePressedAtSec) < 0.72) {
+                // Soften fall gently during Jump_Startup silent pre-charge so 600ms release stays airborne
+                if (playerVy < -1.6f) {
+                    float lift = std::min(1.5f, (-playerVy - 1.4f) * 0.45f + 6.0f * dt);
+                    ApplyActorImpulse(player, {0.0f, lift, 0.0f});
+                }
+            }
+        }
+
+        // 7. Sheath-Flash Visual + Audio Cue (§3.6: strictly charge-gated, 2-stage on JJC_Ground, silent on MAX!)
+        if (g_ymt.lmbHeld) {
+            double threshMs = double(g_cfg.jcChargeThresholdMs);
+            if (g_ymt.move == YamatoMove::None) {
+                if (g_ymt.silentAirPreCharge && !g_ymt.chargeCompletePinged && g_ymt.chargeAccumMs >= threshMs) {
+                    g_ymt.chargeCompletePinged = true;
+                    g_state.sheathFlashAlpha   = 1.0f;
+                    PlaySfx(g_sfx.chargePing, 0.85f);
+                    QueueHiltProbeLog("SheathFlash", "SilentAirPreCharge");
+                }
+            } else {
+                const MoveSpec& sp = GetMoveSpec(g_ymt.move);
+                if (!sp.isMaxCap && sp.sheathFlashMs > 0.0 && sp.jrEndMs > 0.0) {
+                    double elMs = (nowSec - g_ymt.moveStartSec) * 1000.0;
+                    double remToJrEnd = std::max(0.0, sp.jrEndMs - elMs);
+                    bool canReach500 = (g_ymt.chargeAccumMs + remToJrEnd) >= threshMs;
+                    if (g_ymt.move == YamatoMove::JJC_Ground) {
+                        // Sync visual glint + charge-ready ping tightly at sheathFlashMs (509.5ms) -> jrStartMs (526.2ms)
+                        if (!g_ymt.chargeCompletePinged && elMs >= sp.sheathFlashMs && elMs < sp.jrEndMs && g_ymt.chargeAccumMs >= threshMs) {
+                            g_ymt.sheathFlashPinged    = true;
+                            g_ymt.chargeCompletePinged = true;
+                            g_state.sheathFlashAlpha   = 1.0f;
+                            PlaySfx(g_sfx.chargePing, 0.85f);
+                            QueueHiltProbeLog("SheathFlash", sp.name);
+                        }
+                    } else if (!g_ymt.sheathFlashPinged && elMs >= sp.sheathFlashMs && elMs < sp.jrEndMs && canReach500) {
+                        bool normalReady = sp.isJcMove || (g_ymt.chargeAccumMs >= (threshMs - 16.7));
+                        if (normalReady) {
+                            g_ymt.sheathFlashPinged  = true;
+                            g_state.sheathFlashAlpha = 1.0f;
+                            PlaySfx(g_sfx.chargePing, 0.85f);
+                            QueueHiltProbeLog("SheathFlash", sp.name);
+                        }
+                    }
+                }
+            }
         }
 
         // Sustain Rapid Slash forward physics surge cleanly while clear of obstacles
@@ -2388,22 +3735,62 @@ void TickCombatFrame() {
         // Complete Noto Sheath Click DT recovery (canceled if player jumped/dashed away!)
         if (g_ymt.notoPending && nowSec >= g_ymt.notoAtSec) {
             g_ymt.notoPending = false;
-            PlaySfx(g_ymt.notoIsFull ? g_sfx.notoFull : g_sfx.notoShort, 1.0f);
+            bool quiet = g_ymt.notoSuppressVisual;
+            g_ymt.notoSuppressVisual = false;
+            if (!quiet) {
+                g_state.jcClickFlashAlpha = 1.0f;
+                PlaySfx(g_ymt.notoIsFull ? g_sfx.notoFull : g_sfx.notoShort, 0.90f);
+                QueueHiltProbeLog("Noto", GetMoveSpec(g_ymt.move).name);
+            }
             AddDevilTrigger(g_ymt.notoRewardRunes, true);
             LogMsg("Noto sheath click (%s): +%.2f DT -> %.2f/%.0f",
                    g_ymt.notoIsFull ? "FULL" : "SHORT", g_ymt.notoRewardRunes,
                    g_state.dtCurrentRunes, static_cast<float>(g_cfg.dtMaxRunes));
-            g_ymt.jjcChainCount = 0;
+            g_ymt.jjcChainCount     = 0;
             g_state.currentJjcChain = 0;
         }
     } else {
-        g_lock.shiftHeld = false;
-        g_lock.target    = nullptr;
-        g_ymt.lmbHeld    = false;
-        g_mirage.rmbHeld = false;
+        // E11: Menu open / weapon switch / focus lost -> full clean reset (zero ghost JC on resume!)
+        g_lock.shiftHeld                = false;
+        g_lock.target                   = nullptr;
+        g_ymt.lmbHeld                   = false;
+        g_ymt.chargeAccumMs             = 0.0;
+        g_ymt.chargeCompletePinged      = false;
+        g_ymt.sheathFlashPinged         = false;
+        g_ymt.silentAirPreCharge        = false;
+        g_ymt.bufferedMeleeAttack       = false;
+        g_ymt.jcPreRollPending          = false;
+        g_ymt.jcDrawPending             = false;
+        g_ymt.jcShellPending            = false;
+        g_ymt.jcShatterPending          = false;
+        g_ymt.jcDrawAnchorValid         = false;
+        g_ymt.fovPunchDeg          = 0.0f;
+        g_ymt.jcBurstVignette      = 0.0f;
+        g_ymt.worldHitstopUntilSec = 0.0;
+        g_ymt.scabSwingStartSec    = 0.0;
+        g_ymt.scabSwingUntilSec    = 0.0;
+        g_ymt.scabOpenT            = 0.0f;
+        g_ymt.pendingHiltLogCount  = 0;
+        g_ymt.jjcChainCount             = 0;
+        g_state.currentJjcChain         = 0;
+        if (GetMoveSpec(g_ymt.move).isJcMove) {
+            g_ymt.move = YamatoMove::None;
+            CancelPendingNoto();
+        }
+        g_mirage.rmbHeld                = false;
         g_mirage.rmbPressedWithBackToFwd = false;
-        g_prevWinLmb     = false;
-        g_prevWinRmb     = false;
+        g_prevWinLmb                    = false;
+        g_prevWinRmb                    = false;
+        g_ymt.prevSpaceDown             = false;
+        g_ymt.hasPrevPlayerY            = false;
+        if (g_presetPlayer.active) {
+            LogMsg("PresetQueue: aborted (holding=%d readOk=%d menu=%d)",
+                   holding ? 1 : 0, readOk ? 1 : 0, menuBlocked ? 1 : 0);
+            g_presetPlayer.ClearVirtualButtons();
+            g_presetPlayer.active  = false;
+            g_presetPlayer.inBlock = false;
+            g_presetPlayer.queue.clear();
+        }
     }
 
     // Process scheduled Judgement Cut 3-hit sphere pulses
@@ -2433,6 +3820,10 @@ void TickCombatFrame() {
                     }
                 }
                 FreeTtlVec(hits);
+            }
+            if (cp.ragdollBurst) {
+                g_ymt.jcBurstVignette      = std::max(g_ymt.jcBurstVignette, 0.90f);
+                g_ymt.worldHitstopUntilSec = nowSec + 0.045;
             }
             g_ymt.cutPulses.erase(g_ymt.cutPulses.begin() + static_cast<ptrdiff_t>(i));
         }
@@ -2478,10 +3869,48 @@ void TickCombatFrame() {
 
     // Build thread-safe render snapshot
     RenderFrameSnapshot snap{};
-    Vec3 camRight{};
-    snap.hasCamera = QueryActiveCamera(snap.viewProj, snap.camPos, snap.camFwd, camRight);
+    snap.hasCamera = QueryActiveCamera(snap.viewProj, snap.camPos, snap.camFwd, snap.camRight);
+    YamatoShrine::Tick(
+        player, holding, snap.hasCamera, snap.camPos, snap.camFwd,
+        menuBlocked, fgOk, nowSec,
+        snap.shrinePromptActive, snap.shrinePromptWorldPos,
+        []() { PlaySfx(g_sfx.notoFull, 1.0f, 1.0f, 0); });
     UpdateLockOnHudState(nowSec, dt, snap.lockOn);
     snap.spheres = g_ymt.activeSpheres;
+
+    const bool wantScabOpen = holding && readOk && !menuBlocked && ShouldYamatoBladeBeUnsheathed(nowSec);
+    const float targetScabOpen = wantScabOpen ? 1.0f : 0.0f;
+    const float scabRate = wantScabOpen ? 24.0f : 15.0f;
+    g_ymt.scabOpenT += (targetScabOpen - g_ymt.scabOpenT) * std::min(1.0f, dt * scabRate);
+    if (std::fabs(targetScabOpen - g_ymt.scabOpenT) < 0.002f) g_ymt.scabOpenT = targetScabOpen;
+
+    snap.hiltPosValid = false;
+
+    snap.jrWindowActive   = false;
+    snap.jrWindowProgress = 0.0f;
+    if (holding && readOk && appActive && g_ymt.move != YamatoMove::None) {
+        const MoveSpec& curSp = GetMoveSpec(g_ymt.move);
+        if (!curSp.isMaxCap && curSp.jrStartMs >= 0.0 && curSp.jrEndMs > curSp.jrStartMs) {
+            double elMs = (nowSec - g_ymt.moveStartSec) * 1000.0;
+            if (elMs >= curSp.jrStartMs && elMs < curSp.jrEndMs) {
+                double tNorm = (elMs - curSp.jrStartMs) / (curSp.jrEndMs - curSp.jrStartMs);
+                snap.jrWindowActive   = true;
+                snap.jrWindowProgress = static_cast<float>(std::max(0.0, std::min(1.0, tNorm)));
+            }
+        }
+    }
+
+    if (!g_ymt.activeSpheres.empty()) {
+        snap.drawAnchorValid = true;
+        snap.drawAnchorWorld = g_ymt.activeSpheres.back().center;
+    } else if (g_ymt.jcDrawAnchorValid && (g_state.jcDrawFlashAlpha > 0.01f || g_ymt.jcShellPending)) {
+        snap.drawAnchorValid = true;
+        snap.drawAnchorWorld = g_ymt.jcDrawAnchorWorld;
+    } else {
+        snap.drawAnchorValid    = false;
+        g_ymt.jcDrawAnchorValid = false;
+    }
+    snap.jcBurstVignette = std::max(0.0f, std::min(1.0f, g_ymt.jcBurstVignette));
 
     snap.blades.reserve(g_mirage.blades.size());
     for (const auto& b : g_mirage.blades) {
@@ -2517,6 +3946,11 @@ void TickCombatFrame() {
     }
 
     AcquireSRWLockExclusive(&g_snapLock);
+    if (holding && readOk && !menuBlocked) {
+        snap.scabbard     = g_latestSnap.scabbard;
+        snap.hiltPosValid = g_latestSnap.hiltPosValid;
+        snap.hiltWorldPos = g_latestSnap.hiltWorldPos;
+    }
     g_latestSnap = std::move(snap);
     ReleaseSRWLockExclusive(&g_snapLock);
 }
@@ -2598,13 +4032,82 @@ void __fastcall Hook_AnimTrackInstance_Update(AnimTrackInstance* self, float dt)
     // Advance main combat tick on the real main game thread (100% safe for engine/physics/WMC/FX calls!)
     TickCombatFrame();
 
+    float animDt = dt;
     if (IsValidPtr(self) && IsValidPtr(self->seqTrack) && IsValidPtr(self->seqTrack->name)) {
         const char* tn = self->seqTrack->name;
-        if (std::strstr(tn, "_dmcyamato_melee_attack_") != nullptr) {
+        if (std::strncmp(tn, "fpp_dmcyamato_", 14) == 0 && std::strstr(tn, "noise") == nullptr) {
+            std::snprintf(g_ymt.lastAnimTrack, sizeof(g_ymt.lastAnimTrack), "%s", tn);
+        }
+        if (std::strstr(tn, "_dmcyamato_melee_attack_") != nullptr &&
+            std::strstr(tn, "_rest") == nullptr) {
             self->speedMul = (g_ymt.curAnimSpeed > 0.1f) ? g_ymt.curAnimSpeed : 1.35f;
+        } else if (g_state.holdingYamato && g_ymt.worldHitstopUntilSec > 0.0 &&
+                   std::strncmp(tn, "fpp_", 4) != 0 &&
+                   std::strstr(tn, "_dmcyamato_") == nullptr) {
+            if (GetNowSec() < g_ymt.worldHitstopUntilSec) {
+                animDt = dt * 0.08f;
+            }
         }
     }
-    g_detAnimUpdate.Original<FnAnimUpdate>()(self, dt);
+    g_detAnimUpdate.Original<FnAnimUpdate>()(self, animDt);
+}
+
+void __fastcall Hook_CameraFPPDI_Update(void* cam) {
+    g_detFppCamUpdate.Original<FnCamUpdate>()(cam);
+    if (!g_state.holdingYamato || YamatoCombat::IsInAnyGameMenu()) return;
+
+    if (g_gameBase) {
+        void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+        void* sess  = IsReadablePtr(gGame, 0x548) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540) : nullptr;
+        void* view  = IsReadablePtr(sess, 0xC8) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(sess) + 0xC0) : nullptr;
+        void* act   = IsReadablePtr(view, 0x58) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(view) + 0x50) : nullptr;
+        if (act != cam) return;
+    }
+
+    // Read-only post-animation snapshot sync (zero g_fnCamSetFov / g_fnCamForceFrame camera shake,
+    // zero PointLocalToWorld calls): keeps camera, 3D scabbard basis, and hilt glint anchor frame-locked to wpnModel.
+    Mtx44 vp{};
+    Vec3 cPos{}, cFwd{}, cRight{};
+    if (!QueryActiveCamera(vp, cPos, cFwd, cRight)) return;
+
+    const bool needHiltSync = (g_state.sheathFlashAlpha > 0.001f ||
+                               g_state.jcClickFlashAlpha > 0.001f ||
+                               g_ymt.lmbHeld ||
+                               g_ymt.move != YamatoMove::None);
+    const bool wantHiltProbeLog = (g_ymt.pendingHiltLogCount > 0);
+    Vec3 hiltW{}, hiltNdc{};
+    bool hiltOk = false;
+    YamatoScabbardVisual scab{};
+    void* player = GetLocalPlayer();
+    if (player && IsReadablePtr(player, 0x340) && IsYamatoDesc(GetEquippedWeapon(player))) {
+        if (needHiltSync || wantHiltProbeLog) {
+            hiltOk = TryGetYamatoHiltWorldPos(player, vp, cPos, cFwd, cRight, hiltW, &hiltNdc);
+        }
+        if (wantHiltProbeLog) {
+            for (int i = 0; i < g_ymt.pendingHiltLogCount; ++i) {
+                LogMsg("HiltProbe [%s]: move=%s hiltValid=%d hiltNDC=(%.3f,%.3f) clipW=%.2f animTrack=%s",
+                       g_ymt.pendingHiltLogs[i].eventTag,
+                       g_ymt.pendingHiltLogs[i].moveName,
+                       hiltOk ? 1 : 0, hiltNdc.x, hiltNdc.y, hiltNdc.z,
+                       g_ymt.lastAnimTrack);
+            }
+            g_ymt.pendingHiltLogCount = 0;
+        }
+        TryComputeScabbardTransform(player, cPos, cFwd, cRight, g_ymt.scabOpenT, scab);
+    } else {
+        g_ymt.pendingHiltLogCount = 0;
+    }
+
+    AcquireSRWLockExclusive(&g_snapLock);
+    g_latestSnap.hasCamera    = true;
+    g_latestSnap.viewProj     = vp;
+    g_latestSnap.camPos       = cPos;
+    g_latestSnap.camFwd       = cFwd;
+    g_latestSnap.camRight     = cRight;
+    g_latestSnap.hiltPosValid = hiltOk;
+    g_latestSnap.hiltWorldPos = hiltW;
+    g_latestSnap.scabbard     = scab;
+    ReleaseSRWLockExclusive(&g_snapLock);
 }
 
 void __fastcall Hook_HudEnemyHp_Update(void* item, void* enemy, float curHP, float maxHP,
@@ -2793,6 +4296,12 @@ bool Install() {
     g_fnGetCamPos        = reinterpret_cast<FnGetCamVec>(GetProcAddress(hEng, "?GetPosition@IBaseCamera@@QEBA?BVvec3@@XZ"));
     g_fnGetCamFwd        = reinterpret_cast<FnGetCamVec>(GetProcAddress(hEng, "?GetForwardVector@IBaseCamera@@QEBA?BVvec3@@XZ"));
     g_fnGetCamLeft       = reinterpret_cast<FnGetCamVec>(GetProcAddress(hEng, "?GetLeftVector@IBaseCamera@@QEBA?BVvec3@@XZ"));
+    g_fnCamGetFov        = reinterpret_cast<FnCamGetFov>(GetProcAddress(hEng, "?GetFOV@IBaseCamera@@QEAAMXZ"));
+    g_fnCamSetFov        = reinterpret_cast<FnCamSetFov>(GetProcAddress(hEng, "?SetFOV@IBaseCamera@@QEAAXM@Z"));
+    g_fnCamForceFrame    = reinterpret_cast<FnCamForceFrame>(GetProcAddress(hEng, "?ForceFrame@IBaseCamera@@QEAAXXZ"));
+    g_fnModelGetElemID   = reinterpret_cast<FnModelGetElemID>(GetProcAddress(hEng, "?GetElementID@IModelObject@@QEBAHPEBD@Z"));
+    g_fnModelPointL2W    = reinterpret_cast<FnModelPointL2W>(GetProcAddress(hEng, "?PointLocalToWorld@IModelObject@@QEAA?AVvec3@@HAEBV2@@Z"));
+    g_fnModelIsHidden    = reinterpret_cast<FnModelIsHidden>(GetProcAddress(hEng, "?IsElementHidden@IModelObject@@QEBA_NH@Z"));
     g_fnCtrlGetWorldPos  = reinterpret_cast<FnCtrlGetWorldPos>(GetProcAddress(hEng, "?GetWorldPosition@IControlObject@@QEBA?AVvec3@@XZ"));
     g_fnCtrlSetWorldPos  = reinterpret_cast<FnCtrlSetWorldPos>(GetProcAddress(hEng, "?SetWorldPosition@IControlObject@@QEAAXAEBVvec3@@@Z"));
     g_fnCtrlPhysicsBind  = reinterpret_cast<FnCtrlPhysicsBind>(GetProcAddress(hEng, "?PhysicsBind@IControlObject@@QEAAPEAVIPhysicsBind@@XZ"));
@@ -2864,6 +4373,12 @@ bool Install() {
         reinterpret_cast<void*>(g_gameBase + RVA_GAME_HUD_ENEMY_HP),
         reinterpret_cast<void*>(&Hook_HudEnemyHp_Update), 15, nullptr, 0, true);
 
+    // Hook CameraFPPDI::Update (chainable so dl1-agent-debug if present coexists cleanly!)
+    static const uint8_t sigFppCamUpd[14] = {0x48,0x8B,0xC4,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00,0x48,0x8B,0xF9};
+    bool fppCamOk = g_detFppCamUpdate.Install(
+        reinterpret_cast<void*>(g_gameBase + RVA_GAME_FPP_CAM_UPDATE),
+        reinterpret_cast<void*>(&Hook_CameraFPPDI_Update), 14, sigFppCamUpd, sizeof(sigFppCamUpd), true);
+
     // Chainable VTable hooks on ItemDescWithContext (+0x150 Color, +0x988 DmgType, +0x9D8 Force, +0xA18 UpLift)
     g_ctxVtbl = reinterpret_cast<void**>(g_gameBase + RVA_GAME_CTX_VTABLE);
     if (IsValidPtr(g_ctxVtbl)) {
@@ -2889,20 +4404,27 @@ bool Install() {
                         kPatchSlotBounds2, sizeof(kOrigSlotBounds2), g_slotLoop2PatchedByUs);
 
     LoadAllSfx();
+    YamatoShrine::Init(g_engineBase, g_gameBase);
 
-    LogMsg("Hooks installed: wmcAct=%d wtcAct=%d dur=%d(chain=%d) hit=%d(chain=%d) anim=%d(chain=%d) vtbl=%d setDontApplyAnim=%d getPhysRag=%d menuProbe=CMenuLevel",
+    LogMsg("Hooks installed: wmcAct=%d wtcAct=%d dur=%d(chain=%d) hit=%d(chain=%d) anim=%d(chain=%d) fppCam=%d(chain=%d) vtbl=%d setDontApplyAnim=%d getPhysRag=%d hiltApi=%d menuProbe=CMenuLevel",
            g_state.hookWmcActionOk ? 1 : 0, g_state.hookWtcActionOk ? 1 : 0,
            durOk1 ? 1 : 0, g_detWmcAttackDur.IsChained() ? 1 : 0,
            hitOk1 ? 1 : 0, g_detWmcSetupHitWin.IsChained() ? 1 : 0,
            g_state.hookAnimOk ? 1 : 0, g_detAnimUpdate.IsChained() ? 1 : 0,
+           fppCamOk ? 1 : 0, g_detFppCamUpdate.IsChained() ? 1 : 0,
            g_ctxVtblHooked ? 1 : 0,
-           g_fnSetDontApplyAnim ? 1 : 0, g_fnGetPhysicsRagdoll ? 1 : 0);
+           g_fnSetDontApplyAnim ? 1 : 0, g_fnGetPhysicsRagdoll ? 1 : 0,
+           (g_fnModelGetElemID && g_fnModelPointL2W) ? 1 : 0);
 
     g_state.hooksReady = g_state.hookWmcActionOk && g_state.hookWtcActionOk;
     return g_state.hooksReady;
 }
 
 void Uninstall() {
+    YamatoShrine::Shutdown();
+    g_lastPurgedPlayer  = nullptr;
+    g_purgePassCount    = 0;
+    g_lastPurgeCheckSec = 0.0;
     ClearAllPinnedEnemies();
     g_enemyTrueMaxHp.clear();
     g_audio.Shutdown();
@@ -2919,6 +4441,7 @@ void Uninstall() {
         g_ctxVtblHooked = false;
     }
 
+    g_detFppCamUpdate.Uninstall();
     g_detHudEnemyHp.Uninstall();
     g_detCraftItem.Uninstall();
     g_detItemGetDamage.Uninstall();

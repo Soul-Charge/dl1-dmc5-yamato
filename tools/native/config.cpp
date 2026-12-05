@@ -27,6 +27,12 @@ int ReadIniInt(const char* sec, const char* key, int defVal) {
     return static_cast<int>(GetPrivateProfileIntA(sec, key, defVal, g_iniPath));
 }
 
+void ReadIniString(const char* sec, const char* key, const char* defVal, char* outBuf, size_t outCap) {
+    if (!outBuf || outCap == 0) return;
+    GetPrivateProfileStringA(sec, key, defVal ? defVal : "", outBuf, static_cast<DWORD>(outCap), g_iniPath);
+    outBuf[outCap - 1] = '\0';
+}
+
 void WriteIniFloat(const char* sec, const char* key, float val) {
     char buf[64] = {};
     std::snprintf(buf, sizeof(buf), "%.3f", val);
@@ -37,6 +43,24 @@ void WriteIniInt(const char* sec, const char* key, int val) {
     char buf[32] = {};
     std::snprintf(buf, sizeof(buf), "%d", val);
     WritePrivateProfileStringA(sec, key, buf, g_iniPath);
+}
+
+void WriteShrineSection() {
+    WriteIniInt("Shrine", "Enabled", g_cfg.shrineEnabled ? 1 : 0);
+    WritePrivateProfileStringA("Shrine", "Map", g_cfg.shrineMap, g_iniPath);
+    WriteIniFloat("Shrine", "ChairX", g_cfg.shrineChairX);
+    WriteIniFloat("Shrine", "ChairY", g_cfg.shrineChairY);
+    WriteIniFloat("Shrine", "ChairZ", g_cfg.shrineChairZ);
+    WriteIniFloat("Shrine", "ChairYawDeg", g_cfg.shrineChairYawDeg);
+    WriteIniFloat("Shrine", "SwordOffX", g_cfg.shrineSwordOffX);
+    WriteIniFloat("Shrine", "SwordOffY", g_cfg.shrineSwordOffY);
+    WriteIniFloat("Shrine", "SwordOffZ", g_cfg.shrineSwordOffZ);
+    WriteIniFloat("Shrine", "SwordTiltX", g_cfg.shrineSwordTiltX);
+    WriteIniFloat("Shrine", "SwordTiltY", g_cfg.shrineSwordTiltY);
+    WriteIniFloat("Shrine", "SwordTiltZ", g_cfg.shrineSwordTiltZ);
+    WriteIniFloat("Shrine", "SwordSpinDeg", g_cfg.shrineSwordSpinDeg);
+    WriteIniFloat("Shrine", "InteractRadius", g_cfg.shrineInteractRadius);
+    WriteIniInt("Shrine", "InteractKeyVK", g_cfg.shrineInteractKeyVK);
 }
 
 } // namespace
@@ -108,13 +132,11 @@ void LoadConfig() {
     g_cfg.dtGainNotoFull        = ReadIniFloat("DevilTrigger", "GainNotoFull", 1.20f);
     g_cfg.dtGainNotoSkill       = ReadIniFloat("DevilTrigger", "GainNotoSkill", 0.85f);
 
-    g_cfg.jcFlashChargeMs       = ReadIniFloat("JudgementCut", "FlashChargeMs", 440.0f);
-    g_cfg.jcJustWindowGroundMs  = ReadIniFloat("JudgementCut", "JustWindowGroundMs", 68.0f);
-    g_cfg.jcJustWindowAirMs     = ReadIniFloat("JudgementCut", "JustWindowAirMs", 85.0f);
+    g_cfg.jcChargeThresholdMs   = ReadIniFloat("JudgementCut", "ChargeThresholdMs", 500.0f);
     g_cfg.jjcMaxChain           = ReadIniInt("JudgementCut", "JjcMaxChain", 3);
     g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 1.10f);
-    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 1.65f);
-    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 2.75f);
+    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 3.30f);
+    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 3.60f);
     g_cfg.jcNormalRadius        = ReadIniFloat("JudgementCut", "NormalRadius", 2.5f);
     g_cfg.jjc12Radius           = ReadIniFloat("JudgementCut", "Jjc12Radius", 3.0f);
     g_cfg.jjc3Radius            = ReadIniFloat("JudgementCut", "Jjc3Radius", 3.3f);
@@ -151,6 +173,12 @@ void LoadConfig() {
 
     g_cfg.yamatoResonanceDmg    = ReadIniFloat("Resonance", "YamatoResonanceDmg", 0.0f);
 
+    ReloadShrineConfig();
+
+    int dbgPreset = ReadIniInt("Debug", "EnableTestPresetPlayback", -1);
+    if (dbgPreset < 0) dbgPreset = ReadIniInt("UI", "EnableTestPresetPlayback", 0);
+    g_cfg.enableTestPresetPlayback = (dbgPreset != 0);
+
     g_state.dtCurrentRunes = g_cfg.dtInitialRunes;
     if (g_state.dtCurrentRunes > static_cast<float>(g_cfg.dtMaxRunes)) {
         g_state.dtCurrentRunes = static_cast<float>(g_cfg.dtMaxRunes);
@@ -158,7 +186,31 @@ void LoadConfig() {
 
     if (!exists) {
         SaveConfig();
+    } else if (ReadIniInt("Shrine", "Enabled", -1) < 0) {
+        // Non-destructively populate [Shrine] defaults for users upgrading from older INI
+        WriteShrineSection();
     }
+}
+
+void ReloadShrineConfig() {
+    if (!g_iniPath[0]) return;
+    g_cfg.shrineEnabled        = ReadIniInt("Shrine", "Enabled", 1) != 0;
+    ReadIniString("Shrine", "Map", "slums_interior", g_cfg.shrineMap, sizeof(g_cfg.shrineMap));
+    g_cfg.shrineChairX         = ReadIniFloat("Shrine", "ChairX", 260.525f);
+    g_cfg.shrineChairY         = ReadIniFloat("Shrine", "ChairY", 250.884f);
+    g_cfg.shrineChairZ         = ReadIniFloat("Shrine", "ChairZ", 79.206f);
+    g_cfg.shrineChairYawDeg    = ReadIniFloat("Shrine", "ChairYawDeg", 0.57f);
+    g_cfg.shrineSwordOffX      = ReadIniFloat("Shrine", "SwordOffX", 0.50f);
+    g_cfg.shrineSwordOffY      = ReadIniFloat("Shrine", "SwordOffY", 0.00f);
+    g_cfg.shrineSwordOffZ      = ReadIniFloat("Shrine", "SwordOffZ", 0.14f);
+    g_cfg.shrineSwordTiltX     = ReadIniFloat("Shrine", "SwordTiltX", -0.19f);
+    g_cfg.shrineSwordTiltY     = ReadIniFloat("Shrine", "SwordTiltY", 0.96f);
+    g_cfg.shrineSwordTiltZ     = ReadIniFloat("Shrine", "SwordTiltZ", -0.20f);
+    g_cfg.shrineSwordSpinDeg   = ReadIniFloat("Shrine", "SwordSpinDeg", 20.0f);
+    g_cfg.shrineInteractRadius = ReadIniFloat("Shrine", "InteractRadius", 2.60f);
+    g_cfg.shrineInteractKeyVK  = ReadIniInt("Shrine", "InteractKeyVK", 0x46);
+    if (g_cfg.shrineInteractRadius < 0.8f) g_cfg.shrineInteractRadius = 0.8f;
+    if (g_cfg.shrineInteractRadius > 8.0f) g_cfg.shrineInteractRadius = 8.0f;
 }
 
 void SaveConfig() {
@@ -185,9 +237,7 @@ void SaveConfig() {
     WriteIniFloat("DevilTrigger", "GainNotoFull", g_cfg.dtGainNotoFull);
     WriteIniFloat("DevilTrigger", "GainNotoSkill", g_cfg.dtGainNotoSkill);
 
-    WriteIniFloat("JudgementCut", "FlashChargeMs", g_cfg.jcFlashChargeMs);
-    WriteIniFloat("JudgementCut", "JustWindowGroundMs", g_cfg.jcJustWindowGroundMs);
-    WriteIniFloat("JudgementCut", "JustWindowAirMs", g_cfg.jcJustWindowAirMs);
+    WriteIniFloat("JudgementCut", "ChargeThresholdMs", g_cfg.jcChargeThresholdMs);
     WriteIniInt("JudgementCut", "JjcMaxChain", g_cfg.jjcMaxChain);
     WriteIniFloat("JudgementCut", "NormalDamageMul", g_cfg.jcBaseDamageMul);
     WriteIniFloat("JudgementCut", "Jjc12DamageMul", g_cfg.jjc12DamageMul);
@@ -227,6 +277,8 @@ void SaveConfig() {
     WriteIniFloat("MirageBlades", "HeavyRainPinSec", g_cfg.heavyRainPinSec);
 
     WriteIniFloat("Resonance", "YamatoResonanceDmg", g_cfg.yamatoResonanceDmg);
+    WriteShrineSection();
+    WriteIniInt("Debug", "EnableTestPresetPlayback", g_cfg.enableTestPresetPlayback ? 1 : 0);
 }
 
 void SetStatusToast(const char* msg, ULONGLONG durMs) {

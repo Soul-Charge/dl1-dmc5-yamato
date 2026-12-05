@@ -77,8 +77,9 @@ while ($true) {
     $f9Menu  = Get-IniVal $iniPath "UI" "EnableTuningMenu" "0"
     $mDmg    = Get-IniVal $iniPath "MirageBlades" "FixedDamage" "360.0"
     $mScale  = Get-IniVal $iniPath "MirageBlades" "ScaleWithResonance" "0"
-    $jjcGnd  = Get-IniVal $iniPath "JudgementCut" "JustWindowGroundMs" "68.0"
-    $jjcAir  = Get-IniVal $iniPath "JudgementCut" "JustWindowAirMs" "85.0"
+    $jcThresh = Get-IniVal $iniPath "JudgementCut" "ChargeThresholdMs" "500.0"
+    $jjc12Mul = Get-IniVal $iniPath "JudgementCut" "Jjc12DamageMul" "3.30"
+    $jjc3Mul  = Get-IniVal $iniPath "JudgementCut" "Jjc3FinisherDamageMul" "3.60"
     $vol     = Get-IniVal $iniPath "Audio" "MasterSfxVolume" "0.85"
     $dtInit  = Get-IniVal $iniPath "DevilTrigger" "InitialRunes" "3.0"
 
@@ -88,7 +89,7 @@ while ($true) {
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host ("  [1] " + (Msg "锁定瞄准环配色主题" "Lock-On Reticle Theme") + " : " + $(if ($theme -eq "1") { Msg "维吉尔冰青蓝 (#45C8FF)" "Vergil Ice Blue (#45C8FF)" } else { Msg "DMC5 原版荧光青翠绿 (#3CE882)" "DMC5 Mint Emerald (#3CE882)" }))
     Write-Host ("  [2] " + (Msg "幻影剑单发固定伤害" "Mirage Blade Fixed Damage") + " : $mDmg  (" + $(if ($mScale -eq "1") { Msg "随共鸣倍率缩放: 开" "Resonance Scale: ON" } else { Msg "纯固定伤害: 开" "Pure Fixed: ON" }) + ")")
-    Write-Host ("  [3] " + (Msg "完美次元斩黄金帧窗口" "Just Judgement Cut Window") + " : " + (Msg "地面 ${jjcGnd}ms / 空中 ${jjcAir}ms" "Ground ${jjcGnd}ms / Air ${jjcAir}ms"))
+    Write-Host ("  [3] " + (Msg "次元斩蓄力与连斩倍率" "Judgement Cut Charge & Chain Mult") + " : " + (Msg "蓄力 ${jcThresh}ms / JJC#1-2 ${jjc12Mul}x / JJC#3 ${jjc3Mul}x" "Charge ${jcThresh}ms / JJC#1-2 ${jjc12Mul}x / JJC#3 ${jjc3Mul}x"))
     Write-Host ("  [4] " + (Msg "维吉尔音效总音量" "Master Vergil SFX Volume") + " : $vol")
     Write-Host ("  [5] " + (Msg "初始紫色 DT 魔力格数" "Initial Purple DT Runes") + " : $dtInit / 10")
     Write-Host ("  [6] " + (Msg "游戏内 F9 实时调参面板" "In-Game F9 Tuning Menu") + " : " + $(if ($f9Menu -eq "1") { "ON" } else { "OFF" }))
@@ -104,12 +105,12 @@ while ($true) {
             if ($nv -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "MirageBlades" "FixedDamage" $nv }
         }
         "3" {
-            $g = Read-Host (Msg "输入地面完美帧毫秒数 (DMC5 原版 68，手残宽松推荐 105)" "Enter Ground Just Window ms (DMC5 authentic=68, forgiving=105)")
-            if ($g -match '^\d+(\.\d+)?$') {
-                Set-IniVal $iniPath "JudgementCut" "JustWindowGroundMs" $g
-                $air = [math]::Round(([double]$g * 1.25), 1)
-                Set-IniVal $iniPath "JudgementCut" "JustWindowAirMs" "$air"
-            }
+            $ct = Read-Host (Msg "输入次元斩蓄力阈值毫秒数 (默认 500.0，回车保持当前)" "Enter Judgement Cut charge threshold ms (default 500.0, Enter to keep)")
+            if ($ct -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "ChargeThresholdMs" $ct }
+            $m12 = Read-Host (Msg "输入完美连斩 JJC #1/#2 总倍率 (默认 3.30，回车保持当前)" "Enter JJC #1/#2 total damage multiplier (default 3.30, Enter to keep)")
+            if ($m12 -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "Jjc12DamageMul" $m12 }
+            $m3 = Read-Host (Msg "输入完美连斩终结 JJC #3 总倍率 (默认 3.60，回车保持当前)" "Enter JJC #3 Finisher total damage multiplier (default 3.60, Enter to keep)")
+            if ($m3 -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "Jjc3FinisherDamageMul" $m3 }
         }
         "4" {
             $v = Read-Host (Msg "输入音效总音量 (0.0 ~ 1.5，默认 0.85)" "Enter Master SFX Volume (0.0 ~ 1.5, default 0.85)")

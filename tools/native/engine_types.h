@@ -65,11 +65,13 @@ struct MirageBladeVisual {
 
 // Active 3D Judgement Cut / Void Slash sphere rift sent to DX11 renderer
 struct DimensionalSphereVisual {
-    Vec3  center;
-    float radius;
-    float ageSec;
-    float durationSec;
-    int   tier; // 0 = Normal JC, 1 = JJC #1/#2, 2 = JJC #3 Finisher, 3 = Void Slash
+    Vec3     center;
+    float    radius;
+    float    ageSec;
+    float    durationSec;
+    int      tier; // 0 = Normal JC, 1 = JJC #1/#2, 2 = JJC #3 Finisher, 3 = Void Slash
+    uint32_t seed; // Unique per-spawn deterministic seed for arcs/shards/smoke
+    uint8_t  chainStep = 0; // 0 = Normal JC / Void Slash, 1 = JJC #1, 2 = JJC #2, 3 = JJC #3 Finisher
 };
 
 // Active Lock-On Reticle state sent to DX11 renderer (EnemyGaugeGUI + LockOnMarkGUI)
@@ -82,13 +84,47 @@ struct LockOnHudSnapshot {
     float lockInAnimT     = 1.0f; // 0..1 over first ~110ms (6-8 frames) for snap-in rotation/scale!
 };
 
+// 1P/3D Yamato Scabbard (Saya) transform & visibility sent to DX11 renderer
+struct YamatoScabbardVisual {
+    bool  visible = false;
+    Vec3  origin{};
+    Vec3  axisX{1.0f, 0.0f, 0.0f};
+    Vec3  axisY{0.0f, 1.0f, 0.0f};
+    Vec3  axisZ{0.0f, 0.0f, 1.0f};
+    float scale   = 1.0f;
+    float alpha   = 1.0f;
+};
+
 // Thread-safe snapshot updated every frame and consumed by Hook_Present
 struct RenderFrameSnapshot {
     bool                              hasCamera = false;
     Mtx44                             viewProj{};
     Vec3                              camPos{};
     Vec3                              camFwd{};
+    Vec3                              camRight{};
     LockOnHudSnapshot                 lockOn{};
     std::vector<MirageBladeVisual>    blades;
     std::vector<DimensionalSphereVisual> spheres;
+
+    // 1P 刀锷/刀柄锚点（仅当 Yamato 已装备且刀柄可见于视口时 hiltPosValid = true；空屏/离画期间置 false）
+    bool  hiltPosValid    = false;
+    Vec3  hiltWorldPos    = {0.0f, 0.0f, 0.0f};
+
+    // Just Release (JR) 精确判定窗状态（仅在 [jrStartMs, jrEndMs) 窗口内且可释放 JJC 时为 true）
+    bool  jrWindowActive  = false;
+    float jrWindowProgress= 0.0f; // 0.0..1.0 across [jrStartMs, jrEndMs)
+
+    // 爆发闪光世界坐标锚点（drawMs 到 shellMs 之间同步给 2D 爆发耀斑，未填时回退屏幕中心/锁定目标）
+    bool  drawAnchorValid = false;
+    Vec3  drawAnchorWorld = {0.0f, 0.0f, 0.0f};
+
+    // 可选：相机 FOV 脉冲 / 爆发暗角强度（0..1，未填保持 0）
+    float jcBurstVignette = 0.0f;
+
+    // Capcom 3D Yamato Scabbard (Saya): synced to r_handholder in standby/sheathed, lowered aside during swings
+    YamatoScabbardVisual scabbard{};
+
+    // Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) interact prompt
+    bool  shrinePromptActive   = false;
+    Vec3  shrinePromptWorldPos = {0.0f, 0.0f, 0.0f};
 };

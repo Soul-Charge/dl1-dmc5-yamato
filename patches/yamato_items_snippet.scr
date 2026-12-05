@@ -69,23 +69,20 @@
         GenType(GenType_MeleeWeapon);
     }
 
+    // Legacy save-compatibility stubs (hidden; never granted on new saves, prevents crash on pre-cleanup saves)
     Item("Craftplan_DMC5_Yamato", CategoryType_Collectable)
     {
         Name("&Craftplan_DMC5_Yamato_N&");
         Description("&Craftplan_DMC5_Yamato_D&");
+        Visibility(false);
         ItemType(ItemType_CraftPlan);
-        Price(6400);
+        Price(0);
         Mesh("blueprint.msh");
         Skin("default");
         RequiredItem("Craft_MetalScrap", 30);
-        RequiredItem("Craft_RazorBlade", 15);
-        RequiredItem("Craft_String", 10);
-        RequiredItem("Craft_Gauze", 10);
-        RequiredItem("Craft_Alcohol", 5);
         CraftedItem("DMC5_Yamato", 1, 1);
-        CraftplanType("Developer");
-        Color(Color_Platinum);
-        OwnedAtStart();
+        CraftplanType("Utility");
+        Color(Color_White);
         UniqueSaveID(12011);
         HudIcon("blueprint_a");
         GameVersion(33);
@@ -95,41 +92,15 @@
     {
         Name("&Craftplan_DMC5_Yamato_Resonance_N&");
         Description("&Craftplan_DMC5_Yamato_Resonance_D&");
+        Visibility(false);
         ItemType(ItemType_CraftPlan);
-        Price(3200);
+        Price(0);
         Mesh("blueprint.msh");
         Skin("default");
-        BaseItem("Melee_ShortSword", "", "");
-        BaseItem("Melee_LongSword", "", "");
-        BaseItem("Melee_Khopesh", "", "");
-        BaseItem("Melee_Machete", "", "");
-        BaseItem("Melee_Knife", "", "");
-        BaseItem("Melee_ShortKnife", "", "");
-        BaseItem("Melee_ReedKnife", "", "");
-        BaseItem("Melee_Scythe", "", "");
-        BaseItem("Melee_Sickle", "", "");
-        BaseItem("Melee_Cleaver", "", "");
-        BaseItem("Melee_Handsaw", "", "");
-        BaseItem("Melee_TahirsWeapon", "", "");
-        BaseItem("Melee_RaisMachete", "", "");
-        BaseItem("Melee_ShortAxe", "", "");
-        BaseItem("Melee_AxeBig", "", "");
-        BaseItem("Melee_Hammer", "", "");
-        BaseItem("Melee_BigHammer", "", "");
-        BaseItem("Melee_Crowbar", "", "");
-        BaseItem("Melee_Wrench", "", "");
-        BaseItem("Melee_Pick", "", "");
-        BaseItem("Melee_Pickaxe", "", "");
-        BaseItem("Melee_Pipe", "", "");
-        BaseItem("Melee_Baseball", "", "");
-        BaseItem("Melee_Baton", "", "");
-        BaseItem("Melee_MilitaryShovel", "", "");
-        BaseItem("Melee_", "", "");
         RequiredItem("Craft_MetalScrap", 5);
         CraftedItem("DMC5_Yamato", 1, 1);
-        CraftplanType("Developer");
-        Color(Color_Platinum);
-        OwnedAtStart();
+        CraftplanType("Utility");
+        Color(Color_White);
         UniqueSaveID(12012);
         HudIcon("blueprint_a");
         GameVersion(33);

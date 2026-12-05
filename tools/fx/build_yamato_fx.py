@@ -178,14 +178,14 @@ def make_light(name: str, radius: float, rgb: Tuple[float, float, float], lifeti
     return make_rec(name, 0x09, lines)
 
 
-def make_shake(name: str, lifetime: float, radius: float, amp: float) -> FxRecord:
+def make_shake(name: str, lifetime: float, radius: float, amp: float, freq: float = 24.0) -> FxRecord:
     lines = [
         "CameraShakeDef()",
         "{",
         block("LifeTime", [kf(0.0, lifetime)]),
         block("Radius", [kf(0.0, radius)]),
-        block("Amplitude", [kv(0.0, amp, amp * 0.8, amp * 0.85)]),
-        block("Frequency", [kv(0.0, 56.0, 56.0, 56.0)]),
+        block("Amplitude", [kv(0.0, amp, amp * 0.85, amp * 0.75)]),
+        block("Frequency", [kv(0.0, freq, freq, freq)]),
         "}",
     ]
     return make_rec(name, 0x0B, lines)
@@ -322,8 +322,10 @@ def build_all_yamato_fx() -> List[FxRecord]:
         )
 
     # ------------------------------------------------------------------
-    # 3. Judgement Cut 3D Spatial Slash Spheres (Normal JC / JJC #1-2 / JJC #3 Finisher)
+    # 3. Judgement Cut CE6 World Lighting & Camera Shake (DX11 GrabPass owns sphere/cuts/glass)
     # ------------------------------------------------------------------
+    # Keep void_emiter + void_particle_norm strictly for Section 4 (Void Slash);
+    # removed opaque #100626 blobs and duplicate dmc5_fx_yamato_arc/crack quads from JC sphere seqs.
     recs.append(make_onetime_emiter("dmc5_jc_void_emiter", num_particles=2, radius=0.12, start_vel=0.04))
     recs.append(
         make_particle(
@@ -334,110 +336,26 @@ def build_all_yamato_fx() -> List[FxRecord]:
             [(0.0, c_void_dark, 0.0), (0.03, c_void_dark, 0.68), (0.22, c_void_dark, 0.55), (0.34, c_void_dark, 0.0)],
         )
     )
-    recs.append(
-        make_particle(
-            "dmc5_jc_void_particle_jjc",
-            "dmc5_fx_void_core.mat",
-            (0.36, 0.40),
-            [(0.0, 1.0, 1.2), (0.045, 4.6, 5.0), (0.28, 4.9, 5.3), (0.40, 0.8, 1.0)],
-            [(0.0, c_void_dark, 0.0), (0.025, c_void_dark, 0.78), (0.26, c_void_dark, 0.64), (0.40, c_void_dark, 0.0)],
-        )
-    )
-    recs.append(make_light("dmc5_jc_flash_light_norm", 5.5, c_azure, 0.24, 1.45))
-    recs.append(make_light("dmc5_jc_flash_light_jjc", 7.5, c_violet, 0.32, 2.15))
-    recs.append(make_shake("dmc5_jc_shake_norm", 0.18, 18.0, 0.26))
-    recs.append(make_shake("dmc5_jc_shake_jjc", 0.24, 24.0, 0.42))
-    recs.append(make_shake("dmc5_jc_shake_fin", 0.34, 30.0, 0.68))
-
-    # 12 spherical cut plane orientations covering all 3D axes around target center C
-    cut_angles = [
-        (18.0, 24.0, 0.0),
-        (72.0, -35.0, 45.0),
-        (-42.0, 62.0, 110.0),
-        (115.0, 18.0, 165.0),
-        (-78.0, -48.0, 220.0),
-        (34.0, -82.0, 285.0),
-        (142.0, 54.0, 330.0),
-        (-22.0, 118.0, 80.0),
-        (88.0, 86.0, 140.0),
-        (-112.0, 28.0, 205.0),
-        (52.0, 138.0, 260.0),
-        (-64.0, -115.0, 315.0),
-    ]
+    recs.append(make_light("dmc5_jc_flash_light_norm", 5.0, c_azure, 0.18, 1.35))
+    recs.append(make_light("dmc5_jc_flash_light_jjc", 6.8, c_violet, 0.24, 1.95))
+    recs.append(make_light("dmc5_jc_flash_light_shatter", 7.8, c_ice_white, 0.20, 2.25))
+    recs.append(make_shake("dmc5_jc_shake_norm", 0.05, 0.0, 0.0, freq=22.0))
+    recs.append(make_shake("dmc5_jc_shake_jjc", 0.05, 0.0, 0.0, freq=26.0))
+    recs.append(make_shake("dmc5_jc_shake_fin", 0.05, 0.0, 0.0, freq=28.0))
+    recs.append(make_shake("dmc5_jc_shake_shatter", 0.05, 0.0, 0.0, freq=32.0))
 
     tier_defs = [
-        ("dmc5_jc_normal_sphere_seq", "norm", 8, 2.55, 0.018, "dmc5_jc_void_particle_norm", "dmc5_jc_flash_light_norm", "dmc5_jc_shake_norm", c_azure, c_cobalt),
-        ("dmc5_jjc_sphere_seq", "jjc", 11, 3.25, 0.014, "dmc5_jc_void_particle_jjc", "dmc5_jc_flash_light_jjc", "dmc5_jc_shake_jjc", c_ice_white, c_violet),
-        ("dmc5_jjc_finisher_sphere_seq", "fin", 12, 3.95, 0.012, "dmc5_jc_void_particle_jjc", "dmc5_jc_flash_light_jjc", "dmc5_jc_shake_fin", c_ice_white, c_azure),
+        ("dmc5_jc_normal_sphere_seq", "dmc5_jc_flash_light_norm", "dmc5_jc_shake_norm", 0.26),
+        ("dmc5_jjc_sphere_seq", "dmc5_jc_flash_light_jjc", "dmc5_jc_shake_jjc", 0.32),
+        ("dmc5_jjc_finisher_sphere_seq", "dmc5_jc_flash_light_jjc", "dmc5_jc_shake_fin", 0.36),
+        ("dmc5_jc_shatter_shake_seq", "dmc5_jc_flash_light_shatter", "dmc5_jc_shake_shatter", 0.34),
     ]
 
-    for seq_name, pfx, n_cuts, diam, step_dt, void_part, lgt_name, shk_name, col_hot, col_tail in tier_defs:
+    for seq_name, lgt_name, _shk_name, seq_life in tier_defs:
         spawns: List[Dict[str, object]] = [
-            {"delay": 0.0, "kind": "emiter", "emiter": "dmc5_jc_void_emiter", "particle": void_part},
             {"delay": 0.0, "kind": "light", "light": lgt_name},
-            {"delay": 0.0, "kind": "camerashake", "camerashake": shk_name},
         ]
-        for ci in range(n_cuts):
-            rx, ry, rz = cut_angles[ci % len(cut_angles)]
-            arc_std = f"dmc5_{pfx}_arc_{ci:02d}_std"
-            arc_sun = f"dmc5_{pfx}_sun_{ci:02d}_std"
-            dur = 0.20 if pfx == "norm" else 0.25
-            recs.append(
-                make_standard_plane(
-                    arc_sun,
-                    "dmc5_fx_yamato_arc_sun.mat",
-                    dur,
-                    [(0.0, diam * 0.65, diam * 0.65, 1.0), (0.04, diam, diam, 1.0), (dur, diam * 1.08, diam * 1.08, 1.0)],
-                    [(0.0, rx, ry, rz), (dur, rx, ry, rz + 125.0)],
-                    [(0.0, 0.0, 0.0, 0.0)],
-                    [(0.0, col_hot, 0.0), (0.015, col_hot, 0.72), (dur * 0.65, col_tail, 0.45), (dur, c_deep_violet, 0.0)],
-                )
-            )
-            recs.append(
-                make_standard_plane(
-                    arc_std,
-                    "dmc5_fx_yamato_arc.mat",
-                    dur,
-                    [(0.0, diam * 0.65, diam * 0.65, 1.0), (0.04, diam, diam, 1.0), (dur, diam * 1.08, diam * 1.08, 1.0)],
-                    [(0.0, rx + 4.0, ry, rz), (dur, rx + 4.0, ry, rz + 125.0)],
-                    [(0.0, 0.0, 0.0, 0.0)],
-                    [(0.0, c_ice_white, 0.0), (0.015, col_hot, 0.48), (dur * 0.65, col_tail, 0.30), (dur, c_deep_violet, 0.0)],
-                )
-            )
-            spawns.append({"delay": step_dt if ci > 0 else 0.005, "kind": "standard", "standard": arc_sun})
-            spawns.append({"delay": 0.0, "kind": "standard", "standard": arc_std})
-
-            # Every 3rd cut spawns an intersecting 3D shattered-space glass fracture plane!
-            if ci % 3 == 0:
-                crk_std = f"dmc5_{pfx}_crk_{ci:02d}_std"
-                crk_sun = f"dmc5_{pfx}_crksun_{ci:02d}_std"
-                cdur = dur + 0.08
-                recs.append(
-                    make_standard_plane(
-                        crk_sun,
-                        "dmc5_fx_space_crack_sun.mat",
-                        cdur,
-                        [(0.0, diam * 0.72, diam * 0.72, 1.0), (0.035, diam * 0.98, diam * 0.98, 1.0), (cdur, diam * 1.04, diam * 1.04, 1.0)],
-                        [(0.0, -ry, rx, rz + 30.0), (cdur, -ry, rx, rz + 36.0)],
-                        [(0.0, 0.0, 0.0, 0.0)],
-                        [(0.0, c_ice_white, 0.0), (0.02, col_hot, 0.68), (cdur * 0.70, c_violet, 0.42), (cdur, c_deep_violet, 0.0)],
-                    )
-                )
-                recs.append(
-                    make_standard_plane(
-                        crk_std,
-                        "dmc5_fx_space_crack.mat",
-                        cdur,
-                        [(0.0, diam * 0.72, diam * 0.72, 1.0), (0.035, diam * 0.98, diam * 0.98, 1.0), (cdur, diam * 1.04, diam * 1.04, 1.0)],
-                        [(0.0, -ry, rx, rz + 30.0), (cdur, -ry, rx, rz + 36.0)],
-                        [(0.0, 0.0, 0.0, 0.0)],
-                        [(0.0, c_ice_white, 0.0), (0.02, c_ice_white, 0.46), (cdur * 0.70, c_violet, 0.28), (cdur, c_deep_violet, 0.0)],
-                    )
-                )
-                spawns.append({"delay": 0.0, "kind": "standard", "standard": crk_sun})
-                spawns.append({"delay": 0.0, "kind": "standard", "standard": crk_std})
-
-        recs.append(make_sequence(seq_name, spawns, pos_xyz=(0.0, 0.0, 0.0), lifetime=0.55, repeat=1))
+        recs.append(make_sequence(seq_name, spawns, pos_xyz=(0.0, 0.0, 0.0), lifetime=seq_life, repeat=1))
 
     # ------------------------------------------------------------------
     # 4. Void Slash (Spaceslash) wide dimensional tear
