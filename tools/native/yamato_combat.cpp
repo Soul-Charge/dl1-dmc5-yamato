@@ -1288,7 +1288,7 @@ void ClearAllPinnedEnemies() {
 }
 
 // =========================================================================
-// Hard Lock-On & DMC5 12-Segment EnemyGaugeGUI Tracker
+// Hard Lock-On & DMC5 ui1008 Enemy_HP_Target_V2 Tracker
 // =========================================================================
 struct LockOnTracker {
     void*  target            = nullptr;
@@ -1297,11 +1297,18 @@ struct LockOnTracker {
     double lockedAtSec       = 0.0;
     double lastLosOkSec      = 0.0;
     float  lastRatio         = 1.0f;
+    float  displayRatio      = 1.0f;
     float  trailRatio        = 1.0f;
     double lastDamagedSec    = 0.0;
     double whiteFlashUntil   = 0.0;
     bool   shiftHeld         = false;
     bool   prevSwitchKeyDown = false;
+    bool   wasRingActive     = false;
+    bool   hasFadeOut        = false;
+    bool   fadeOutFromDeath  = false;
+    double fadeOutStartSec   = 0.0;
+    Vec3   lastChestPos      = {0.0f, 0.0f, 0.0f};
+    float  fadeOutHpRatio    = 1.0f;
 } g_lock;
 
 void* GetActiveOrRecentLockTarget(double nowSec) {
@@ -1415,11 +1422,13 @@ void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& c
         g_lock.lastLosOkSec = nowSec;
         float c = 1.0f, m = 1.0f;
         if (ReadEnemyHealth(chosen, c, m) && m > 0.0f) {
-            g_lock.lastRatio = g_lock.trailRatio = std::max(0.0f, std::min(1.0f, c / m));
+            g_lock.lastRatio = g_lock.displayRatio = g_lock.trailRatio = std::max(0.0f, std::min(1.0f, c / m));
         } else {
-            g_lock.lastRatio = g_lock.trailRatio = 1.0f;
+            g_lock.lastRatio = g_lock.displayRatio = g_lock.trailRatio = 1.0f;
         }
         g_lock.whiteFlashUntil = 0.0;
+        g_lock.hasFadeOut      = false;
+        g_lock.fadeOutFromDeath = false;
         LogMsg("LockOn %s: target=%p hp=%.0f/%.0f cands=%zu",
                forceCycle ? "CYCLED" : "ACQUIRED", chosen, c, m, cands.size());
     }
@@ -1427,20 +1436,61 @@ void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& c
 
 void UpdateLockOnHudState(double nowSec, float dt, LockOnHudSnapshot& outHud) {
     outHud = {};
-    if (!g_cfg.showLockOnReticle || !g_lock.shiftHeld || !IsValidPtr(g_lock.target)) return;
+    outHud.animTimeSec = static_cast<float>(std::fmod(nowSec, 3600.0));
+    if (!g_cfg.showLockOnReticle) {
+        g_lock.wasRingActive = false;
+        g_lock.hasFadeOut    = false;
+        return;
+    }
+
+    auto emitFadeOut = [&](bool fromDeath) {
+        if (g_lock.wasRingActive) {
+            g_lock.wasRingActive    = false;
+            g_lock.hasFadeOut       = true;
+            g_lock.fadeOutFromDeath = fromDeath;
+            g_lock.fadeOutStartSec  = nowSec;
+        }
+        if (g_lock.hasFadeOut) {
+            constexpr double kFadeOutDurSec = 0.25; // Exact DMC5 ui1008 FADE_OUT = 15 frames @ 60fps
+            double elapsed = nowSec - g_lock.fadeOutStartSec;
+            if (elapsed >= 0.0 && elapsed < kFadeOutDurSec) {
+                float ft = static_cast<float>(elapsed / kFadeOutDurSec);
+                outHud.active         = false;
+                outHud.fadingOut      = true;
+                outHud.targetChestPos = g_lock.lastChestPos;
+                outHud.hpRatio        = g_lock.fadeOutFromDeath
+                    ? g_lock.fadeOutHpRatio * std::max(0.0f, 1.0f - ft * 2.2f)
+                    : g_lock.fadeOutHpRatio;
+                outHud.trailRatio     = outHud.hpRatio;
+                outHud.lockInAnimT    = 1.0f;
+                outHud.fadeOutAnimT   = ft;
+            } else {
+                g_lock.hasFadeOut = false;
+            }
+        }
+    };
+
+    if (!g_lock.shiftHeld || !IsValidPtr(g_lock.target)) {
+        emitFadeOut(false);
+        return;
+    }
     if (IsEnemyDead(g_lock.target)) {
         g_lock.target = nullptr;
+        emitFadeOut(true);
         return;
     }
 
     float curHP = 0.0f, maxHP = 0.0f;
-    if (!ReadEnemyHealth(g_lock.target, curHP, maxHP) || maxHP <= 0.0f) return;
+    if (!ReadEnemyHealth(g_lock.target, curHP, maxHP) || maxHP <= 0.0f) {
+        emitFadeOut(false);
+        return;
+    }
     float ratio = std::max(0.0f, std::min(1.0f, curHP / maxHP));
 
     if (ratio < g_lock.lastRatio - 0.002f) {
         bool crossedCrimson = (g_lock.lastRatio >= 0.25f && ratio < 0.25f);
         g_lock.lastDamagedSec  = nowSec;
-        g_lock.whiteFlashUntil = nowSec + 0.055; // 2-3 frames crisp white flash
+        g_lock.whiteFlashUntil = nowSec + 0.11; // ~6-7f crisp cyan-white impact pulse
         if (crossedCrimson || (g_lock.lastRatio - ratio >= 0.06f)) {
             LogMsg("LockOn HP drop: target=%p hp=%.0f/%.0f (%.1f%%) trail=%.1f%%%s",
                    g_lock.target, curHP, maxHP, ratio * 100.0f, g_lock.trailRatio * 100.0f,
@@ -1448,6 +1498,15 @@ void UpdateLockOnHudState(double nowSec, float dt, LockOnHudSnapshot& outHud) {
         }
     }
     g_lock.lastRatio = ratio;
+
+    // Smoothly track HP drop (~90-125ms exponential damp) for silky DMC5 crescent arc retraction
+    if (g_lock.displayRatio > ratio) {
+        float damp = 1.0f - std::exp(-std::max(0.0f, dt) * 18.0f);
+        g_lock.displayRatio = std::max(ratio, g_lock.displayRatio + (ratio - g_lock.displayRatio) * damp);
+        if (g_lock.displayRatio - ratio < 0.001f) g_lock.displayRatio = ratio;
+    } else {
+        g_lock.displayRatio = ratio;
+    }
 
     if (g_lock.trailRatio > ratio) {
         if (nowSec - g_lock.lastDamagedSec > 0.60) {
@@ -1458,18 +1517,30 @@ void UpdateLockOnHudState(double nowSec, float dt, LockOnHudSnapshot& outHud) {
     }
 
     Vec3 head{}, foot{};
-    if (!GetEnemyHeadPos(g_lock.target, head)) return;
+    if (!GetEnemyHeadPos(g_lock.target, head)) {
+        emitFadeOut(false);
+        return;
+    }
     if (!GetActorPos(g_lock.target, foot)) foot = {head.x, head.y - 1.6f, head.z};
 
-    // Project onto torso/chest center of mass just like DMC5 LockOnMarkGUI!
+    // Project onto torso/chest center of mass just like DMC5 EnemyGaugeGUI (ui1008)!
+    Vec3 chest = {head.x * 0.65f + foot.x * 0.35f, head.y - 0.42f, head.z * 0.65f + foot.z * 0.35f};
+    g_lock.lastChestPos    = chest;
+    g_lock.fadeOutHpRatio  = g_lock.displayRatio;
+    g_lock.wasRingActive   = true;
+    g_lock.hasFadeOut      = false;
+
     outHud.active          = true;
-    outHud.targetChestPos  = {head.x * 0.65f + foot.x * 0.35f, head.y - 0.42f, head.z * 0.65f + foot.z * 0.35f};
-    outHud.hpRatio         = ratio;
+    outHud.fadingOut       = false;
+    outHud.targetChestPos  = chest;
+    outHud.hpRatio         = g_lock.displayRatio;
     outHud.trailRatio      = g_lock.trailRatio;
     outHud.whiteFlashAlpha = (nowSec < g_lock.whiteFlashUntil)
-        ? static_cast<float>((g_lock.whiteFlashUntil - nowSec) / 0.055)
+        ? static_cast<float>((g_lock.whiteFlashUntil - nowSec) / 0.11)
         : 0.0f;
-    outHud.lockInAnimT     = static_cast<float>(std::min(1.0, (nowSec - g_lock.lockedAtSec) / 0.11));
+    // Exact DMC5 ui1008 FADE_IN duration = 10 frames @ 60fps (166.7ms)
+    outHud.lockInAnimT     = static_cast<float>(std::min(1.0, std::max(0.0, (nowSec - g_lock.lockedAtSec) / 0.1667)));
+    outHud.fadeOutAnimT    = 0.0f;
 }
 
 // =========================================================================
@@ -3753,6 +3824,9 @@ void TickCombatFrame() {
         // E11: Menu open / weapon switch / focus lost -> full clean reset (zero ghost JC on resume!)
         g_lock.shiftHeld                = false;
         g_lock.target                   = nullptr;
+        g_lock.wasRingActive            = false;
+        g_lock.hasFadeOut               = false;
+        g_lock.fadeOutFromDeath         = false;
         g_ymt.lmbHeld                   = false;
         g_ymt.chargeAccumMs             = 0.0;
         g_ymt.chargeCompletePinged      = false;

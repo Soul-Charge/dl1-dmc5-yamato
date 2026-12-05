@@ -74,14 +74,17 @@ struct DimensionalSphereVisual {
     uint8_t  chainStep = 0; // 0 = Normal JC / Void Slash, 1 = JJC #1, 2 = JJC #2, 3 = JJC #3 Finisher
 };
 
-// Active Lock-On Reticle state sent to DX11 renderer (EnemyGaugeGUI + LockOnMarkGUI)
+// Active Lock-On Reticle state sent to DX11 renderer (DMC5 ui1008 Enemy_HP_Target_V2)
 struct LockOnHudSnapshot {
-    bool  active          = false;
+    bool  active          = false; // True only while actively hard-locked to a living target
+    bool  fadingOut       = false; // True during 250ms (15f) DMC5 FADE_OUT dissipation after release/kill
     Vec3  targetChestPos  = {0.0f, 0.0f, 0.0f};
-    float hpRatio         = 1.0f; // 0..1 current green/red arc
-    float trailRatio      = 1.0f; // 0..1 delayed red damage trail arc
-    float whiteFlashAlpha = 0.0f; // 0..1 brief white flash on damaged segment
-    float lockInAnimT     = 1.0f; // 0..1 over first ~110ms (6-8 frames) for snap-in rotation/scale!
+    float hpRatio         = 1.0f;  // 0..1 smoothed display HP ratio driving tapered crescent arc
+    float trailRatio      = 1.0f;  // 0..1 delayed damage trail (retained for telemetry/compatibility)
+    float whiteFlashAlpha = 0.0f;  // 0..1 brief cyan-white impact pulse on damage
+    float lockInAnimT     = 1.0f;  // 0..1 over 167ms (10f) DMC5 FADE_IN (Radius 0.49->0.35, Noise 6->1)
+    float fadeOutAnimT    = 0.0f;  // 0..1 over 250ms (15f) DMC5 FADE_OUT (Radius 0.35->0.50, Noise 1->8)
+    float animTimeSec     = 0.0f;  // Monotonic clock (seconds) driving dual-layer polar noise scroll
 };
 
 // 1P/3D Yamato Scabbard (Saya) transform & visibility sent to DX11 renderer

@@ -53,7 +53,8 @@ enum VfxTexSlot : int {
     VFX_GLASS_0000       = 10, // Capcom radial & spiderweb glass fracture crack map (RGB + A)
     VFX_ELECTRICAL_0001  = 11, // 8x8 crackling lightning arc flipbook (RGB + A)
     VFX_GLASS_DEBRIS_ALB = 12, // Capcom 3D fractured glass shard albedo (RGBA)
-    VFX_TEX_COUNT        = 13
+    VFX_LOCKON_NOISE     = 13, // Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
+    VFX_TEX_COUNT        = 14
 };
 constexpr int VFX_BASE_TEX_COUNT = 10;
 constexpr int MAX_DEBRIS_MESHES  = 8;
@@ -107,6 +108,13 @@ struct alignas(16) Tex3DCBData {
     float modeParams[4];   // x = mode (0..6), y = rtvIsSrgb, z = auxParam, w = unused
 };
 
+struct alignas(16) LockOnRingCBData {
+    float rectNdc[4];      // x = centerNdcX, y = centerNdcY, z = halfW_ndc, w = halfH_ndc
+    float params0[4];      // x = hpRatio (0..1), y = radius (0.35..0.44), z = noiseMul (1..8), w = alpha (0..1)
+    float params1[4];      // x = timeSec, y = hitPulse (0..1), z = rtvIsSrgb (0/1), w = hasNoiseTex (0/1)
+    float params2[4];      // x = invQuadPx (1/quadPx for AA), y = hueShift, z = bloomGain, w = unused
+};
+
 constexpr size_t MAX_2D_VERTS   = 32768;
 constexpr size_t MAX_3D_LINE_V  = 98304;
 constexpr size_t MAX_TEX3D_V    = 49152;
@@ -128,6 +136,196 @@ PS_IN VS_2D(VS_IN i) {
 }
 float4 PS_2D(PS_IN i) : SV_TARGET {
     return i.col;
+}
+)";
+
+// DMC5 Authentic Procedural Lock-On Ring (UI/Mesh/ui1008/Enemy_HP_Target.mdf2 + Enemy_HP_Target_V2.mmtr)
+// Renders virtual 3D hemisphere distance shells + dual-layer polar Noise_ALP scroll +
+// clockwise tapered double-needle crescent depletion + tip flare + DL1 post-FX outer cyan bloom.
+const char* const kShaderLockOnRingSrc = R"(
+cbuffer CBLockOnRing : register(b0) {
+    float4 uRectNdc; // x=cx, y=cy, z=halfW, w=halfH (NDC)
+    float4 uParams0; // x=hpRatio, y=radius, z=noiseMul, w=alpha
+    float4 uParams1; // x=timeSec, y=hitPulse, z=rtvIsSrgb, w=hasNoiseTex
+    float4 uParams2; // x=invQuadPx, y=hueShift, z=bloomGain, w=unused
+};
+struct PS_IN {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+PS_IN VS_LockOnRing(uint id : SV_VertexID) {
+    static const float2 kUV[6] = {
+        float2(0.0f, 0.0f), float2(1.0f, 0.0f), float2(1.0f, 1.0f),
+        float2(0.0f, 0.0f), float2(1.0f, 1.0f), float2(0.0f, 1.0f)
+    };
+    float2 uv = kUV[id];
+    PS_IN o;
+    float ndcX = uRectNdc.x + (uv.x * 2.0f - 1.0f) * uRectNdc.z;
+    float ndcY = uRectNdc.y + (1.0f - uv.y * 2.0f) * uRectNdc.w;
+    o.pos = float4(ndcX, ndcY, 0.0f, 1.0f);
+    o.uv  = uv;
+    return o;
+}
+Texture2D texNoise : register(t0);
+SamplerState sampWrap : register(s0);
+
+float SmoothStepAny(float e0, float e1, float x) {
+    float d = e1 - e0;
+    float safeD = (abs(d) < 1e-5f) ? ((d >= 0.0f) ? 1e-5f : -1e-5f) : d;
+    float t = saturate((x - e0) / safeD);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float3 HsvToRgb(float3 hsv) {
+    float3 k = frac(hsv.xxx + float3(0.0f, 0.6666667f, 0.3333333f));
+    float3 p = saturate(abs(k * 2.0f - 1.0f) * 3.0f - 1.0f);
+    return lerp(float3(1.0f, 1.0f, 1.0f), p, hsv.y) * hsv.z;
+}
+
+float Hash21(float2 p) {
+    p = frac(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return frac(p.x * p.y);
+}
+
+float ValueNoise2D(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float a = Hash21(i);
+    float b = Hash21(i + float2(1.0f, 0.0f));
+    float c = Hash21(i + float2(0.0f, 1.0f));
+    float d = Hash21(i + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float FallbackRidgedNoise(float2 uv) {
+    float2 p = uv * 6.0f;
+    float n0 = 1.0f - abs(ValueNoise2D(p) * 2.0f - 1.0f);
+    float n1 = 1.0f - abs(ValueNoise2D(p * 2.03f + 3.17f) * 2.0f - 1.0f);
+    return saturate((n0 * 0.65f + n1 * 0.35f) * 0.68f);
+}
+
+float4 PS_LockOnRing(PS_IN i) : SV_TARGET {
+    float2 p  = i.uv - 0.5f;
+    float  r2 = dot(p, p);
+    float  r  = sqrt(r2);
+    float2 pSafe = (r2 < 1e-8f) ? float2(0.0f, -1e-4f) : p;
+
+    // 1. Exact Capcom clockwise angular emptyMask (0=remaining HP arc, 1=depleted gap)
+    float hp = saturate(uParams0.x);
+    float ang   = atan2(pSafe.x, pSafe.y) + 3.14159265f;
+    float angCW = 1.0f - ang * 0.15915494f;
+    float taper  = 0.15f;
+    float startO = -0.27f;
+    float endO   = lerp(-0.71f, 0.355f, hp);
+
+    float tS = frac(angCW + startO) - 0.5f;
+    float mS = SmoothStepAny(0.51f - taper, 0.51f, abs(tS) * 2.0f);
+    float tE = frac(angCW + endO) - 0.5f;
+    float mE = SmoothStepAny(0.50f - taper, 0.50f, abs(tE) * 2.0f);
+    float arcM  = (endO >= startO) ? min(mS, mE) : max(mS, mE);
+    float seamA = 1.0f - frac(angCW + taper * 0.5f);
+    float emptyMask = saturate(step(hp - taper, seamA) * arcM);
+    if (hp <= 0.002f) emptyMask = 1.0f;
+
+    // 2. Dual-layer polar scrolling noise on virtual hemisphere (Noise_ALP.tex)
+    float R = uParams0.y;
+    float noiseMul = uParams0.z;
+    float zHemi = clamp(sqrt(max(R * R - r2, 0.0f)), 1e-4f, 1.0f);
+    float angN  = atan2(2.0f * pSafe.x, 2.0f * pSafe.y) * 0.15915494f + 0.5f;
+    float tMs   = uParams1.x * 1000.0f;
+    float t1    = frac(tMs / -28615.95312f);
+    float t2    = frac(tMs / -28660.0f);
+    float t3    = frac(tMs / -12615.95312f);
+
+    float2 uvN1 = float2(zHemi * 1.57f + t3 + 0.5f, angN + t2);
+    float2 uvN2 = float2(zHemi * 1.54f + t2,        angN * 2.0f + t1);
+    float n1 = 0.0f, n2 = 0.0f;
+    if (uParams1.w > 0.5f) {
+        n1 = texNoise.SampleLevel(sampWrap, uvN1, 0.0f).r;
+        n2 = texNoise.SampleLevel(sampWrap, uvN2, 0.0f).r;
+    } else {
+        n1 = FallbackRidgedNoise(uvN1);
+        n2 = FallbackRidgedNoise(uvN2);
+    }
+    float nSum = n1 + n2;
+
+    // 3. Virtual 3D hemisphere distance shells (razor outer edge + soft inward vapor + crescent taper)
+    float R_eff   = (R - 0.01f) + nSum * 0.01f;
+    float pxW     = max(0.0025f, 1.35f * uParams2.x);
+    float insideS = SmoothStepAny(R_eff + pxW, R_eff - pxW * 0.45f, r);
+    float zRaw    = sqrt(max(R_eff * R_eff - r2, 0.0f));
+    float zClamp  = clamp(zRaw, 1e-4f, 1.0f);
+
+    float nAmpIn  = (1.0f - emptyMask) * 0.10f * noiseMul;
+    float nAmpOut = -0.03f * noiseMul;
+    float3 imDir  = float3(0.0f, -0.01f, 0.5f);
+
+    float dIn  = length(float3(p, zClamp + nSum * nAmpIn)  - imDir);
+    float dOut = length(float3(p, zRaw   + nSum * nAmpOut) - imDir);
+
+    float posA = lerp(0.47f, 0.49f, hp) + nSum * nAmpIn;
+    float smA  = lerp(0.20f, 0.18f, hp) + nSum * nAmpIn;
+    float mA   = SmoothStepAny(posA - smA, posA + smA, dIn);
+
+    float posBBase = lerp(0.40f, 0.45f, hp);
+    float posB     = lerp(posBBase, 0.70f, emptyMask) + nSum * nAmpIn;
+    float smB      = 0.11f + nSum * nAmpIn;
+    float mB       = SmoothStepAny(posB - smB, posB + smB, dIn);
+    float mIn      = min(mA, mB);
+
+    float posOut = 0.57f + nSum * nAmpOut;
+    float smOut  = -0.08f - nSum * nAmpOut;
+    float mOut   = insideS * SmoothStepAny(posOut - smOut, posOut + smOut, dOut);
+
+    float shape = min(mIn, mOut);
+
+    // 4. Capcom HSV ice-cyan palette + tapered tip flare + DL1 post-FX outer cyan bloom
+    float tInOut   = pow(max(SmoothStepAny(0.25f, 0.65f, mIn), 1e-6f), 2.2f);
+    float tN       = SmoothStepAny(0.12f, 0.68f, nSum);
+    float hueShift = uParams2.y;
+
+    float3 colIn  = HsvToRgb(float3(0.50f + hueShift + tN * 0.05f, 0.80f + tN * 0.20f, 1.0f + tN));
+    float3 colOut = HsvToRgb(float3(0.50f + hueShift + tN * 0.01f, 0.70f + tN * 0.25f, 2.0f + tN));
+    float3 col    = lerp(colIn, colOut, tInOut);
+
+    float tipGlow = abs(frac(emptyMask + 0.5f) - 0.5f) * 2.0f;
+    float3 colTip = HsvToRgb(float3(0.43f + hueShift + tN * 0.10f, 0.50f + tN * 0.50f, 1.0f + tN * 0.50f)) * 2.6f;
+    col = lerp(col, colTip, tipGlow);
+
+    float hitP    = saturate(uParams1.y);
+    float rimBand = exp(-pow((r - R_eff) / 0.0085f, 2.0f)) * SmoothStepAny(0.08f, 0.52f, shape);
+
+    // Tight arc-following outer cyan bloom (hugs needle tips cleanly + quad-border safe fade)
+    float arcVis      = SmoothStepAny(0.66f, 0.14f, emptyMask) * saturate(1.0f / max(noiseMul * 0.55f, 1.0f));
+    float quadSafe    = SmoothStepAny(0.50f, 0.455f, r);
+    float drOut       = max(r - R_eff, 0.0f);
+    float outerBloom  = exp(-pow(drOut / 0.024f, 2.0f)) * SmoothStepAny(R_eff - 0.020f, R_eff + 0.002f, r) * arcVis * quadSafe;
+    float innerBloom  = exp(-pow((R_eff - r) / 0.022f, 2.0f)) * insideS * SmoothStepAny(0.05f, 0.45f, mIn) * arcVis;
+
+    float corePow   = pow(max(shape, 1e-6f), 1.85f);
+    float intensity = lerp(1.15f, 0.90f, hp) * (1.0f + hitP * 0.75f);
+
+    float3 rimTint   = float3(0.78f + 0.22f * hitP, 0.97f + 0.03f * hitP, 1.00f);
+    float3 bloomTint = HsvToRgb(float3(0.515f + hueShift, 0.90f, 1.0f));
+    float3 em = (col * corePow * 0.68f +
+                 rimTint * rimBand +
+                 bloomTint * (outerBloom * 0.40f + innerBloom * 0.20f) * uParams2.z) * intensity;
+
+    // Smooth highlight roll-off + impact white lift
+    em = em / (1.0f + em * 0.32f);
+    em += float3(0.45f, 0.48f, 0.50f) * (hitP * corePow);
+
+    float alphaMul  = saturate(uParams0.w);
+    float alphaBody = saturate(lerp(0.36f, 0.32f, hp) * corePow + rimBand * 0.48f + outerBloom * 0.07f) * alphaMul;
+    float3 preRgb   = saturate(em * alphaMul);
+
+    // Output linear premultiplied RGBA on sRGB backbuffer (DL1 fmt=29), or sRGB-encoded on UNORM backbuffer
+    if (uParams1.z <= 0.5f) {
+        preRgb = pow(max(preRgb, 0.0f), 1.0f / 2.2f);
+    }
+    return float4(preRgb, alphaBody);
 }
 )";
 
@@ -956,6 +1154,11 @@ ID3D11SamplerState*       g_sampClamp    = nullptr;
 ID3D11ShaderResourceView* g_vfxTexSRV[VFX_TEX_COUNT] = {};
 bool                      g_vfxGpuReady  = false;
 
+// DMC5 ui1008 Procedural Lock-On Ring pipeline
+ID3D11VertexShader*       g_vsLockOnRing = nullptr;
+ID3D11PixelShader*        g_psLockOnRing = nullptr;
+ID3D11Buffer*             g_cbLockOnRing = nullptr;
+
 struct Tex3DBatch {
     int   texSlot;
     int   mode;
@@ -967,6 +1170,7 @@ struct Tex3DBatch {
 // Render states
 ID3D11BlendState*         g_blendAlpha   = nullptr;
 ID3D11BlendState*         g_blendAdd     = nullptr;
+ID3D11BlendState*         g_blendPremul  = nullptr;
 ID3D11RasterizerState*    g_rsNoCull     = nullptr;
 ID3D11DepthStencilState*  g_dssNoDepth   = nullptr;
 ID3D11DepthStencilState*  g_dss3DReadWrite = nullptr;
@@ -1092,8 +1296,9 @@ void ReleaseAllResources() {
     }
     SafeRelease(g_vsTex3D); SafeRelease(g_psTex3D); SafeRelease(g_ilTex3D);
     SafeRelease(g_vbTex3D); SafeRelease(g_cbTex3D);
+    SafeRelease(g_vsLockOnRing); SafeRelease(g_psLockOnRing); SafeRelease(g_cbLockOnRing);
     for (int i = 0; i < VFX_TEX_COUNT; ++i) SafeRelease(g_vfxTexSRV[i]);
-    SafeRelease(g_blendAlpha); SafeRelease(g_blendAdd);
+    SafeRelease(g_blendAlpha); SafeRelease(g_blendAdd); SafeRelease(g_blendPremul);
     SafeRelease(g_rsNoCull); SafeRelease(g_dssNoDepth);
     SafeRelease(g_dss3DReadWrite); SafeRelease(g_dss3DReadOnly);
     SafeRelease(g_ctx); SafeRelease(g_dev);
@@ -2077,6 +2282,24 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
         bd2.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         g_dev->CreateBuffer(&bd2, nullptr, &g_vb2D);
 
+        // 1b. DMC5 ui1008 Procedural Lock-On Ring Shader & CB
+        {
+            ID3DBlob* bLr = nullptr;
+            if (compileVS(kShaderLockOnRingSrc, "VS_LockOnRing", &g_vsLockOnRing, &bLr) &&
+                compilePS(kShaderLockOnRingSrc, "PS_LockOnRing", &g_psLockOnRing)) {
+                D3D11_BUFFER_DESC cbl{};
+                cbl.ByteWidth      = sizeof(LockOnRingCBData);
+                cbl.Usage          = D3D11_USAGE_DYNAMIC;
+                cbl.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+                cbl.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                g_dev->CreateBuffer(&cbl, nullptr, &g_cbLockOnRing);
+                LogMsg("Compiled DMC5 ui1008 Lock-On Ring HLSL shader OK");
+            } else {
+                LogMsg("WARNING: Failed to compile kShaderLockOnRingSrc!");
+            }
+            if (bLr) bLr->Release();
+        }
+
         // 2. 3D Blade Shaders & CB
         ID3DBlob* bBl = nullptr;
         if (compileVS(kShaderBlade3DSrc, "VS_Blade", &g_vsBlade, &bBl) &&
@@ -2281,6 +2504,10 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
 
         bld.RenderTarget[0].DestBlend = D3D11_BLEND_ONE; // Pure Additive glow!
         g_dev->CreateBlendState(&bld, &g_blendAdd);
+
+        bld.RenderTarget[0].SrcBlend  = D3D11_BLEND_ONE; // Premultiplied HDR alpha (DMC5 ui1008 lock-on ring!)
+        bld.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        g_dev->CreateBlendState(&bld, &g_blendPremul);
 
         D3D11_RASTERIZER_DESC rsd{};
         rsd.FillMode = D3D11_FILL_SOLID;
@@ -2559,81 +2786,8 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
         PushSkewQuad2D(cx + tickIn,  cy - halfW, tickOut - tickIn, halfW * 2.0f, 0.0f, cR, cG, cB, tickA);
     }
 
-    // 3. DMC5 12-Segment Counter-Clockwise Lock-On Reticle (EnemyGaugeGUI + LockOnMarkGUI)
-    if (!gameMenuOpen && snap.hasCamera && snap.lockOn.active) {
-        float cx = 0.0f, cy = 0.0f;
-        if (ProjectWorldToScreen(snap.viewProj, snap.lockOn.targetChestPos, cx, cy)) {
-            float tLock = std::max(0.0f, std::min(1.0f, snap.lockOn.lockInAnimT));
-            float snapScale = 1.0f + (1.0f - tLock) * 0.52f;
-            float snapRot   = (1.0f - tLock) * (0.30f * PI_F);
-
-            float rIn  = 39.0f * uiScale * snapScale;
-            float rOut = 45.5f * uiScale * snapScale;
-
-            float hp    = snap.lockOn.hpRatio;
-            float trail = std::max(hp, snap.lockOn.trailRatio);
-            float wFlsh = snap.lockOn.whiteFlashAlpha;
-
-            // Theme color: DMC5 Mint Emerald (#3CE882) or Vergil Ice Blue (#45C8FF); <25% Crimson (#FF4A3D)
-            float hr = 0.235f, hg = 0.910f, hb = 0.510f;
-            if (g_cfg.reticleBlueTheme) {
-                hr = 0.270f; hg = 0.784f; hb = 1.000f;
-            }
-            if (hp < 0.25f) {
-                hr = 1.000f; hg = 0.290f; hb = 0.240f;
-            }
-
-            // Counter-clockwise depletion from 12 o'clock (u=0):
-            //   Empty zone  : [0, 1 - trail]
-            //   Damage trail: [1 - trail, 1 - hp]
-            //   Active HP   : [1 - hp, 1.0]
-            float uTrailStart = 1.0f - trail;
-            float uHpStart    = 1.0f - hp;
-
-            constexpr int   NUM_SEGS = 12;
-            constexpr float GAP_U    = 0.0095f; // crisp ~3.4 deg tactical notch between the 12 segments!
-
-            for (int seg = 0; seg < NUM_SEGS; ++seg) {
-                float s0 = (float(seg) / float(NUM_SEGS)) + GAP_U * 0.5f;
-                float s1 = (float(seg + 1) / float(NUM_SEGS)) - GAP_U * 0.5f;
-
-                // Dark translucent backing slot (t_bg) so full 12-segment dial silhouette is always clear
-                PushArcSpanCCW(cx, cy, rIn - 1.0f, rOut + 1.0f, s0, s1, 5, 0.05f, 0.12f, 0.10f, 0.56f);
-
-                // Delayed red damage trail (flashes bright white on initial 2-3 hit frames!)
-                float t0 = std::max(s0, uTrailStart);
-                float t1 = std::min(s1, uHpStart);
-                if (t1 > t0 + 1e-4f) {
-                    float trR = 1.0f;
-                    float trG = 0.16f + 0.84f * wFlsh;
-                    float trB = 0.14f + 0.86f * wFlsh;
-                    PushArcSpanCCW(cx, cy, rIn, rOut, t0, t1, 5, trR, trG, trB, 0.92f);
-                }
-
-                // Current remaining HP arc segment
-                float h0 = std::max(s0, uHpStart);
-                float h1 = s1;
-                if (h1 > h0 + 1e-4f) {
-                    PushArcSpanCCW(cx, cy, rIn, rOut, h0, h1, 5, hr, hg, hb, 0.95f);
-                }
-            }
-
-            // Inner LockOnMarkGUI: center crisp dot + 4 inward-pointing triangles at 45/135/225/315 deg
-            PushArcSpanCCW(cx, cy, 0.0f, 3.2f * uiScale, 0.0f, 1.0f, 12, 0.88f, 1.0f, 0.96f, 0.95f);
-            float pDistIn  = 14.0f * uiScale * snapScale;
-            float pDistOut = 27.0f * uiScale * snapScale;
-            float pHalfW   = 4.2f * uiScale;
-            for (int k = 0; k < 4; ++k) {
-                float a = (0.25f + 0.50f * float(k)) * PI_F + snapRot;
-                float dx = std::cos(a), dy = std::sin(a);
-                float nx = -dy, ny = dx;
-                PushTri2D(cx + dx * pDistIn, cy + dy * pDistIn,
-                          cx + dx * pDistOut + nx * pHalfW, cy + dy * pDistOut + ny * pHalfW,
-                          cx + dx * pDistOut - nx * pHalfW, cy + dy * pDistOut - ny * pHalfW,
-                          0.82f, 0.98f, 0.92f, 0.92f);
-            }
-        }
-    }
+    // 3. DMC5 Lock-On Ring is now rendered in Pass 2B-LockOn via dedicated procedural HLSL shader
+    //    (UI/Mesh/ui1008/Enemy_HP_Target_V2 + Noise_ALP.tex, see DrawLockOnRing2D).
 
     // 3b. Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) [F] TAKE YAMATO Prompt
     if (!gameMenuOpen && snap.shrinePromptActive) {
@@ -2689,7 +2843,7 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
         PushText2D(px + 14.0f, py + 12.0f, 1.8f * uiScale, "DMC5 YAMATO TUNING PANEL (F9)", 0.78f, 0.55f, 1.0f, 1.0f);
 
         char lines[6][96];
-        std::snprintf(lines[0], 96, "%s RETICLE THEME: %s", g_menuRow == 0 ? ">" : " ", g_cfg.reticleBlueTheme ? "VERGIL ICE BLUE" : "DMC5 MINT GREEN");
+        std::snprintf(lines[0], 96, "%s RETICLE THEME: %s", g_menuRow == 0 ? ">" : " ", g_cfg.reticleBlueTheme ? "VERGIL DEEP BLUE" : "DMC5 ICE CYAN");
         std::snprintf(lines[1], 96, "%s MIRAGE FIXED DMG: %.0f", g_menuRow == 1 ? ">" : " ", g_cfg.mirageFixedDamage);
         std::snprintf(lines[2], 96, "%s JC CHARGE THRESHOLD: %.0f MS", g_menuRow == 2 ? ">" : " ", g_cfg.jcChargeThresholdMs);
         std::snprintf(lines[3], 96, "%s SFX VOLUME: %.0f%%", g_menuRow == 3 ? ">" : " ", g_cfg.masterSfxVolume * 100.0f);
@@ -4053,6 +4207,96 @@ void DrawYamatoScabbard3D(const RenderFrameSnapshot& snap) {
     }
 }
 
+void DrawLockOnRing2D(const RenderFrameSnapshot& snap) {
+    if (!g_vsLockOnRing || !g_psLockOnRing || !g_cbLockOnRing || !g_blendPremul) return;
+    if (!snap.hasCamera || (!snap.lockOn.active && !snap.lockOn.fadingOut)) return;
+
+    float cx = 0.0f, cy = 0.0f;
+    if (!ProjectWorldToScreen(snap.viewProj, snap.lockOn.targetChestPos, cx, cy)) return;
+
+    // Exact DMC5 ui1008.gui CLIP animations:
+    //   FADE_IN  (10f = 166.7ms): Alpha 0->1 (first 3f), Radius 0.49->0.35, Noise 6.0->1.0
+    //   FADE_OUT (15f = 250.0ms): Alpha 1->0,            Radius 0.35->0.50, Noise 1.0->8.0
+    float radius    = 0.35f;
+    float quadScale = 1.00f;
+    float noiseMul  = 1.00f;
+    float alpha     = 1.00f;
+
+    if (snap.lockOn.fadingOut) {
+        float tOut = std::max(0.0f, std::min(1.0f, snap.lockOn.fadeOutAnimT));
+        alpha     = (1.0f - tOut) * (1.0f - 0.25f * tOut);
+        radius    = 0.35f + (0.43f - 0.35f) * tOut;
+        quadScale = 1.00f + (1.16f - 1.00f) * tOut; // Combined visual 0.35 -> 0.50 with zero bloom border clip
+        noiseMul  = 1.00f + (8.00f - 1.00f) * tOut;
+    } else {
+        float tIn    = std::max(0.0f, std::min(1.0f, snap.lockOn.lockInAnimT));
+        float easeIn = 1.0f - (1.0f - tIn) * (1.0f - tIn);
+        alpha     = std::min(1.0f, tIn / 0.30f);
+        radius    = 0.44f + (0.35f - 0.44f) * easeIn;
+        quadScale = 1.11f + (1.00f - 1.11f) * easeIn; // Combined visual 0.49 -> 0.35 with zero bloom border clip
+        noiseMul  = 6.00f + (1.00f - 6.00f) * easeIn;
+    }
+    if (alpha <= 0.002f) return;
+
+    // Adaptive chest-hugging screen size (clamped cleanly across close melee & 25m range)
+    float uiScale = g_screenH / 1080.0f;
+    float dx = snap.lockOn.targetChestPos.x - snap.camPos.x;
+    float dy = snap.lockOn.targetChestPos.y - snap.camPos.y;
+    float dz = snap.lockOn.targetChestPos.z - snap.camPos.z;
+    float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    float baseQuadPx = std::max(165.0f, std::min(255.0f, 880.0f / std::max(1.5f, dist)));
+    float quadPx = baseQuadPx * uiScale * quadScale;
+
+    float centerNdcX = (cx / g_screenW) * 2.0f - 1.0f;
+    float centerNdcY = 1.0f - (cy / g_screenH) * 2.0f;
+    float halfW_ndc  = quadPx / g_screenW;
+    float halfH_ndc  = quadPx / g_screenH;
+
+    // Prefer Capcom authentic Noise_ALP (slot 13); gracefully fall back to pl0300_fractal (slot 2) or analytical noise
+    ID3D11ShaderResourceView* noiseSrv = nullptr;
+    if (g_vfxGpuReady) {
+        if (g_vfxTexSRV[VFX_LOCKON_NOISE])        noiseSrv = g_vfxTexSRV[VFX_LOCKON_NOISE];
+        else if (g_vfxTexSRV[VFX_PL0300_FRACTAL]) noiseSrv = g_vfxTexSRV[VFX_PL0300_FRACTAL];
+    }
+
+    LockOnRingCBData cb{};
+    cb.rectNdc[0] = centerNdcX;
+    cb.rectNdc[1] = centerNdcY;
+    cb.rectNdc[2] = halfW_ndc;
+    cb.rectNdc[3] = halfH_ndc;
+    cb.params0[0] = std::max(0.0f, std::min(1.0f, snap.lockOn.hpRatio));
+    cb.params0[1] = radius;
+    cb.params0[2] = noiseMul;
+    cb.params0[3] = alpha;
+    cb.params1[0] = snap.lockOn.animTimeSec;
+    cb.params1[1] = std::max(0.0f, std::min(1.0f, snap.lockOn.whiteFlashAlpha));
+    cb.params1[2] = g_rtvIsSrgb ? 1.0f : 0.0f;
+    cb.params1[3] = noiseSrv ? 1.0f : 0.0f;
+    cb.params2[0] = 1.0f / std::max(32.0f, quadPx);
+    cb.params2[1] = g_cfg.reticleBlueTheme ? 0.055f : 0.0f;
+    cb.params2[2] = 1.0f;
+    cb.params2[3] = 0.0f;
+
+    D3D11_MAPPED_SUBRESOURCE mp{};
+    if (FAILED(g_ctx->Map(g_cbLockOnRing, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) return;
+    std::memcpy(mp.pData, &cb, sizeof(cb));
+    g_ctx->Unmap(g_cbLockOnRing, 0);
+
+    FLOAT zeroBF[4] = {0, 0, 0, 0};
+    g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_ctx->VSSetShader(g_vsLockOnRing, nullptr, 0);
+    g_ctx->PSSetShader(g_psLockOnRing, nullptr, 0);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetConstantBuffers(0, 1, &g_cbLockOnRing);
+    g_ctx->PSSetConstantBuffers(0, 1, &g_cbLockOnRing);
+    if (noiseSrv) g_ctx->PSSetShaderResources(0, 1, &noiseSrv);
+    if (g_sampLinear) g_ctx->PSSetSamplers(0, 1, &g_sampLinear);
+    g_ctx->OMSetBlendState(g_blendPremul, zeroBF, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_dssNoDepth, 0);
+    g_ctx->Draw(6, 0);
+}
+
 void RenderFrame(IDXGISwapChain* sc) {
     RenderFrameSnapshot snap{};
     YamatoCombat::CopyRenderSnapshot(snap);
@@ -4113,10 +4357,12 @@ void RenderFrame(IDXGISwapChain* sc) {
     bool has3DBlades = !gameMenuOpen && snap.hasCamera && g_bladeGpuReady && !snap.blades.empty();
     bool hasSpheres  = !gameMenuOpen && snap.hasCamera && !sortedSpheres.empty();
     bool hasBladeTrl = !gameMenuOpen && snap.hasCamera && !g_verts3DAdd.empty();
-    bool has3DBurst  = !gameMenuOpen && snap.hasCamera && g_vfxGpuReady && !g_vfx3DBatches.empty();
-    bool hasTex2D    = !gameMenuOpen && g_vfxGpuReady && !g_vfx2DBatches.empty();
-    bool has2D       = !g_verts2D.empty();
-    if (!hasScabbard && !has3DBlades && !hasSpheres && !hasBladeTrl && !has3DBurst && !hasTex2D && !has2D) {
+    bool has3DBurst    = !gameMenuOpen && snap.hasCamera && g_vfxGpuReady && !g_vfx3DBatches.empty();
+    bool hasTex2D      = !gameMenuOpen && g_vfxGpuReady && !g_vfx2DBatches.empty();
+    bool hasLockOnRing = !gameMenuOpen && snap.hasCamera && (snap.lockOn.active || snap.lockOn.fadingOut) &&
+                         g_vsLockOnRing && g_psLockOnRing && g_cbLockOnRing && g_blendPremul;
+    bool has2D         = !g_verts2D.empty();
+    if (!hasScabbard && !has3DBlades && !hasSpheres && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D) {
         ResetFrameDepthTracking();
         g_inOurRender = false;
         return;
@@ -4332,7 +4578,14 @@ void RenderFrame(IDXGISwapChain* sc) {
     }
 
     // -----------------------------------------------------------------
-    // Pass 2B: Pure Graphical DMC5 2D HUD (10-Rune DT Bar + 12-Seg Lock-On Ring + JR Window Ring)
+    // Pass 2B-LockOn: DMC5 ui1008 Procedural Ice-Cyan Lock-On Ring (Enemy_HP_Target_V2)
+    // -----------------------------------------------------------------
+    if (hasLockOnRing) {
+        DrawLockOnRing2D(snap);
+    }
+
+    // -----------------------------------------------------------------
+    // Pass 2B: Pure Graphical DMC5 2D HUD (10-Rune DT Bar + JR Window Ring + Shrine Prompt)
     // -----------------------------------------------------------------
     if (has2D && g_vs2D && g_ps2D && g_il2D && g_vb2D) {
         D3D11_MAPPED_SUBRESOURCE mv{};

@@ -1,5 +1,5 @@
 ========================================================================
-  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.2.0)
+  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.2.1)
 ========================================================================
 
 [1. One-Click Installation & Lossless Coexistence]
@@ -30,8 +30,9 @@
   * Shift + S -> W + LMB  : Void Slash (spatial shatter + time-slow gather)
 
 - Hold Left Shift (Hard Lock-On):
-  * Projects DMC5's dual-layer circular Lock-On & 12-segment green/red Enemy HP Gauge on target chest
-    (hides vanilla rectangular HP bar; press Middle Mouse or Left Alt to switch targets).
+  * Projects DMC5's authentic ui1008 procedural ice-cyan Lock-On & Enemy HP ring on target chest
+    (sharp outer rim + misty inner glow, dual-layer animated noise, clockwise double-needle crescent depletion,
+    condense fade-in & vaporize fade-out; hides vanilla rectangular HP bar; Middle Mouse / Left Alt to switch targets).
 
 - RMB (Mirage Blades - 5 Formations, Fixed Damage, Zero Action Interruption):
   * Tap RMB (0 DT)                     : Single Mirage Blade (sticks into zombie until death/timeout, or 2.0s on walls)

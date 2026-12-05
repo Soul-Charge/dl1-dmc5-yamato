@@ -1,8 +1,8 @@
 # DL1 × DMC5 维吉尔【阎魔刀 & 幻影剑】完整设计规划与跨会话交接档案
 
-> **最后更新**：2026-12-06 00:08 (+08:00)  
-> **仓库路径**：`f:\DL1-ModDev\mods\dl1-dmc5-yamato`（分支 `main`，Tag `v0.2.0`）  
-> **当前阶段**：**`v0.2.0` 已全部实机验收收官并重建独立发布包 `release/DL1-DMC5-Yamato-v0.2.0.zip`！** 在 `v0.1.0` 全套战斗/幻影剑/UI/多模组共存基线上，完整落地了：① FPS 无关双轨毫秒级次元斩状态机（`1 普 + 3 完 = 4 连`、完美 9 段归一化伤害、空中悬停）；② DMC5 原生 13 贴图 + DX11 GrabPass `REV_Z` 深度遮挡折射与 Round 1–13 8 层绚丽视觉及球心通透降曝；③ 1P 零视角抖动根治（只读骨骼矩阵读取 + 剥离动画相机通道/震屏）；④ 贫民窟塔楼楼顶白色塑料椅 + 收鞘阎魔刀实景圣坛与旧蓝图隐藏兼容桩清理。游戏内已部署同步，`PROC_DL=0`，`EnableTestPresetPlayback=0`。
+> **最后更新**：2026-12-06 00:37 (+08:00)  
+> **仓库路径**：`f:\DL1-ModDev\mods\dl1-dmc5-yamato`（分支 `main`，Tag `v0.2.1`）  
+> **当前阶段**：**`v0.2.1` 已完成实机验收并构建独立发布包 `release/DL1-DMC5-Yamato-v0.2.1.zip`！** 在 `v0.2.0` 全套双轨次元斩/8 层 DX11 GrabPass 视觉/零视角抖动/塔楼塑料椅圣坛基线上，完成了按 DMC5 原版 `ui1008`（`Enemy_HP_Target_V2.mmtr` + `Noise_ALP.tex`）1:1 逆向重制的 **程序化冰青锁定血量环**（伪 3D 半球外锐内雾、双层极坐标流动噪波、11:30 顺时针双针尖新月缺口、尖锋亮边、10f 入锁收缩与 15f 解锁雾散，并追加 `yamato_vfx_gpu.bin` 槽位 13 同步部署至游戏目录）。游戏内已部署同步并通过用户实机验收，`PROC_DL=0`，`EnableTestPresetPlayback=0`。
 
 ---
 
@@ -11,7 +11,8 @@
 | 版本 / 阶段 | 包含内容 | 状态 |
 | :--- | :--- | :--- |
 | **`v0.1.0`（一期基线）** | 阎魔刀（`wp08_000`）高模/世界模/材质/商店图标 + 彻底截断原版轻重击与右键投掷 + 居合连段/疾走居合/上挑/虚空斩/空中兜割 + 完整纳刀「咔嗒」（Noto）回魔 + 初版次元斩（JC/JJC）+ 幻影剑（`wp08_001`）全五式 + 10 格紫色 DT 槽 + 按住 `Shift` 双层 12 等分血量瞄准环 + 多模组无损共存 | **已完成并合并入 `v0.2.0`** |
-| **`v0.2.0`（本里程碑）** | 双轨毫秒级次元斩/完美 4 连手感重制 + Capcom 原生 13 贴图 `YFX1` 资产包 & DX11 GrabPass `REV_Z` 8 层绚丽次元斩视觉（含 Round 13 球心通透降曝与去灰盘）+ 1P 视角垂直抖动根治 + 塔楼楼顶白色塑料椅与收鞘阎魔刀圣坛实景获取 + 旧蓝图隐藏兼容桩与静默清理 | **已完成实机验收、落档、打包并打 Tag `v0.2.0`** |
+| **`v0.2.0`** | 双轨毫秒级次元斩/完美 4 连手感重制 + Capcom 原生 13 贴图 `YFX1` 资产包 & DX11 GrabPass `REV_Z` 8 层绚丽次元斩视觉（含 Round 13 球心通透降曝与去灰盘）+ 1P 视角垂直抖动根治 + 塔楼楼顶白色塑料椅与收鞘阎魔刀圣坛实景获取 + 旧蓝图隐藏兼容桩与静默清理 | **已完成实机验收、落档、打包并打 Tag `v0.2.0`** |
+| **`v0.2.1`（本里程碑）** | 按本机 DMC5 `ui1008.gui` + `Enemy_HP_Target.mdf2` + `Enemy_HP_Target_V2.mmtr` 1:1 逆向重制程序化冰青锁定血量环（原厂 `Noise_ALP.tex` 扩充 `YFX1` 至 14 贴图、伪 3D 半球外锐内雾、11:30 顺时针双针尖新月缺口、10f 入锁凝结 / 15f 解锁雾散、预乘混合与 DL1 外晕补偿） | **已完成实机验收、部署、打包并打 Tag `v0.2.1`** |
 | **后续可选（1P 刀鞘与居合动作精修）** | 1P 待机态刀入鞘视觉表现（参考 `F:\DL1-ModDev\reference\minecraft-slashblade`）与居合/ComboA 动作及 2D 纳刀闪光挂点对齐 3D 刀鞘护手 | **按用户指令暂缓冻结，待明确重启** |
 | **二期（规划 `v0.3.0`）** | **次元斩·绝（Judgement Cut End, JCE）**：满 10 格紫色 DT 消耗释放全屏时空冻结、残影瞬移收刀碎屏大招（不做 SDT 真魔人槽与专注度槽） | 待启动 |
 | **三期（规划 `v0.4.0`）** | **DMC5 连击评价系统（Style Rank D → SSS）**：实时招式多样性与无伤连段徽章，并注入 `g_cfg.styleRankMul` 动态放大 DT 回复效率 | 待启动 |
@@ -33,11 +34,11 @@
    - 旧蓝图 `UniqueSaveID(12011/12012)` 保持隐藏兼容桩并在入图后由 `MaybePurgeLegacyYamatoCraftplans` 静默清理旧档残留蓝图，不伤及已有 `DMC5_Yamato` 本体。
 5. **幻影剑全五式（固定伤害 `360.0`）与纯图形原版 UI（零伤害数字）**：
    - 单发（0 DT 并发不打断纳刀，扫掠线段命中、尸死即消 / 插墙 `2.0s`）、圆阵 6 剑（每剑 3 击碎裂）、急袭 7 剑、烈风 6 剑垂直布娃娃挑飞、五月雨 17 剑 `2.8s` `SetDontApplyAnim` 强定身；
-   - 左上角 `(60, 138)` 10 格紫色 DT 槽（菜单自动隐藏）+ 目标胸口 12 等分 `#3CE882 / #FF4A3D` 血量瞄准环（自动隐藏原版头顶矩形血条）。
+   - 左上角 `(60, 138)` 10 格紫色 DT 槽（菜单自动隐藏）+ 目标胸口 DMC5 原版 `ui1008` 程序化冰青锁定血量环（自动隐藏原版头顶矩形血条）。
 
 ---
 
-## 二、全量决策笔记索引（`.agents/notes/`，共 18 份）
+## 二、全量决策笔记索引（`.agents/notes/`，共 19 份）
 
 ### `v0.1.0` 基线与 Round 1~7 实机修复（2026-12-01 ~ 2026-12-04）
 1. [20261201-yamato-phase1-architecture.md](../.agents/notes/20261201-yamato-phase1-architecture.md) — 一期架构、资产管线与增量叠注基线。
@@ -61,9 +62,12 @@
 17. [20261205-clean-yamato-blueprints-save-compat.md](../.agents/notes/20261205-clean-yamato-blueprints-save-compat.md) — 停用初始锻造/共鸣蓝图，改为隐藏旧档兼容桩 + 入图自动清理残留蓝图。
 18. [20261205-tower-rooftop-plastic-chair-shrine.md](../.agents/notes/20261205-tower-rooftop-plastic-chair-shrine.md) — 贫民窟塔楼楼顶白色塑料椅 + 收鞘阎魔刀动态圣坛实装与 `[F]` 拾取实机闭环验收。
 
+### `v0.2.1` DMC5 原版 `ui1008` 锁定环重制（2026-12-06）
+19. [20261206-dmc5-ui1008-lockon-ring.md](../.agents/notes/20261206-dmc5-ui1008-lockon-ring.md) — 逆向本机 DMC5 `Enemy_HP_Target_V2.mmtr` + `ui1008.gui` + `Noise_ALP.tex`，以程序化 DX11 着色器 1:1 替换旧 12 分段环并获实机验收。
+
 ---
 
-## 三、最新仓库关键文件与 `v0.2.0` 核心产物哈希（2026-12-06 校验）
+## 三、最新仓库关键文件与 `v0.2.1` 核心产物哈希（2026-12-06 校验）
 
 ### 1. 仓库关键文件索引
 - **逆向与帧数据规格书**：
@@ -79,13 +83,13 @@
   - [yamato_patcher.cpp](../tools/patcher/yamato_patcher.cpp)（>100KB）、[build_ymtp_bundle.py](../tools/patcher/build_ymtp_bundle.py)、[make_release_bundle.py](../tools/patcher/make_release_bundle.py)、`tools/patcher/templates/{install,uninstall,configure_mod,backup_saves}.ps1`（全部 `EF BB BF` UTF-8 BOM）
   - `tools/test/{assert_jc_presets.py,play_input_preset.py,jc_feel_presets.json,tower_rooftop_spot.json}`
 
-### 2. `v0.2.0` 核心成品哈希（`dist/`、`release/DL1_DMC5_Yamato_v0.2.0/`、`release/DL1-DMC5-Yamato-v0.2.0.zip` 与游戏目录已校验）
+### 2. `v0.2.1` 核心成品哈希（`dist/`、`release/DL1_DMC5_Yamato_v0.2.1/`、`release/DL1-DMC5-Yamato-v0.2.1.zip` 与游戏目录已校验）
 | 产物路径 | 大小 | SHA-256 |
 | :--- | ---: | :--- |
-| `release/DL1-DMC5-Yamato-v0.2.0.zip`（63 entries，含 28 WAV、8 单包 YMTP 与 3 个 GPU 资产包） | `19,427,773 B` (`18.53 MB`) | `E7D337F21ECE6517C3884B53281EF2F82A6E7665728CFAD1ABA58B2AC232BEFC` |
-| `dist/msacm32.dll`（Round 13 球心降曝 + 塑料椅圣坛 + 旧蓝图清理合体版，与游戏目录一致） | `526,336 B` | `898F50C73A6FFD59E70CA76F500FD285F7DAC2213AE01519EA706A53F0651A27` |
+| `release/DL1-DMC5-Yamato-v0.2.1.zip`（63 entries，含 28 WAV、8 单包 YMTP 与 3 个 GPU 资产包） | `19,497,375 B` (`18.59 MB`) | `DC661F56FC303E5523AF6681397C42D72F054A02374F1DD725C04E0DB5B2217C` |
+| `dist/msacm32.dll`（`v0.2.1` 原版 `ui1008` 冰青锁定环 + Round 13 球心降曝 + 塑料椅圣坛，与游戏目录一致） | `535,552 B` | `2CC90482A22AACC34A42AFB8CDA58589967FE5D083DD98075A10429D8373CA43` |
 | `dist/dmc5_yamato_assets.ymtp`（含塑料椅 + 收鞘阎魔刀 + 无相机通道动画 + 零震屏 FX） | `4,249,223 B` | `06A0389A8FF7CEC520B82433A8461C817FC82C7B918EDF31C025B0D02900E954` |
-| `dist/yamato_vfx_gpu.bin`（Capcom 13 贴图 + 球体/碎块 `YFX1` 资产包） | `8,367,608 B` | `6AD712BCD0564195A540604726D037D5F1C3C1A595252596734637BB1B09BD8C` |
+| `dist/yamato_vfx_gpu.bin`（Capcom 14 贴图含 `Noise_ALP` + 球体/碎块 `YFX1` 资产包，与游戏目录一致） | `8,629,768 B` | `402931A0A0AA07A77BC2131FB6919BDED07F716BF54A1E0A1467712BA4F77D72` |
 | `dist/scabbard_gpu.bin`（阎魔刀 3D 刀鞘 GPU 网格缓存） | `4,284,320 B` | `A8025449A7BE792F4E65007193263DEA263F1AF8C7081BDEBB1551C4B758DA59` |
 | `dist/mirage_blade_gpu.bin`（星体幻影剑 GPU 网格缓存） | `435,596 B` | `8FD836D612EF63D6D985BF30434786C7E1756255799A4ACD7F9DBF3037A0DB24` |
 | `dist/dmc5_yamato.csb`（25 轨维吉尔原版音效库） | `970,020 B` | `230F3B437A3DE5B25FEF058CD26B40AFE1C95B20C0A870A7F3DAEC7CF357F314` |

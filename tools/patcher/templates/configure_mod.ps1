@@ -87,7 +87,7 @@ while ($true) {
     Write-Host (Msg "  DL1 x DMC5 阎魔刀 & 幻影剑 参数配置工具 (dmc5_yamato.ini)" "  DL1 x DMC5 Yamato & Mirage Blades Configurator") -ForegroundColor Cyan
     Write-Host "  $iniPath" -ForegroundColor Gray
     Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host ("  [1] " + (Msg "锁定瞄准环配色主题" "Lock-On Reticle Theme") + " : " + $(if ($theme -eq "1") { Msg "维吉尔冰青蓝 (#45C8FF)" "Vergil Ice Blue (#45C8FF)" } else { Msg "DMC5 原版荧光青翠绿 (#3CE882)" "DMC5 Mint Emerald (#3CE882)" }))
+    Write-Host ("  [1] " + (Msg "锁定环配色主题" "Lock-On Ring Theme") + " : " + $(if ($theme -eq "1") { Msg "维吉尔深蓝环 (Vergil Deep Blue)" "Vergil Deep Blue" } else { Msg "DMC5 原版冰青环 (DMC5 Ice Cyan)" "DMC5 Ice Cyan (Authentic)" }))
     Write-Host ("  [2] " + (Msg "幻影剑单发固定伤害" "Mirage Blade Fixed Damage") + " : $mDmg  (" + $(if ($mScale -eq "1") { Msg "随共鸣倍率缩放: 开" "Resonance Scale: ON" } else { Msg "纯固定伤害: 开" "Pure Fixed: ON" }) + ")")
     Write-Host ("  [3] " + (Msg "次元斩蓄力与连斩倍率" "Judgement Cut Charge & Chain Mult") + " : " + (Msg "蓄力 ${jcThresh}ms / JJC#1-2 ${jjc12Mul}x / JJC#3 ${jjc3Mul}x" "Charge ${jcThresh}ms / JJC#1-2 ${jjc12Mul}x / JJC#3 ${jjc3Mul}x"))
     Write-Host ("  [4] " + (Msg "维吉尔音效总音量" "Master Vergil SFX Volume") + " : $vol")

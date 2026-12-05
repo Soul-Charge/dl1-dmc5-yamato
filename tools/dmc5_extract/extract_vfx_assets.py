@@ -53,7 +53,7 @@ VFX_MESHES: List[Tuple[str, str]] = [
     ("jce_electric02", "VFX/Mesh/MESH_Electric/electric02/mesh_03_magic_electric02_00.mesh.1808282334"),
 ]
 
-# 16 authentic DMC5 VFX textures (BC1/BC7 decoded via Blender; fmt=10 float16 decoded via numpy)
+# 17 authentic DMC5 VFX/UI textures (BC1/BC4/BC7 decoded via Blender; fmt=10 float16 decoded via numpy)
 VFX_TEXTURES: List[Tuple[str, str]] = [
     ("crystal_0001", "VFX/Texture/TEX_Other/tex_capcom_other_crystal_0001_ALPG.tex.11"),
     ("smoke_0002", "VFX/Texture/TEX_Smoke/tex_capcom_smoke_00_0002_ALPG.tex.11"),
@@ -72,6 +72,8 @@ VFX_TEXTURES: List[Tuple[str, str]] = [
     ("water_caustics", "VFX/Texture/TEX_Water/tex_capcom_water_caustics_0000_ALPG.tex.11"),
     ("magic_circle", "VFX/Texture/TEX_Magic/tex_03_magic_001_0001_ALPG.tex.11"),
     ("electrical_0001", "VFX/Texture/TEX_Electrical/tex_capcom_electrical_00_0001_ALPG.tex.11"),
+    # Lock-on Enemy_HP_Target_V2 procedural ring noise (UI/Mesh/ui1008/Enemy_HP_Target.mdf2 -> _Texture2D_1)
+    ("lockon_noise_alp", "UI/MasterMaterial/tex/Noise_ALP.tex.11"),
 ]
 
 # GPU bundle slots packed into dist/yamato_vfx_gpu.bin ("YFX1")
@@ -89,6 +91,7 @@ VFX_TEXTURES: List[Tuple[str, str]] = [
 #  10: glass_0000 (512x512)        - Capcom radial & spiderweb glass fracture crack map (RGB + A)
 #  11: electrical_0001 (1024x1024) - 8x8 crackling Vergil cyan lightning arc flipbook (RGB + A)
 #  12: glass_debris_alb (128x128)  - Capcom 3D glass shard surface albedo texture (RGBA)
+#  13: lockon_noise_alp (256x256)  - Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
 GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("crystal_0001", (512, 128)),
     ("smoke_0002", (256, 256)),
@@ -103,6 +106,7 @@ GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("glass_0000", (512, 512)),
     ("electrical_0001", (1024, 1024)),
     ("glass_debris_alb", (128, 128)),
+    ("lockon_noise_alp", (256, 256)),
 ]
 
 

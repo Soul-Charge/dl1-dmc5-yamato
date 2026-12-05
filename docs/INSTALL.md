@@ -11,7 +11,7 @@
 
 ## 2. 一键安装步骤
 
-1. 将发布包 `DL1-DMC5-Yamato-v0.2.0.zip` **完整解压**到任意文件夹。
+1. 将发布包 `DL1-DMC5-Yamato-v0.2.1.zip` **完整解压**到任意文件夹。
 2. （推荐）双击 `Backup_Saves.bat`，自动将 Steam `239140` 存档备份到当前目录。
 3. 确保游戏已完全退出，双击 `Install_Mod.bat`：
    - 自动识别 Steam 游戏目录，按回车确认；
@@ -33,7 +33,7 @@
 ## 5. 参数调整（`Configure_Mod.bat` / `dmc5_yamato.ini`）
 
 双击 `Configure_Mod.bat` 或编辑游戏根目录 `dmc5_yamato.ini` 可随时调整：
-- `[UI] ReticleBlueTheme`：`0` = DMC5 原版荧光青翠绿 `#3CE882`（默认），`1` = 维吉尔冰青蓝 `#45C8FF`
+- `[UI] ReticleBlueTheme`：`0` = DMC5 原版冰青锁定环（默认），`1` = 维吉尔深蓝锁定环
 - `[MirageBlades] FixedDamage`：幻影剑单发固定伤害（默认 `360.0`）
 - `[MirageBlades] ScaleWithResonance`：`0` = 严格固定伤害（默认），`1` = 按共鸣倍率等比成长
 - `[JudgementCut] ChargeThresholdMs / JustWindowGroundMs / JustWindowAirMs`：次元斩蓄力门槛与完美窗口（默认 `500ms / 68ms / 85ms`）

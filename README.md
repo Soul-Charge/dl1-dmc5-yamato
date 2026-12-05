@@ -2,10 +2,10 @@
 
 为《消逝的光芒 1》(Dying Light 1, Steam 1.55 x64) 打造的《鬼泣 5》(Devil May Cry 5) 维吉尔专属武器与战斗系统模组。与工作区既有 `dl1-mgrr-hf-blades`（`avifil32.dll` 高频刀/村雨）、`dl1-hp-damage-numbers`（`winmm.dll`）、`dl1-safezone-weapons`（`msvfw32.dll`）及全部 DLMM `.pak` 模组实现 **100% 零冲突无损共存**。
 
-## 当前版本实装特性 (`v0.2.0`)
+## 当前版本实装特性 (`v0.2.1`)
 
 1. **DMC5 原版资产提取与移植**：
-   - 从本机 DMC5 KPKA v4 档案精确解包 `wp03_000.mesh`（阎魔刀 `11,529v / 18,081t` 含真柄头/栗形/金丝柄卷双材质合并图集）、`wp03_001.mesh`（星体幻影剑 `4,096v / 7,060t`）、13 张原生 VFX 贴图 + `jc_prim_sphere` / 8 种 `jce_glass_debris` 网格打包为 `yamato_vfx_gpu.bin`（`YFX1`），以及 25 轨 `dmc5_yamato.csb` + 28 条 44.1kHz 立体声维吉尔原版音效库。
+   - 从本机 DMC5 KPKA v4 档案精确解包 `wp03_000.mesh`（阎魔刀 `11,529v / 18,081t` 含真柄头/栗形/金丝柄卷双材质合并图集）、`wp03_001.mesh`（星体幻影剑 `4,096v / 7,060t`）、14 张原生 VFX/UI 贴图（含锁定环 `Noise_ALP.tex`）+ `jc_prim_sphere` / 8 种 `jce_glass_debris` 网格打包为 `yamato_vfx_gpu.bin`（`YFX1`），以及 25 轨 `dmc5_yamato.csb` + 28 条 44.1kHz 立体声维吉尔原版音效库。
 2. **塔楼楼顶白色塑料椅圣坛获取与旧档无损兼容 (`v0.2.0`)**：
    - 运行时以非序列化 `ModelObject` 在贫民窟【塔楼楼顶】面向远山与黄色塔吊边缘动态生成维吉尔的白色塑料椅（含原版 PBR 贴图与碰撞体）及左侧斜靠收鞘阎魔刀，靠近按 `[F]` 即可直接入手（支持 `dmc5_yamato.ini` `[Shrine]` 节 1s 热重载）；
    - 停用旧版锻造/魔力共鸣蓝图并保留隐藏兼容桩 + 进图静默清理，确保旧存档读档零崩溃且不伤及已有阎魔刀本体与其他模组。
@@ -22,9 +22,9 @@
    - **急袭幻影剑**（`Shift + W + 长按 RMB`，`1 DT`）：背后拱门列阵 7 把幻影剑，机枪般连珠齐射；
    - **烈风幻影剑**（`Shift + S + 长按 RMB`，`1 DT`）：目标腰际生成 6 剑圆环，悬停后对穿齐射，触发脚底正下方双通道冲击将丧尸 **垂直布娃娃挑飞上天**；
    - **五月雨幻影剑**（`Shift + S→W + 长按 RMB`，`1 DT`）：目标头顶召唤 17 把剑雨垂直倾泻，插地 `2.0s` 消失并调用骨骼动画冻结 + 速度清零实现 **`2.8s` 强力定身**。
-6. **DMC5 原版图形 UI（零伤害数字污染）**：
+6. **DMC5 原版图形 UI（零伤害数字污染，`v0.2.1` 锁定环重制）**：
    - 左上角血条下方 **10 格紫色 DT 魔力槽**（含收刀回魔脉冲高亮，菜单态自动隐藏）；
-   - 按住 `Shift` 硬锁定时在目标胸口投影 DMC5 `EnemyGaugeGUI + LockOnMarkGUI` **双层瞄准环**（内圈收缩四指针 + 外圈 **12 等分逆时针消退弧段血量环**，青翠绿 `#3CE882` / `<25%` 绯红 `#FF4A3D`，含受击闪白与红色延迟残影，同时自动隐藏原版头顶矩形血条）。
+   - 按住 `Shift` 硬锁定时在目标胸口投射按 DMC5 `ui1008`（`Enemy_HP_Target_V2.mmtr` + `Noise_ALP.tex`）1:1 逆向实现的 **程序化冰青锁定血量环**（伪 3D 半球外锐内雾光环 + 双层极坐标流动噪波 + 11:30 顺时针双针尖新月缺口 + 尖锋青白亮边 + 10 帧收缩凝结入锁 / 15 帧雾散解锁动效，同时自动隐藏原版头顶矩形血条）。
 
 ## 本地完整复现构建流水线
 
@@ -47,8 +47,8 @@ python tools/scripts/build_coexist_pak.py --game-root "G:\SteamLibrary\steamapps
 # 3. 打包 8 容器动态补丁总包 dist/dmc5_yamato_assets.ymtp 并跑共存沙盒自检
 python tools/patcher/build_ymtp_bundle.py --run-sandbox-test
 
-# 4. 组装免环境依赖一键安装发布包 release/DL1-DMC5-Yamato-v0.2.0.zip
-python tools/patcher/make_release_bundle.py --version 0.2.0
+# 4. 组装免环境依赖一键安装发布包 release/DL1-DMC5-Yamato-v0.2.1.zip
+python tools/patcher/make_release_bundle.py --version 0.2.1
 ```
 
 详细安装、卸载与参数说明见 [docs/INSTALL.md](docs/INSTALL.md)；跨会话完整设计规划、版本归档状态与后续交接清单见 [docs/HANDOFF_AND_PLAN.md](docs/HANDOFF_AND_PLAN.md)。
