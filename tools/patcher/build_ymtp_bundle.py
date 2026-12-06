@@ -203,7 +203,12 @@ def build_anims_spec(vanilla_anims_rpack: Path, anims_build_dir: Path) -> bytes:
     z_anim = zlib.compress(bytes(anim_raw), 9)
     anm2_files = sorted(anims_build_dir.glob("m_fpp_dmc5_yamato_*.anm2"))
     anm2_stems = {af.stem for af in anm2_files}
-    for req_anm in ("m_fpp_dmc5_yamato_idle", "m_fpp_dmc5_yamato_jc_peek", "m_fpp_dmc5_yamato_dwattacks"):
+    for req_anm in (
+        "m_fpp_dmc5_yamato_idle",
+        "m_fpp_dmc5_yamato_jc_peek",
+        "m_fpp_dmc5_yamato_iaislash",
+        "m_fpp_dmc5_yamato_dwattacks",
+    ):
         assert req_anm in anm2_stems, f"Missing required ANM2 in {anims_build_dir}: {req_anm}"
     out = bytearray()
     out += struct.pack("<B", 0)  # has_fx=0
@@ -449,6 +454,7 @@ def main() -> int:
         with rpack.Rpack(str(sb / r"DW\Data\common_anims_PC.rpack")) as rp:
             assert rp.find_logical("m_fpp_dmc5_yamato_idle") is not None, "Yamato idle ANM2 missing!"
             assert rp.find_logical("m_fpp_dmc5_yamato_jc_peek") is not None, "Yamato jc_peek ANM2 missing!"
+            assert rp.find_logical("m_fpp_dmc5_yamato_iaislash") is not None, "Yamato iaislash ANM2 missing!"
             li = rp.find_logical("anims_player")
             d0, d1 = rp.logical_parts(li)
             sc = anim_mod.parse_animscript(d0, d1)

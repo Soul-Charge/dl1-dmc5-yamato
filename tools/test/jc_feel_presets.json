@@ -24,23 +24,26 @@
     },
     "T02_iai_rapid_spam_no_combo_chain": {
       "category": "iai_slash",
-      "description": "高频连点左键防前摇抽搐 + AR 缓冲衔接下一次单发 IaiSlash（彻底无 ComboA_2/3 多段递进）",
-      "recommended_post_wait_ms": 1400.0,
+      "description": "高频连点左键受 380ms AR / 560ms AS 居合节拍锁防超模扇风 + AR 窗内缓冲衔接下一次单发 IaiSlash（彻底无 ComboA_2/3 多段递进）",
+      "recommended_post_wait_ms": 1500.0,
       "expected": {
         "moves": ["IaiSlash", "IaiSlash"],
         "attack_on_gnd": [1, 1],
-        "ignored_in_startup_min": 1,
+        "ignored_in_startup_min": 2,
         "buffered_transitions": ["IaiSlash"],
+        "min_buffered_elapsed_ms": 540.0,
         "jc_fire_count": 0,
         "no_aerial_hover_or_lift": true
       },
       "events": [
         { "t_ms": 0.0, "action": "lmb_down", "note": "Tap #1: IaiSlash #1 start" },
         { "t_ms": 50.0, "action": "lmb_up", "note": "Tap #1 release" },
-        { "t_ms": 90.0, "action": "lmb_down", "note": "Tap #2 (<133.3ms IaiSlash AR -> IGNORED_IN_STARTUP)" },
-        { "t_ms": 140.0, "action": "lmb_up", "note": "Tap #2 release" },
-        { "t_ms": 180.0, "action": "lmb_down", "note": "Tap #3 (in IaiSlash AR[133.3,250) -> buffer next IaiSlash @250ms, never ComboA_2)" },
-        { "t_ms": 230.0, "action": "lmb_up", "note": "Tap #3 release" }
+        { "t_ms": 120.0, "action": "lmb_down", "note": "Tap #2 (+120ms <380.0ms IaiSlash AR -> IGNORED_IN_STARTUP)" },
+        { "t_ms": 170.0, "action": "lmb_up", "note": "Tap #2 release" },
+        { "t_ms": 260.0, "action": "lmb_down", "note": "Tap #3 (+260ms <380.0ms IaiSlash AR -> IGNORED_IN_STARTUP, blocks old 250ms spam)" },
+        { "t_ms": 310.0, "action": "lmb_up", "note": "Tap #3 release" },
+        { "t_ms": 440.0, "action": "lmb_down", "note": "Tap #4 (+440ms in IaiSlash AR[380.0,560.0) -> buffer next IaiSlash @560ms, never ComboA_2)" },
+        { "t_ms": 490.0, "action": "lmb_up", "note": "Tap #4 release" }
       ]
     },
     "T03_hold_sub500_no_jc": {
@@ -197,12 +200,13 @@
     },
     "T11_ground_rapid_slash": {
       "category": "rapid_slash",
-      "description": "地面 Shift + W + LMB 触发疾走居合 RapidSlash（复用 IaiSlash 1P 拔刀动画槽位 + Noto 回魔）",
+      "description": "地面 Shift + W + LMB 触发 5x+ 长距疾走居合 RapidSlash（targetDist>=10m 闭环水平冲刺 + 复用 IaiSlash slot=1 正手拔刀 + Noto 回魔）",
       "recommended_post_wait_ms": 1500.0,
       "expected": {
         "moves": ["RapidSlash"],
         "attack_on_gnd": [1],
         "expected_wmc_slot": 1,
+        "min_rapid_target_dist_m": 10.0,
         "verdicts": ["NONE_SUB500"],
         "jc_fire_count": 0,
         "noto_expected": true,
@@ -234,7 +238,7 @@
         { "t_ms": 60.0, "action": "key_up", "key": "space", "note": "Jump release" },
         { "t_ms": 120.0, "action": "lmb_down", "note": "Air tap #1: IaiSlash (onGnd=0, no hover/lift)" },
         { "t_ms": 170.0, "action": "lmb_up", "note": "Air tap #1 release" },
-        { "t_ms": 210.0, "action": "lmb_down", "note": "Air tap #2 (+90ms <133.3ms IaiSlash AR -> IGNORED_IN_STARTUP)" },
+        { "t_ms": 210.0, "action": "lmb_down", "note": "Air tap #2 (+90ms <380.0ms IaiSlash AR -> IGNORED_IN_STARTUP)" },
         { "t_ms": 260.0, "action": "lmb_up", "note": "Air tap #2 release" }
       ]
     },

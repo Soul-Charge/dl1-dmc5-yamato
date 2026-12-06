@@ -46,6 +46,7 @@ RE_JC_FIRE = re.compile(
 )
 RE_MOVE_DETAIL = re.compile(r"^Yamato move:\s+(\S+)(.*)$")
 RE_KV_SLOT = re.compile(r"\bslot=(\d+)")
+RE_KV_TARGET_DIST = re.compile(r"\btargetDist=([0-9.]+)m")
 RE_AERIAL_LIFT_HINT = re.compile(
     r"(\blifts=\d+/\d+|AerialRave_\d+|AerialCleave|UpperSlash\s+hold-to-follow|air[_\s-]?hover|air[_\s-]?lift)",
     re.IGNORECASE,
@@ -357,12 +358,14 @@ def parse_sliced_events(sliced: List[Dict[str, Any]]) -> Dict[str, Any]:
             mv_name = m.group(1)
             rest = m.group(2)
             slot_m = RE_KV_SLOT.search(rest)
+            dist_m = RE_KV_TARGET_DIST.search(rest)
             move_details.append(
                 {
                     "line_no": ln,
                     "wall_time": wt,
                     "move": mv_name,
                     "slot": int(slot_m.group(1)) if slot_m else None,
+                    "target_dist_m": float(dist_m.group(1)) if dist_m else None,
                     "raw": body,
                 }
             )
@@ -479,6 +482,18 @@ def assert_single_run(
                     f"expected buffered transition {mv!r} not observed (actual buffered={actual_buf})"
                 )
 
+    if "min_buffered_elapsed_ms" in expected:
+        min_el = float(expected["min_buffered_elapsed_ms"])
+        buf_attacks = [a for a in parsed["attacks"] if a["buffered"] == 1]
+        if not buf_attacks:
+            failures.append(f"min_buffered_elapsed_ms={min_el:.1f}ms check failed: no buffered attack observed")
+        else:
+            too_fast = [a["elapsed_ms"] for a in buf_attacks if a["elapsed_ms"] < min_el]
+            if too_fast:
+                failures.append(
+                    f"buffered attack fired too fast (anti-spam cadence violation): elapsed={too_fast}ms < {min_el:.1f}ms"
+                )
+
     if "ignored_in_startup_min" in expected:
         min_ign = int(expected["ignored_in_startup_min"])
         got_ign = len(parsed["ignored_startups"])
@@ -544,6 +559,22 @@ def assert_single_run(
             failures.append(f"expected WMC slot={exp_slot}, but no 'Yamato move: ... slot=N' line observed")
         elif any(s != exp_slot for s in observed_slots):
             failures.append(f"WMC slot mismatch: expected={exp_slot}, actual={observed_slots}")
+
+    if "min_rapid_target_dist_m" in expected:
+        min_dist = float(expected["min_rapid_target_dist_m"])
+        rapid_dists = [
+            d["target_dist_m"]
+            for d in parsed["move_details"]
+            if d["move"] == "RapidSlash" and d.get("target_dist_m") is not None
+        ]
+        if not rapid_dists:
+            failures.append(
+                f"expected RapidSlash targetDist>={min_dist:.1f}m log, but no 'targetDist=...m' observed"
+            )
+        elif any(dist < min_dist for dist in rapid_dists):
+            failures.append(
+                f"RapidSlash targetDist too short: actual={rapid_dists}m < min={min_dist:.1f}m"
+            )
 
     if "post_max_attack_move" in expected:
         exp_mv = str(expected["post_max_attack_move"])

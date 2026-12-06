@@ -31,6 +31,9 @@ using FnEnableRendering    = void  (__fastcall*)(void* iModel, bool enable);
 using FnEnableShadows      = void  (__fastcall*)(void* iModel, bool enable);
 using FnEnableCollElem     = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable);
 using FnEnableTraceColl    = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable);
+using FnEnableElemPhysics  = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable, bool reset);
+using FnIsDestroyed        = bool  (__fastcall*)(const void* iGsObj);
+using FnGetWorldPosition   = Vec3* (__fastcall*)(const void* iCtrl, Vec3* outPos);
 
 using FnGiveItem           = void* (__fastcall*)(void* iPlayerCheat, const TtlString* itemName, int32_t count);
 using FnGameMalloc         = void* (__cdecl*)(size_t);
@@ -57,8 +60,11 @@ struct ShrineApi {
     FnActivateOnModule activateOnModule   = nullptr;
     FnEnableRendering  enableRendering    = nullptr;
     FnEnableShadows    enableShadows      = nullptr;
-    FnEnableCollElem   enableCollElem     = nullptr;
-    FnEnableTraceColl  enableTraceColl    = nullptr;
+    FnEnableCollElem    enableCollElem    = nullptr;
+    FnEnableTraceColl   enableTraceColl   = nullptr;
+    FnEnableElemPhysics enableElemPhysics = nullptr;
+    FnIsDestroyed       isDestroyed       = nullptr;
+    FnGetWorldPosition  getWorldPosition  = nullptr;
 };
 
 struct ShrineState {
@@ -304,6 +310,12 @@ void* SpawnStaticModelObject(void* level,
 
     g_api.enableRendering(iModel, visible);
     g_api.enableShadows(iModel, visible);
+    // CRITICAL: furniture_chair_aluminium_a part01 carries a "Dynamic" ODE rigid-body preset!
+    // Disable dynamic physics simulation across elements so the rooftop plastic chair NEVER falls
+    // through unstreamed floors or gets knocked off the roof, while preserving static player collision!
+    if (g_api.enableElemPhysics) {
+        g_api.enableElemPhysics(iModel, 0, false, false);
+    }
     if (g_api.enableCollElem) {
         g_api.enableCollElem(iModel, 0, enableCollision);
     }
@@ -312,6 +324,16 @@ void* SpawnStaticModelObject(void* level,
     }
 
     return gsObj;
+}
+
+bool IsGsObjectAlive(void* gsObj) {
+    if (!IsValidPtr(gsObj)) return false;
+    void* iModel = GsToModel(gsObj);
+    if (!IsReadablePtr(iModel, 0x38)) return false;
+    void* engGs = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(gsObj) + 0x08);
+    if (!IsReadablePtr(engGs, 0x20)) return false;
+    if (g_api.isDestroyed && g_api.isDestroyed(gsObj)) return false;
+    return true;
 }
 
 void ApplyPoseToSpawned(const ShrinePose& pose) {
@@ -376,19 +398,25 @@ void Init(uintptr_t engineBase, uintptr_t gameBase) {
     if (!engineBase || !gameBase) return;
 
     HMODULE hEng = reinterpret_cast<HMODULE>(engineBase);
-    g_api.getLevel         = reinterpret_cast<FnGetLevel>(GetProcAddress(hEng, "?GetLevel@IGSObject@@QEBAPEAVILevel@@XZ"));
-    g_api.getLevelName     = reinterpret_cast<FnGetLevelName>(GetProcAddress(hEng, "?GetLevelName@ILevel@@QEAAPEBDXZ"));
-    g_api.isLoading        = reinterpret_cast<FnIsLoading>(GetProcAddress(hEng, "?IsLoading@ILevel@@QEBA_NXZ"));
-    g_api.createObject     = reinterpret_cast<FnCreateObject>(GetProcAddress(hEng, "?CreateObject@IGSObject@@QEAAPEAV1@AEBVCRTTI@@_NPEBV?$string_base@D@ttl@@@Z"));
-    g_api.setSerializable  = reinterpret_cast<FnSetSerializable>(GetProcAddress(hEng, "?SetSerializable@IGSObject@@UEAAX_N@Z"));
-    g_api.setMeshName      = reinterpret_cast<FnSetMeshName>(GetProcAddress(hEng, "?SetMeshName@IModelObject@@QEAAXAEBV?$string_base@D@ttl@@@Z"));
-    g_api.fromUpForwardPos = reinterpret_cast<FnFromUpForwardPos>(GetProcAddress(hEng, "?FromUpForwardPos@IControlObject@@QEAAXAEBVvec3@@00@Z"));
-    g_api.initObject       = reinterpret_cast<FnInitObject>(GetProcAddress(hEng, "?InitObject@IGSObject@@QEAAXPEAV1@@Z"));
-    g_api.activateOnModule = reinterpret_cast<FnActivateOnModule>(GetProcAddress(hEng, "?ActivateOnModule@IGSObject@@QEAAXXZ"));
-    g_api.enableRendering  = reinterpret_cast<FnEnableRendering>(GetProcAddress(hEng, "?EnableRendering@IModelObject@@QEAAX_N@Z"));
-    g_api.enableShadows    = reinterpret_cast<FnEnableShadows>(GetProcAddress(hEng, "?EnableRenderingShadows@IModelObject@@QEAAX_N@Z"));
-    g_api.enableCollElem   = reinterpret_cast<FnEnableCollElem>(GetProcAddress(hEng, "?EnableCollisionsElement@IModelObject@@QEAA_NH_N@Z"));
-    g_api.enableTraceColl  = reinterpret_cast<FnEnableTraceColl>(GetProcAddress(hEng, "?EnableElementTraceColl@IModelObject@@QEAA_NH_N@Z"));
+    auto bindEng = [hEng](const char* sym) -> void* {
+        return reinterpret_cast<void*>(GetProcAddress(hEng, sym));
+    };
+    g_api.getLevel         = reinterpret_cast<FnGetLevel>(bindEng("?GetLevel@IGSObject@@QEBAPEAVILevel@@XZ"));
+    g_api.getLevelName     = reinterpret_cast<FnGetLevelName>(bindEng("?GetLevelName@ILevel@@QEAAPEBDXZ"));
+    g_api.isLoading        = reinterpret_cast<FnIsLoading>(bindEng("?IsLoading@ILevel@@QEBA_NXZ"));
+    g_api.createObject     = reinterpret_cast<FnCreateObject>(bindEng("?CreateObject@IGSObject@@QEAAPEAV1@AEBVCRTTI@@_NPEBV?$string_base@D@ttl@@@Z"));
+    g_api.setSerializable  = reinterpret_cast<FnSetSerializable>(bindEng("?SetSerializable@IGSObject@@UEAAX_N@Z"));
+    g_api.setMeshName      = reinterpret_cast<FnSetMeshName>(bindEng("?SetMeshName@IModelObject@@QEAAXAEBV?$string_base@D@ttl@@@Z"));
+    g_api.fromUpForwardPos = reinterpret_cast<FnFromUpForwardPos>(bindEng("?FromUpForwardPos@IControlObject@@QEAAXAEBVvec3@@00@Z"));
+    g_api.initObject       = reinterpret_cast<FnInitObject>(bindEng("?InitObject@IGSObject@@QEAAXPEAV1@@Z"));
+    g_api.activateOnModule = reinterpret_cast<FnActivateOnModule>(bindEng("?ActivateOnModule@IGSObject@@QEAAXXZ"));
+    g_api.enableRendering  = reinterpret_cast<FnEnableRendering>(bindEng("?EnableRendering@IModelObject@@QEAAX_N@Z"));
+    g_api.enableShadows    = reinterpret_cast<FnEnableShadows>(bindEng("?EnableRenderingShadows@IModelObject@@QEAAX_N@Z"));
+    g_api.enableCollElem    = reinterpret_cast<FnEnableCollElem>(bindEng("?EnableCollisionsElement@IModelObject@@QEAA_NH_N@Z"));
+    g_api.enableTraceColl   = reinterpret_cast<FnEnableTraceColl>(bindEng("?EnableElementTraceColl@IModelObject@@QEAA_NH_N@Z"));
+    g_api.enableElemPhysics = reinterpret_cast<FnEnableElemPhysics>(bindEng("?EnableElementPhysics@IModelObject@@QEAA_NH_N0@Z"));
+    g_api.isDestroyed       = reinterpret_cast<FnIsDestroyed>(bindEng("?IsDestroyed@IGSObject@@QEBA_NXZ"));
+    g_api.getWorldPosition  = reinterpret_cast<FnGetWorldPosition>(bindEng("?GetWorldPosition@IControlObject@@QEBA?AVvec3@@XZ"));
 
     g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + kRvaModelObjectRtti);
     g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + kRvaGameIatMalloc);
@@ -467,9 +495,19 @@ void Tick(void* player,
         return;
     }
 
-    // Spawn chair + sheathed Yamato once the level has settled for 0.6s
+    // Spawn chair + sheathed Yamato once the level has settled AND player approaches within 65m of rooftop
+    // so the rooftop streaming sector is fully loaded when arriving from downstairs via elevator!
     if (!g_st.spawnAttempted) {
         if ((nowSec - g_st.levelReadySinceSec) < 0.6) return;
+        if (hasCamera) {
+            ShrinePose prePose = ComputeShrinePose();
+            float pdx = camPos.x - prePose.chairPos.x;
+            float pdz = camPos.z - prePose.chairPos.z;
+            float pdy = std::fabs(camPos.y - prePose.chairPos.y);
+            if ((pdx * pdx + pdz * pdz) > (65.0f * 65.0f) || pdy > 35.0f) {
+                return;
+            }
+        }
         g_st.spawnAttempted = true;
 
         g_st.ownsYamato      = PlayerHasYamatoInInventory(player, holdingYamato);
@@ -488,8 +526,8 @@ void Tick(void* player,
             /*visible=*/showSword, /*enableCollision=*/false);
         g_st.swordVisible = (g_st.swordGs != nullptr) && showSword;
 
-        LogMsg("[Shrine] Spawned on '%s': chair=%p sword=%p ownsYamato=%d swordVis=%d chairPos=(%.3f,%.3f,%.3f) swordPos=(%.3f,%.3f,%.3f)",
-               lvlName, g_st.chairGs, g_st.swordGs,
+        LogMsg("[Shrine] Spawned on '%s': chair=%p sword=%p elemPhysApi=%d ownsYamato=%d swordVis=%d chairPos=(%.3f,%.3f,%.3f) swordPos=(%.3f,%.3f,%.3f)",
+               lvlName, g_st.chairGs, g_st.swordGs, g_api.enableElemPhysics ? 1 : 0,
                g_st.ownsYamato ? 1 : 0, g_st.swordVisible ? 1 : 0,
                pose.chairPos.x, pose.chairPos.y, pose.chairPos.z,
                pose.swordPos.x, pose.swordPos.y, pose.swordPos.z);
@@ -499,16 +537,46 @@ void Tick(void* player,
     // Hot-reload [Shrine] from dmc5_yamato.ini for live pose adjustment
     PollIniHotReload(nowSec);
 
-    // Refresh ownership periodically (~0.8s) so dropping/stashing/picking up keeps sword visibility synced
+    // Refresh ownership & verify immovable chair integrity periodically (~0.8s)
     if ((nowSec - g_st.lastInvCheckSec) >= 0.8) {
         g_st.lastInvCheckSec = nowSec;
+        ShrinePose pose = ComputeShrinePose();
+        if (!IsGsObjectAlive(g_st.chairGs)) {
+            g_st.chairGs = SpawnStaticModelObject(
+                level, "dmc5_plastic_chair.msh",
+                pose.chairPos, pose.chairUp, pose.chairFwd,
+                /*visible=*/true, /*enableCollision=*/true);
+            LogMsg("[Shrine] Respawned missing chairGs -> %p", g_st.chairGs);
+        } else {
+            void* chairModel = GsToModel(g_st.chairGs);
+            void* chairCtrl  = GsToCtrl(g_st.chairGs);
+            if (g_api.enableElemPhysics) {
+                g_api.enableElemPhysics(chairModel, 0, false, false);
+            }
+            g_api.enableRendering(chairModel, true);
+            g_api.enableShadows(chairModel, true);
+            if (g_api.getWorldPosition) {
+                Vec3 curPos{};
+                g_api.getWorldPosition(chairCtrl, &curPos);
+                if (VLen(VSub(curPos, pose.chairPos)) > 0.02f) {
+                    g_api.fromUpForwardPos(chairCtrl, &pose.chairUp, &pose.chairFwd, &pose.chairPos);
+                }
+            }
+        }
         bool nowOwns = PlayerHasYamatoInInventory(player, holdingYamato);
-        if (nowOwns != g_st.ownsYamato) {
-            g_st.ownsYamato = nowOwns;
+        if (!IsGsObjectAlive(g_st.swordGs)) {
+            bool showSword = !nowOwns;
+            g_st.swordGs = SpawnStaticModelObject(
+                level, "dmc5_yamato_sheathed.msh",
+                pose.swordPos, pose.swordUp, pose.swordFwd,
+                /*visible=*/showSword, /*enableCollision=*/false);
+            g_st.swordVisible = (g_st.swordGs != nullptr) && showSword;
+        } else if (nowOwns != g_st.ownsYamato) {
             SetSwordVisible(!nowOwns);
             LogMsg("[Shrine] Ownership changed -> ownsYamato=%d swordVis=%d",
                    nowOwns ? 1 : 0, g_st.swordVisible ? 1 : 0);
         }
+        g_st.ownsYamato = nowOwns;
     }
 
     // Interact prompt & [F] pickup when player does not own Yamato

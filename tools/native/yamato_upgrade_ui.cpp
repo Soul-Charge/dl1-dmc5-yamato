@@ -105,7 +105,6 @@ bool g_wasUiOpenPrevFrame = false;
 int               g_selectedCategory  = 0;     // 0=Body, 1=MirageDmg, 2=MirageSkills, 3=DT
 int               g_selectedSkill     = 0;     // 0..3 within Category 2
 int               g_focusColumn       = 0;     // 0=Left sidebar, 1=Right panel
-int               g_lastHoverId       = -1;
 float             g_animClockSec      = 0.0f;
 float             g_openFadeT         = 0.0f;
 float             g_purchasePulseT    = 0.0f;  // 0..1 bright ice-cyan flash on successful upgrade
@@ -1301,23 +1300,6 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         YamatoCombat::PlayUiMoveSfx();
         return;
     }
-
-    // Track subtle hover sound transitions
-    int curHoverId = -1;
-    if (rCloseBtn.Contains(mx, my)) curHoverId = 100;
-    else if (rConfirmBtn.Contains(mx, my)) curHoverId = 101;
-    else if (rUndoBtn.Contains(mx, my)) curHoverId = 102;
-    else if (rResetAllBtn.Contains(mx, my)) curHoverId = 103;
-    else {
-        for (int i = 0; i < 4; ++i) if (rCatBtns[i].Contains(mx, my)) curHoverId = 300 + i;
-        if (g_selectedCategory == 2) {
-            for (int i = 0; i < 4; ++i) if (rSkillCards[i].Contains(mx, my)) curHoverId = 400 + i;
-        }
-    }
-    if (curHoverId != -1 && curHoverId != g_lastHoverId) {
-        YamatoCombat::PlayUiMoveSfx();
-    }
-    g_lastHoverId = curHoverId;
 
     // Fetch live progression snapshot AFTER any clicks/upgrades executed above
     const ProgressionSnapshot prog = GetProgressionSnapshot();

@@ -1056,14 +1056,14 @@ bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
     float ndcX = 0.0f, ndcY = 0.0f, clipW = 0.0f;
     bool projOk = projectNdc(worldPos, ndcX, ndcY, clipW);
 
-    // During calm ground lower-left iaido guard (m_fpp_dmc5_yamato_idle, outside swings), reject severe
-    // pre-camera/TPP bone outliers while letting normal 1P lower-left dtrailend1 projections
-    // (vFOV 52..68 deg -> ndcX in [-0.491, -0.355], ndcY in [-0.598, -0.432], clipW ~0.176) pass unmodified.
+    // During calm ground lower-left iaido guard (m_fpp_dmc5_yamato_idle solved in true M_eff space,
+    // red-line +26.8 deg diagonal: baseline dtrailend1 NDC = (-0.473, -0.522), clipW = 0.177),
+    // reject pre-camera/TPP bone outliers while passing normal 1P lower-left projections unmodified.
     if (IsSteadyYamatoGuard()) {
         bool inSteadyBand = projOk && clipW >= 0.08f && clipW <= 0.85f &&
-                            ndcX >= -0.82f && ndcX <= -0.05f && ndcY >= -0.88f && ndcY <= -0.18f;
+                            ndcX >= -0.85f && ndcX <= 0.05f && ndcY >= -0.90f && ndcY <= -0.12f;
         if (!inSteadyBand) {
-            worldPos = ComputeCameraTsubaAnchor(vp, camPos, camFwd, camRight, -0.460f, -0.560f, 0.22f);
+            worldPos = ComputeCameraTsubaAnchor(vp, camPos, camFwd, camRight, -0.473f, -0.522f, 0.22f);
             projOk   = projectNdc(worldPos, ndcX, ndcY, clipW);
         }
     }
@@ -2270,7 +2270,7 @@ struct MoveSpec {
 const MoveSpec& GetMoveSpec(YamatoMove m) {
     // Exact FPS-independent millisecond constants @ 60fps = 16.6667ms/f
     static const MoveSpec kNone          = {"None",             false, false, false,   -1.0,   -1.0,    -1.0,    -1.0,    -1.0,   -1.0,    -1.0,    -1.0,    0.0,    0.0,    0.0,    0.0, 500.0f,    0.0};
-    static const MoveSpec kIaiSlash      = {"IaiSlash",         false, false, false,   -1.0,   -1.0,   516.7,   533.3,   583.3,  583.3,  1383.3,  1383.3,  133.3,  250.0,  250.0, 1383.3, 540.0f,  880.0};
+    static const MoveSpec kIaiSlash      = {"IaiSlash",         false, false, false,   -1.0,   -1.0,   516.7,   533.3,   583.3,  583.3,  1383.3,  1383.3,  380.0,  560.0,  360.0, 1383.3, 560.0f,  880.0};
     static const MoveSpec kRapid         = {"RapidSlash",       false, false, false,   -1.0,   -1.0,   500.0,   516.7,   616.7,  616.7,  1100.0,  1100.0,  450.0,  640.0,  500.0, 1100.0, 640.0f,  880.0};
     static const MoveSpec kJcNormGnd     = {"JC_Normal_Ground", true,  false, false,  796.7,  830.0,  1263.3,  1280.0,  1380.0,   -1.0,    -1.0,  1446.7, 1446.7, 1530.0, 1446.7, 2230.0, 720.0f, 1280.0};
     static const MoveSpec kJcNormAir     = {"JC_Normal_Air",    true,  false, true,    83.3,  116.7,   583.3,   600.0,   700.0,   -1.0,    -1.0,   700.0,  683.3,  766.7,  683.3, 1133.3, 600.0f,  950.0};
@@ -2317,11 +2317,24 @@ struct YamatoSm {
     float      curMoveDur            = 0.75f;
     float      curAnimSpeed          = 1.25f;
 
-    // Melee hit scheduling within current swing
+    // Melee hit scheduling & closed-loop ground RapidSlash dash state
     bool       hit1Pending           = false;
     double     hit1AtSec             = 0.0;
+    bool       rapidMidCutPending    = false;
+    double     rapidMidCutAtSec      = 0.0;
+    double     rapidDashStartedAtSec = 0.0;
     double     rapidDashUntilSec     = 0.0;
     Vec3       rapidDashDir          = {0.0f, 0.0f, 1.0f};
+    Vec3       rapidDashStartPos     = {0.0f, 0.0f, 0.0f};
+    Vec3       rapidDashPrevPos      = {0.0f, 0.0f, 0.0f};
+    float      rapidDashTargetDist   = 12.2f;
+    float      rapidDashStuckSec     = 0.0f;
+    int        rapidWakeStage        = 0;
+
+    // 1P coaxial scabbard drive timestamps
+    double     meleeSwingStartedAtSec = -10.0;
+    double     jcAnimFiredAtSec       = -10.0;
+    bool       jcAnimIsPerfect        = false;
 
     // Complete Sheath ("Noto" click) DT reward
     bool       notoPending           = false;
@@ -2536,12 +2549,18 @@ void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect, bo
     g_ymt.moveStartSec   = nowSec;
     g_ymt.moveEndSec     = nowSec + spec.moveEndMs * 0.001;
 
+    // Cancel any active ground RapidSlash surge before starting JC/JJC
+    g_ymt.rapidDashUntilSec  = 0.0;
+    g_ymt.rapidMidCutPending = false;
+
     // Schedule 1P animation pre-roll so blade crosses center-screen at exact drawMs (~86ms JJC / ~94ms Normal)
     double preRollLeadMs    = isPerfect ? 86.0 : 94.0;
     g_ymt.jcPendingWmcDurMs = isPerfect ? 115.0f : 135.0f;
     if (spec.drawMs <= preRollLeadMs + 5.0) {
         g_ymt.jcPreRollPending = false;
         g_ymt.pingPongIai = (g_ymt.pingPongIai == 10) ? 11 : 10;
+        g_ymt.jcAnimFiredAtSec = nowSec;
+        g_ymt.jcAnimIsPerfect  = isPerfect;
         TriggerWmcSlot(wmc, g_ymt.pingPongIai, g_ymt.jcPendingWmcDurMs * 0.001f,
                        isPerfect ? 1.48f : 1.22f);
     } else {
@@ -2602,6 +2621,8 @@ void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
         g_ymt.jcPreRollPending = false;
         // Ping-pong 10 (CH_RL) <-> 11 (CH_LR) so consecutive draws alternate strokes & restart from frame 0!
         g_ymt.pingPongIai = (g_ymt.pingPongIai == 10) ? 11 : 10;
+        g_ymt.jcAnimFiredAtSec = nowSec;
+        g_ymt.jcAnimIsPerfect  = g_ymt.jcPendingPerfect;
         TriggerWmcSlot(wmc, g_ymt.pingPongIai, g_ymt.jcPendingWmcDurMs * 0.001f,
                        g_ymt.jcPendingPerfect ? 1.48f : 1.22f);
     };
@@ -2777,6 +2798,11 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     g_ymt.chargeCompletePinged  = false;
     g_ymt.silentAirPreCharge    = false;
     g_ymt.hit1Pending           = false;
+    g_ymt.rapidMidCutPending    = false;
+    g_ymt.rapidDashUntilSec     = 0.0;
+    g_ymt.rapidWakeStage        = 0;
+    g_ymt.jcAnimFiredAtSec      = -10.0;
+    g_ymt.meleeSwingStartedAtSec = nowSec;
     g_state.sheathFlashAlpha    = 0.0f;
     g_state.jcClickFlashAlpha   = 0.0f;
     CancelPendingNoto();
@@ -2785,62 +2811,76 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     Mtx44 vp{};
     QueryActiveCamera(vp, camPos, camFwd, camRight);
     Vec3 flatFwd = VNorm({camFwd.x, 0.0f, camFwd.z}, {0.0f, 0.0f, 1.0f});
+    flatFwd.y = 0.0f;
 
     bool onGround = IsPlayerOnGround(player);
 
     // 1. Ground Rapid Slash (Shift + W + LMB on ground ONLY):
-    //    High-speed forward dash + stop-on-wall raycast + delayed multi-hit wakes;
-    //    1P animation shares exact WMC slot 1 with IaiSlash (crisp single Iai quick-draw)!
+    //    ~12.2m closed-loop horizontal dash (5x+ Round 1) + dual-height stop-on-wall raycast +
+    //    path-dropped delayed multi-hit wakes; shares exact WMC slot 1 forehand Iai draw with IaiSlash!
     if (onGround && shiftDown && wDown) {
         const MoveSpec& sp = GetMoveSpec(YamatoMove::RapidSlash);
         g_ymt.move         = YamatoMove::RapidSlash;
         g_ymt.moveStartSec = nowSec;
         g_ymt.moveEndSec   = nowSec + sp.moveEndMs * 0.001;
-        TriggerWmcSlot(wmc, 1 /*LR single Iai draw*/, 0.125f, 1.45f);
+        TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
         PlaySfx(g_sfx.rapidSlash, 1.0f);
 
-        float dist = g_cfg.rapidSlashDashDist;
-        g_ymt.rapidDashDir      = flatFwd;
-        g_ymt.rapidDashUntilSec = nowSec + 0.22;
-        ApplyActorImpulse(player, VMul(flatFwd, 15.5f));
+        float targetDist = std::min(16.0f, std::max(12.0f, g_cfg.rapidSlashDashDist * 1.80f));
+        g_ymt.rapidDashDir          = flatFwd;
+        g_ymt.rapidDashTargetDist   = targetDist;
+        g_ymt.rapidDashStartedAtSec = nowSec;
+        g_ymt.rapidDashUntilSec     = nowSec + 0.32;
+        g_ymt.rapidDashStuckSec     = 0.0f;
+        g_ymt.rapidWakeStage        = 0;
 
         LogMsg("YamatoAttack: move=%s step=0 onGnd=1 buffered=%d elapsed=%.1fms",
                sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
         Vec3 pPos{};
         if (GetActorPos(player, pPos)) {
-            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1 pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
-                   pPos.x, pPos.y, pPos.z, flatFwd.x, flatFwd.z);
-            Vec3 mid1 = VAdd(pPos, VMul(flatFwd, dist * 0.45f));
-            Vec3 mid2 = VAdd(pPos, VMul(flatFwd, dist * 0.85f));
-            g_ymt.slashWakes.push_back({nowSec + 0.16, mid1, 2.8f, g_cfg.rapidSlashDamageMul * 0.45f});
-            g_ymt.slashWakes.push_back({nowSec + 0.30, mid2, 3.0f, g_cfg.rapidSlashDamageMul * 0.55f});
+            g_ymt.rapidDashStartPos = pPos;
+            g_ymt.rapidDashPrevPos  = pPos;
+            Vec3 knee  = {pPos.x, pPos.y + 0.45f, pPos.z};
+            Vec3 chest = {pPos.x, pPos.y + 1.10f, pPos.z};
+            if (HasLineOfSight(player, knee, VAdd(knee, VMul(flatFwd, 1.15f))) &&
+                HasLineOfSight(player, chest, VAdd(chest, VMul(flatFwd, 1.15f)))) {
+                ApplyActorImpulse(player, VMul(flatFwd, 36.0f));
+            } else {
+                g_ymt.rapidDashUntilSec = 0.0;
+            }
+            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1 targetDist=%.1fm pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
+                   targetDist, pPos.x, pPos.y, pPos.z, flatFwd.x, flatFwd.z);
         } else {
+            g_ymt.rapidDashUntilSec = 0.0;
             LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1)");
         }
 
-        g_ymt.hit1Pending     = true;
-        g_ymt.hit1AtSec       = nowSec + 0.08;
-        g_ymt.notoPending     = true;
-        g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
-        g_ymt.notoRewardRunes = g_cfg.dtGainNotoSkill;
-        g_ymt.notoIsFull      = true;
+        g_ymt.hit1Pending        = true;
+        g_ymt.hit1AtSec          = nowSec + 0.07;
+        g_ymt.rapidMidCutPending = true;
+        g_ymt.rapidMidCutAtSec   = nowSec + 0.19;
+        g_ymt.notoPending        = true;
+        g_ymt.notoAtSec          = nowSec + sp.notoMs * 0.001;
+        g_ymt.notoRewardRunes    = g_cfg.dtGainNotoSkill;
+        g_ymt.notoIsFull         = true;
         return;
     }
 
     // 2. Single-Stroke Iai Quick-Draw (IaiSlash — unified for ground & air, zero vertical impulse!):
-    //    1.0x body damage (g_cfg.comboA1DamageMul), JR [533.3, 583.3)ms, JC [583.3, 1383.3]ms, Noto +DT.
+    //    1.0x body damage (g_cfg.comboA1DamageMul), balanced 560ms cadence, JR [533.3, 583.3)ms,
+    //    JC [583.3, 1383.3]ms, Noto +DT.
     const MoveSpec& sp  = GetMoveSpec(YamatoMove::IaiSlash);
     g_ymt.move          = YamatoMove::IaiSlash;
     g_ymt.moveStartSec  = nowSec;
     g_ymt.moveEndSec    = nowSec + sp.moveEndMs * 0.001;
-    TriggerWmcSlot(wmc, 1 /*LR single Iai draw*/, 0.125f, 1.42f);
+    TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
     PlaySfx(g_sfx.slash1, 0.95f);
     LogMsg("YamatoAttack: move=%s step=1 onGnd=%d buffered=%d elapsed=%.1fms",
            sp.name, onGround ? 1 : 0, fromBuffer ? 1 : 0, prevElapsedMs);
     LogMsg("Yamato move: IaiSlash (slot=1 onGnd=%d pwFlags=0x%X wmc=%p)",
            onGround ? 1 : 0, GetActorPhysicsFlags(player), wmc);
     g_ymt.hit1Pending     = true;
-    g_ymt.hit1AtSec       = nowSec + 0.14;
+    g_ymt.hit1AtSec       = nowSec + 0.15;
     g_ymt.notoPending     = true;
     g_ymt.notoAtSec       = nowSec + sp.notoMs * 0.001;
     g_ymt.notoRewardRunes = g_cfg.dtGainNotoShort;
@@ -4308,16 +4348,54 @@ void TickCombatFrame() {
             }
         }
 
-        // Sustain Ground Rapid Slash forward physics surge cleanly while clear of obstacles
+        // Sustain Ground Rapid Slash ~12.2m closed-loop horizontal surge cleanly while clear of obstacles
         if (g_ymt.rapidDashUntilSec > 0.0 && nowSec < g_ymt.rapidDashUntilSec && IsPlayerOnGround(player)) {
             Vec3 pPos{};
             if (GetActorPos(player, pPos)) {
-                Vec3 waist = {pPos.x, pPos.y + 0.95f, pPos.z};
-                Vec3 ahead = VAdd(waist, VMul(g_ymt.rapidDashDir, 1.15f));
-                if (HasLineOfSight(player, waist, ahead)) {
-                    ApplyActorImpulse(player, VMul(g_ymt.rapidDashDir, 38.0f * dt));
+                Vec3 deltaFromStart = VSub(pPos, g_ymt.rapidDashStartPos);
+                float traveled = VDot({deltaFromStart.x, 0.0f, deltaFromStart.z}, g_ymt.rapidDashDir);
+                Vec3 deltaStep = VSub(pPos, g_ymt.rapidDashPrevPos);
+                float curSpeed = (dt > 1e-4f)
+                    ? (VDot({deltaStep.x, 0.0f, deltaStep.z}, g_ymt.rapidDashDir) / dt)
+                    : 0.0f;
+                g_ymt.rapidDashPrevPos = pPos;
+
+                // Spawn path-verified delayed sword wakes along actual traveled corridor (zero behind-wall leaks!)
+                static constexpr float kWakeMilestones[3] = {2.4f, 5.8f, 9.2f};
+                while (g_ymt.rapidWakeStage < 3 && traveled >= kWakeMilestones[g_ymt.rapidWakeStage]) {
+                    g_ymt.slashWakes.push_back({nowSec + 0.14, pPos, 3.1f, g_cfg.rapidSlashDamageMul * 0.38f});
+                    ++g_ymt.rapidWakeStage;
+                }
+
+                float stopDist = std::max(1.0f, g_ymt.rapidDashTargetDist - 0.75f);
+                Vec3 knee  = {pPos.x, pPos.y + 0.45f, pPos.z};
+                Vec3 chest = {pPos.x, pPos.y + 1.10f, pPos.z};
+                bool pathClear = HasLineOfSight(player, knee, VAdd(knee, VMul(g_ymt.rapidDashDir, 1.20f))) &&
+                                 HasLineOfSight(player, chest, VAdd(chest, VMul(g_ymt.rapidDashDir, 1.20f)));
+
+                if ((nowSec - g_ymt.rapidDashStartedAtSec) > 0.045 && curSpeed < 3.0f) {
+                    g_ymt.rapidDashStuckSec += dt;
                 } else {
+                    g_ymt.rapidDashStuckSec = 0.0f;
+                }
+
+                if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.045f) {
+                    if (!pathClear && traveled >= 0.35f) {
+                        ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.40f);
+                    }
+                    if (g_ymt.rapidWakeStage == 0 && traveled >= 0.9f) {
+                        g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 3.0f, g_cfg.rapidSlashDamageMul * 0.50f});
+                        g_ymt.rapidWakeStage = 1;
+                    }
                     g_ymt.rapidDashUntilSec = 0.0;
+                } else {
+                    float prog = std::max(0.0f, std::min(1.0f, traveled / std::max(1.0f, g_ymt.rapidDashTargetDist)));
+                    float desiredSpeed = 48.0f - 20.0f * prog;
+                    float deficit = std::max(0.0f, desiredSpeed - std::max(0.0f, curSpeed));
+                    float addVel = std::min(32.0f, deficit * 0.90f);
+                    if (addVel > 0.05f) {
+                        ApplyActorImpulse(player, VMul(g_ymt.rapidDashDir, addVel));
+                    }
                 }
             }
         } else if (g_ymt.rapidDashUntilSec > 0.0) {
@@ -4328,9 +4406,15 @@ void TickCombatFrame() {
         if (g_ymt.hit1Pending && nowSec >= g_ymt.hit1AtSec) {
             g_ymt.hit1Pending = false;
             if (g_ymt.move == YamatoMove::RapidSlash) {
-                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.6f);
+                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.45f);
             } else {
                 ExecuteArcSlashDamage(wmc, player, 3.5f, 0.30f, g_cfg.comboA1DamageMul);
+            }
+        }
+        if (g_ymt.rapidMidCutPending && nowSec >= g_ymt.rapidMidCutAtSec) {
+            g_ymt.rapidMidCutPending = false;
+            if (g_ymt.move == YamatoMove::RapidSlash) {
+                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.45f);
             }
         }
 
@@ -4373,6 +4457,9 @@ void TickCombatFrame() {
         g_ymt.jcBurstVignette      = 0.0f;
         g_ymt.worldHitstopUntilSec = 0.0;
         g_ymt.rapidDashUntilSec    = 0.0;
+        g_ymt.rapidMidCutPending   = false;
+        g_ymt.meleeSwingStartedAtSec = -10.0;
+        g_ymt.jcAnimFiredAtSec       = -10.0;
         g_ymt.pendingHiltLogCount  = 0;
         g_ymt.jjcChainCount             = 0;
         g_state.currentJjcChain         = 0;
@@ -4502,9 +4589,6 @@ void TickCombatFrame() {
         snap.shrinePromptActive, snap.shrinePromptWorldPos,
         []() { PlaySfx(g_sfx.notoFull, 1.0f, 1.0f, 0); });
     {
-        void* fppModel = nullptr;
-        int   fppElem  = -1;
-        bool  fppHid   = false;
         void* wpnModel = nullptr;
         int   bodyId   = -1;
         int   end1Id   = -1;
@@ -4512,9 +4596,59 @@ void TickCombatFrame() {
         const bool canShow1PScabbard =
             holding && hasPlayerPtr && snap.hasCamera &&
             !menuActive && !snap.upgradeUiOpen && !snap.inCutsceneOrFreeze &&
-            ResolveFppHandHolderModel(player, fppModel, fppElem, fppHid) && !fppHid &&
-            ResolveYamatoWeaponModel(player, wpnModel, bodyId, end1Id, wpnHid) && !wpnHid;
-        YamatoScabbard::Tick(player, fppModel, wpnModel, canShow1PScabbard, nowSec);
+            ResolveYamatoWeaponModel(player, wpnModel, bodyId, end1Id, wpnHid) &&
+            bodyId >= 0 && !wpnHid;
+
+        float scabSlideOut  = 0.0f;
+        bool  scabHideSwing = false;
+        if (canShow1PScabbard) {
+            if (g_ymt.jcAnimFiredAtSec > 0.0) {
+                // Coaxial +10.00cm counter-slide along +Y_wpn during m_fpp_dmc5_yamato_jc_peek:
+                // cancels wpnModel's -10.00cm forward-right draw 1:1 so scabbard stays stationary
+                // on the lower-left red line while bright steel peeks out and snaps back!
+                const double jcEl    = nowSec - g_ymt.jcAnimFiredAtSec;
+                const double holdEnd = g_ymt.jcAnimIsPerfect ? 0.048 : 0.058;
+                const double snapEnd = holdEnd + 0.042;
+                if (jcEl >= 0.0 && jcEl < 0.030) {
+                    float t = static_cast<float>(jcEl / 0.030);
+                    scabSlideOut = 0.100f * (t * t * (3.0f - 2.0f * t));
+                } else if (jcEl >= 0.030 && jcEl < holdEnd) {
+                    scabSlideOut = 0.100f;
+                } else if (jcEl >= holdEnd && jcEl < snapEnd) {
+                    float u = static_cast<float>((jcEl - holdEnd) / 0.042);
+                    scabSlideOut = 0.100f * (1.0f - u * u * (3.0f - 2.0f * u));
+                }
+            } else if (g_ymt.meleeSwingStartedAtSec > 0.0) {
+                // Full forehand Iai draw (slot=1, 282ms slash + 210ms lr_empty_rest -> ~492ms lock):
+                // 0..38ms slide out -> 38..430ms hide during center-screen slash -> 430..505ms
+                // coaxial sheath slide-in completing right before 516.7ms tsuba star-glint!
+                const double swEl = nowSec - g_ymt.meleeSwingStartedAtSec;
+                if (swEl >= 0.0 && swEl < 0.038) {
+                    float t = static_cast<float>(swEl / 0.038);
+                    scabSlideOut = 0.240f * (t * (2.0f - t));
+                } else if (swEl >= 0.038 && swEl < 0.430) {
+                    scabHideSwing = true;
+                } else if (swEl >= 0.430 && swEl < 0.505) {
+                    float u = static_cast<float>((swEl - 0.430) / 0.075);
+                    scabSlideOut = 0.160f * (1.0f - u * u * (3.0f - 2.0f * u));
+                }
+            }
+
+            // Extra track-level safety: never render scabbard across center-screen during full melee tracks
+            const char* tn = g_ymt.lastAnimTrack;
+            if (std::strstr(tn, "_melee_attack_") != nullptr &&
+                std::strstr(tn, "_rest") == nullptr &&
+                std::strstr(tn, "_begin") == nullptr &&
+                std::strstr(tn, "_loop") == nullptr &&
+                std::strstr(tn, "_ch_rl_empty") == nullptr &&
+                std::strstr(tn, "_ch_lr_empty") == nullptr) {
+                if (g_ymt.meleeSwingStartedAtSec <= 0.0 ||
+                    (nowSec - g_ymt.meleeSwingStartedAtSec) >= 0.038) {
+                    scabHideSwing = true;
+                }
+            }
+        }
+        YamatoScabbard::Tick(player, wpnModel, canShow1PScabbard, scabSlideOut, scabHideSwing, nowSec);
     }
     UpdateLockOnHudState(nowSec, dt, snap.lockOn);
     snap.spheres  = g_ymt.activeSpheres;

@@ -252,17 +252,17 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
         lr_act = next((e[2] for e in lr_evs if e[1] == 0 and e[2] >= 0), -1)
         trim_or_set_track(
             lr_norm,
-            anm="m_fpp_dmc5_yamato_dwattacks",
-            blend=0.042,
+            anm="m_fpp_dmc5_yamato_iaislash",
+            blend=0.055,
             fps=36.0,
-            start=106.5,
-            end=115.0,
+            start=1.5,
+            end=13.5,
             events_override=[
                 (0, 0, lr_act, 1, 0) if lr_act >= 0 else (0, 543, -1, 1, 0),
                 (0, 543, -1, 1, 0),
-                (11, 548, -1, 65535, 0),   # +2.2f = frame 108.7 crisp oblique Iai slice
-                (14, 510, -1, 65535, 0),
-                (23, 547, -1, 65535, 0),
+                (14, 548, -1, 65535, 0),   # +2.8f = frame 4.3 center forehand oblique Iai slice (zero wrist flip!)
+                (16, 510, -1, 65535, 0),
+                (32, 547, -1, 65535, 0),
             ],
         )
     trim_or_set_track(
@@ -279,11 +279,16 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
         ("melee_attack_ud_empty1", "m_fpp_dmc5_yamato_ud02b"),
     ):
         trim_or_set_track(by_name.get(f"fpp_dmcyamato_{ud_sfx}"), anm=ud_anm, blend=0.055, fps=36.0, start=10.5, end=20.0)
-    for b_sfx, ud_anm in (
-        ("melee_attack_ud_begin", "m_fpp_dmc5_yamato_ud01"),
-        ("melee_attack_ud_begin1", "m_fpp_dmc5_yamato_ud02b"),
-    ):
-        trim_or_set_track(by_name.get(f"fpp_dmcyamato_{b_sfx}"), anm=ud_anm)
+    for b_sfx in ("melee_attack_ud_begin", "melee_attack_ud_begin1"):
+        trim_or_set_track(
+            by_name.get(f"fpp_dmcyamato_{b_sfx}"),
+            anm="m_fpp_dmc5_yamato_idle",
+            blend=0.10,
+            fps=30.0,
+            start=0.0,
+            end=6.0,
+            events_override=[],
+        )
     for hm_sfx, hm_anm in (
         ("melee_attack_rl_hit_middle", "m_fpp_dmc5_yamato_dwattacks"),
         ("melee_attack_lr_hit_middle", "m_fpp_dmc5_yamato_dwattacks"),
@@ -299,7 +304,7 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
     #    hold, n_dyn=0, zero camera bones). Keep additive noise layers (standnoise/movenoise/sprintnoise) untouched.
     rest_configs = (
         ("melee_attack_rl_empty_rest", 0.16, 24.0, 7.0),
-        ("melee_attack_lr_empty_rest", 0.14, 26.0, 7.0),     # rapid clean Noto return before 516.7ms JR glint
+        ("melee_attack_lr_empty_rest", 0.21, 26.0, 7.0),     # smooth low-path Noto sheath return before 516.7ms JR glint
         ("melee_attack_ch_rl_empty_rest", 0.040, 30.0, 6.0),  # instant 40ms snap-back sheath after JC peek
         ("melee_attack_ch_lr_empty_rest", 0.040, 30.0, 6.0),  # instant 40ms snap-back sheath after JC peek
         ("melee_attack_ud_empty_rest", 0.16, 24.0, 7.0),
@@ -509,17 +514,17 @@ _CAMERA_TORSO_AND_LEFT_SCABBARD_LOCK_HASHES = {
     ),
 }
 
-# Exact SO(3) 6-DOF FK/IK solution on player_1_fpp skeleton (calibrated against live fppScale=0.40, vFOV=55 deg):
-#   - Right hand grips Yamato hilt in lower-left viewport: Pommel (-0.133,-0.369), Grip (-0.244,-0.469),
-#     Tsuba dtrailend1 @ NDC (-0.460, -0.560), clipW=0.176; black scabbard extends down-left off-screen.
-#   - Left arm tucked cleanly below bottom-left viewport (NDC_y = -1.81); dummy bone l_handholder matches
-#     r_handholder 6-DOF world matrix to <1e-6 (0.000000 mm / 0.0000 deg) so native PBR scabbard & blade align!
+# Live-screenshot calibrated SO(3) 6-DOF FK/IK solution accounting for exact `inv(holder) @ body` (+21.63 deg X):
+#   - Aligns strictly with the user's RED LINE annotation (+26.8 deg upward-right Iaido angle):
+#     Scabbard enters bottom-left (x=0%, y=96.5%) -> Tsuba @ (x=26.3%, y=74.6%, dtrailend1 NDC=(-0.473,-0.522))
+#     -> Right-hand Grip @ (x=38.2%, y=63.8%) -> Pommel @ (x=45.0%, y=57.8%).
+#   - Left arm tucked below bottom-left viewport (NDC_y = -1.81); l_handholder == r_handholder (<1e-6).
 _LOWER_LEFT_IAIDO_IDLE_ROTATIONS = {
-    _bone_hash41("r_clavicle"): (0.560359, -0.472923, -0.367170),
-    _bone_hash41("r_upperarm"): (0.196093, -0.420768, -0.124364),
-    _bone_hash41("r_forearm"): (-0.063570, -0.122895, -0.100086),
-    _bone_hash41("r_hand"): (0.451474, -0.314688, -0.162641),
-    _bone_hash41("r_foretwist"): (0.000000, -0.911979, -0.410235),
+    _bone_hash41("r_clavicle"): (0.593204, -0.467098, -0.396299),
+    _bone_hash41("r_upperarm"): (0.190809, -0.372521, -0.135805),
+    _bone_hash41("r_forearm"): (-0.107106, -0.095215, -0.119937),
+    _bone_hash41("r_hand"): (0.391219, -0.392285, -0.171135),
+    _bone_hash41("r_foretwist"): (0.000000, -0.899937, -0.436018),
     _bone_hash41("l_clavicle"): (0.577720, 0.649128, -0.138717),
     _bone_hash41("l_upperarm"): (-0.106995, -0.007785, -0.322419),
     _bone_hash41("l_forearm"): (-0.166366, -0.549043, 0.004509),
@@ -527,21 +532,22 @@ _LOWER_LEFT_IAIDO_IDLE_ROTATIONS = {
 }
 
 _LOWER_LEFT_IAIDO_L_HANDHOLDER_XFORM = (
-    0.554703,
-    -0.198392,
-    0.465630,
-    0.288767,
-    0.099988,
-    -0.147825,
+    0.440039,
+    -0.222778,
+    0.310719,
+    0.321366,
+    0.059873,
+    -0.178841,
 )
 
-# Exact 9.50 cm coaxial peek-draw along -Y_wpn (out of stationary lower-left scabbard; Tsuba -> NDC (-0.316, -0.448)):
+# Exact +10.00 cm pure coaxial forward-right draw along `-Y_wpn` (Forward +8.61cm, Right +4.65cm, Up +2.05cm;
+# 0.0004mm perpendicular pry error, 0.0000 deg tilt; paired with C++ scabbard +0.10m counter-slide):
 _JC_PEEK_RIGHT_ARM_ROTATIONS = {
-    _bone_hash41("r_clavicle"): (0.560328, -0.373142, -0.468210),
-    _bone_hash41("r_upperarm"): (0.286347, -0.343329, -0.165819),
-    _bone_hash41("r_forearm"): (-0.049805, -0.054649, -0.064015),
-    _bone_hash41("r_hand"): (0.482361, -0.395108, -0.125671),
-    _bone_hash41("r_foretwist"): (0.000000, -0.929269, -0.369403),
+    _bone_hash41("r_clavicle"): (0.618350, -0.396981, -0.484216),
+    _bone_hash41("r_upperarm"): (0.256667, -0.287608, -0.149892),
+    _bone_hash41("r_forearm"): (-0.092733, -0.044030, -0.070138),
+    _bone_hash41("r_hand"): (0.409328, -0.485644, -0.161433),
+    _bone_hash41("r_foretwist"): (0.000000, -0.923907, -0.382615),
 }
 
 
@@ -662,6 +668,7 @@ def build_yamato_anm2_clones(rp: rpack.Rpack, out_dir: Path) -> List[str]:
     idle_ref = _parse_stand_reference(idle_blob)
 
     clone_map = [
+        ("m_fpp_stick_crowdrelease_attackl", "m_fpp_dmc5_yamato_iaislash"),
         ("m_fpp_baseball_dwattacks", "m_fpp_dmc5_yamato_dwattacks"),
         ("m_fpp_baseball_ud_01", "m_fpp_dmc5_yamato_ud01"),
         ("m_fpp_baseball_ud_02b", "m_fpp_dmc5_yamato_ud02b"),
@@ -717,6 +724,7 @@ def main() -> int:
                     "m_fpp_baseball_ud_hit_02b",
                     "m_fpp_baseball_chargeattack",
                     "m_fpp_baseball_lowstamina",
+                    "m_fpp_stick_crowdrelease_attackl",
                 }
                 checked_anm2_cache: Dict[str, bool] = {}
                 for t in parsed.tracks:
