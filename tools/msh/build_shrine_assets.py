@@ -281,17 +281,46 @@ def build_plastic_chair_mesh(cm_rpack: Path, chair_mesh_path: Path, out_dir: Pat
     midx = p0_buf.find(old_mat)
     assert midx >= 0 and p0_buf.find(old_mat, midx + 1) < 0
     p0_buf[midx : midx + len(old_mat)] = new_mat + b"\x00" * (len(old_mat) - len(new_mat))
+
+    # Strip m_CollTree1 (dkcP Dynamic ODE rigid-body hull) & "Dynamic" skin preset so the
+    # rooftop plastic chair never creates a falling ODE dynamic body (m_CollTree0 static mesh kept!)
+    ct1_off = msh_io.ptr_target(img_o.header.p("m_CollTree1"))
+    assert ct1_off is not None and ct1_off > 0
+    struct.pack_into("<Q", p0_buf, 6 * 8, 0)
     p0_n = bytes(p0_buf)
 
-    parts_n = [p0_n, p1_o, p2_o, p3_n, p4_n]
+    p1_buf = bytearray(p1_o)
+    dyn_tag = b"Dynamic\x00"
+    didx = p1_buf.find(dyn_tag)
+    assert didx >= 0
+    p1_buf[didx : didx + len(dyn_tag)] = b"Plastic\x00"
+    p1_n = bytes(p1_buf)
+
+    fx = msh_io.parse_part(msh_io.PART_FIXUPS, p2_o)
+    fx.resolves = [r for r in fx.resolves if r.offset != ct1_off]
+    fx.num_resolves = len(fx.resolves)
+    fx.pointer_resolve_offsets = [po for po in fx.pointer_resolve_offsets if po != 6 * 8]
+    fx.num_pointer_resolves = len(fx.pointer_resolve_offsets)
+    p2_n = fx.to_bytes()
+
+    parts_n = [p0_n, p1_n, p2_n, p3_n, p4_n]
     out_dir.mkdir(parents=True, exist_ok=True)
     for i, d in enumerate(parts_n):
         (out_dir / f"dmc5_plastic_chair_part{i:02d}.bin").write_bytes(d)
 
-    fx = msh_io.parse_part(msh_io.PART_FIXUPS, p2_o)
-    ptr_ok = all(p0_n[po : po + 8] == p0_o[po : po + 8] for po in fx.pointer_resolve_offsets)
+    fx_v = msh_io.parse_part(msh_io.PART_FIXUPS, p2_n)
+    ptr_ok = all(p0_n[po : po + 8] == p0_o[po : po + 8] for po in fx_v.pointer_resolve_offsets)
     rt_ok = all(msh_io.parse_part(i, d, 20).to_bytes() == d for i, d in enumerate(parts_n))
-    assert len(p0_n) == len(p0_o) and ptr_ok and rt_ok and (len(p3_n) % 32 == 0) and (len(p4_n) % 4 == 0)
+    hdr_v = msh_io.MeshHeader(p0_n)
+    assert (
+        len(p0_n) == len(p0_o)
+        and hdr_v.p("m_CollTree1") == 0
+        and b"Dynamic" not in p1_n
+        and ptr_ok
+        and rt_ok
+        and (len(p3_n) % 32 == 0)
+        and (len(p4_n) % 4 == 0)
+    )
 
     # Measure key landmarks in final DL1 chair local space (+Z forward, +X left, +Y up)
     arm_mask = (new_P[:, 1] >= 0.50) & (new_P[:, 1] <= 0.75) & (new_P[:, 0] > 0.22)

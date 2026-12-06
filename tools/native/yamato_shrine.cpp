@@ -31,9 +31,11 @@ using FnEnableRendering    = void  (__fastcall*)(void* iModel, bool enable);
 using FnEnableShadows      = void  (__fastcall*)(void* iModel, bool enable);
 using FnEnableCollElem     = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable);
 using FnEnableTraceColl    = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable);
-using FnEnableElemPhysics  = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable, bool reset);
 using FnIsDestroyed        = bool  (__fastcall*)(const void* iGsObj);
 using FnGetWorldPosition   = Vec3* (__fastcall*)(const void* iCtrl, Vec3* outPos);
+using FnPhysicsBind        = void* (__fastcall*)(void* iCtrl);
+using FnStopPhysics        = void  (__fastcall*)(void* iPhysCfg);
+using FnGetPhysics         = void* (__fastcall*)(const void* iPhysCfg);
 
 using FnGiveItem           = void* (__fastcall*)(void* iPlayerCheat, const TtlString* itemName, int32_t count);
 using FnGameMalloc         = void* (__cdecl*)(size_t);
@@ -62,9 +64,11 @@ struct ShrineApi {
     FnEnableShadows    enableShadows      = nullptr;
     FnEnableCollElem    enableCollElem    = nullptr;
     FnEnableTraceColl   enableTraceColl   = nullptr;
-    FnEnableElemPhysics enableElemPhysics = nullptr;
     FnIsDestroyed       isDestroyed       = nullptr;
     FnGetWorldPosition  getWorldPosition  = nullptr;
+    FnPhysicsBind       physicsBind       = nullptr;
+    FnStopPhysics       stopPhysics       = nullptr;
+    FnGetPhysics        getPhysics        = nullptr;
 };
 
 struct ShrineState {
@@ -72,7 +76,9 @@ struct ShrineState {
     void*     chairGs            = nullptr;
     void*     swordGs            = nullptr;
     double    levelReadySinceSec = 0.0;
+    double    spawnedAtSec       = 0.0;
     bool      spawnAttempted     = false;
+    bool      postSpawnLogged    = false;
     bool      ownsYamato         = false;
     bool      swordVisible       = false;
     double    lastInvCheckSec    = 0.0;
@@ -275,6 +281,18 @@ ShrinePose ComputeShrinePose() {
 inline void* GsToModel(void* gsObj) { return reinterpret_cast<uint8_t*>(gsObj) - 0x28; }
 inline void* GsToCtrl(void* gsObj)  { return reinterpret_cast<uint8_t*>(gsObj) - 0x10; }
 
+// Stops any whole-object ODE rigid-body simulation (IPhysicsBind -> IPhysicsConfig::StopPhysics)
+// so static shrine props NEVER fall under gravity or overwrite FromUpForwardPos via OnPhysicsSynchroMesh!
+void* StopDynamicPhysicsOnCtrl(void* iCtrl) {
+    if (!IsReadablePtr(iCtrl, 0x10) || !g_api.physicsBind || !g_api.stopPhysics) return nullptr;
+    void* physBind = g_api.physicsBind(iCtrl);
+    if (!IsReadablePtr(physBind, 0x40)) return nullptr;
+    if (!g_api.getPhysics || g_api.getPhysics(physBind) != nullptr) {
+        g_api.stopPhysics(physBind);
+    }
+    return g_api.getPhysics ? g_api.getPhysics(physBind) : nullptr;
+}
+
 void* SpawnStaticModelObject(void* level,
                              const char* meshName,
                              const Vec3& pos,
@@ -308,20 +326,19 @@ void* SpawnStaticModelObject(void* level,
     g_api.initObject(gsObj, levelGs);
     g_api.activateOnModule(gsObj);
 
-    g_api.enableRendering(iModel, visible);
-    g_api.enableShadows(iModel, visible);
-    // CRITICAL: furniture_chair_aluminium_a part01 carries a "Dynamic" ODE rigid-body preset!
-    // Disable dynamic physics simulation across elements so the rooftop plastic chair NEVER falls
-    // through unstreamed floors or gets knocked off the roof, while preserving static player collision!
-    if (g_api.enableElemPhysics) {
-        g_api.enableElemPhysics(iModel, 0, false, false);
-    }
+    // Kill any whole-object ODE IPhysics rigid body created during ActivateOnModule, then
+    // re-lock exact world transform so OnPhysicsSynchroMesh can NEVER drag the chair down!
+    StopDynamicPhysicsOnCtrl(iCtrl);
+    g_api.fromUpForwardPos(iCtrl, &up, &fwd, &pos);
+
     if (g_api.enableCollElem) {
         g_api.enableCollElem(iModel, 0, enableCollision);
     }
     if (g_api.enableTraceColl) {
         g_api.enableTraceColl(iModel, 0, enableCollision);
     }
+    g_api.enableRendering(iModel, visible);
+    g_api.enableShadows(iModel, visible);
 
     return gsObj;
 }
@@ -359,7 +376,9 @@ void ResetLevelState(void* newLevel) {
     g_st.chairGs            = nullptr;
     g_st.swordGs            = nullptr;
     g_st.levelReadySinceSec = 0.0;
+    g_st.spawnedAtSec       = 0.0;
     g_st.spawnAttempted     = false;
+    g_st.postSpawnLogged    = false;
     g_st.swordVisible       = false;
     g_st.lastInvCheckSec    = 0.0;
 }
@@ -414,9 +433,11 @@ void Init(uintptr_t engineBase, uintptr_t gameBase) {
     g_api.enableShadows    = reinterpret_cast<FnEnableShadows>(bindEng("?EnableRenderingShadows@IModelObject@@QEAAX_N@Z"));
     g_api.enableCollElem    = reinterpret_cast<FnEnableCollElem>(bindEng("?EnableCollisionsElement@IModelObject@@QEAA_NH_N@Z"));
     g_api.enableTraceColl   = reinterpret_cast<FnEnableTraceColl>(bindEng("?EnableElementTraceColl@IModelObject@@QEAA_NH_N@Z"));
-    g_api.enableElemPhysics = reinterpret_cast<FnEnableElemPhysics>(bindEng("?EnableElementPhysics@IModelObject@@QEAA_NH_N0@Z"));
     g_api.isDestroyed       = reinterpret_cast<FnIsDestroyed>(bindEng("?IsDestroyed@IGSObject@@QEBA_NXZ"));
     g_api.getWorldPosition  = reinterpret_cast<FnGetWorldPosition>(bindEng("?GetWorldPosition@IControlObject@@QEBA?AVvec3@@XZ"));
+    g_api.physicsBind       = reinterpret_cast<FnPhysicsBind>(bindEng("?PhysicsBind@IControlObject@@QEAAPEAVIPhysicsBind@@XZ"));
+    g_api.stopPhysics       = reinterpret_cast<FnStopPhysics>(bindEng("?StopPhysics@IPhysicsConfig@@QEAAXXZ"));
+    g_api.getPhysics        = reinterpret_cast<FnGetPhysics>(bindEng("?GetPhysics@IPhysicsConfig@@QEBAPEAVIPhysics@@XZ"));
 
     g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + kRvaModelObjectRtti);
     g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + kRvaGameIatMalloc);
@@ -495,20 +516,22 @@ void Tick(void* player,
         return;
     }
 
-    // Spawn chair + sheathed Yamato once the level has settled AND player approaches within 65m of rooftop
-    // so the rooftop streaming sector is fully loaded when arriving from downstairs via elevator!
+    // Spawn chair + sheathed Yamato strictly when active world camera is ready (not in loading freeze!)
+    // AND player has reached the rooftop stairwell / roof sector (|dy| <= 7.5m, horiz <= 32m, excluding
+    // Crane's 19th-floor bedroom at Y=239.1 where dy=11.8m).
     if (!g_st.spawnAttempted) {
         if ((nowSec - g_st.levelReadySinceSec) < 0.6) return;
-        if (hasCamera) {
-            ShrinePose prePose = ComputeShrinePose();
-            float pdx = camPos.x - prePose.chairPos.x;
-            float pdz = camPos.z - prePose.chairPos.z;
-            float pdy = std::fabs(camPos.y - prePose.chairPos.y);
-            if ((pdx * pdx + pdz * pdz) > (65.0f * 65.0f) || pdy > 35.0f) {
-                return;
-            }
+        if (!hasCamera || g_state.inCutsceneOrFreeze) return;
+        ShrinePose prePose = ComputeShrinePose();
+        float pdx = camPos.x - prePose.chairPos.x;
+        float pdz = camPos.z - prePose.chairPos.z;
+        float pdy = std::fabs(camPos.y - prePose.chairPos.y);
+        if ((pdx * pdx + pdz * pdz) > (32.0f * 32.0f) || pdy > 7.5f) {
+            return;
         }
-        g_st.spawnAttempted = true;
+        g_st.spawnAttempted  = true;
+        g_st.spawnedAtSec    = nowSec;
+        g_st.postSpawnLogged = false;
 
         g_st.ownsYamato      = PlayerHasYamatoInInventory(player, holdingYamato);
         g_st.lastInvCheckSec = nowSec;
@@ -526,9 +549,12 @@ void Tick(void* player,
             /*visible=*/showSword, /*enableCollision=*/false);
         g_st.swordVisible = (g_st.swordGs != nullptr) && showSword;
 
-        LogMsg("[Shrine] Spawned on '%s': chair=%p sword=%p elemPhysApi=%d ownsYamato=%d swordVis=%d chairPos=(%.3f,%.3f,%.3f) swordPos=(%.3f,%.3f,%.3f)",
-               lvlName, g_st.chairGs, g_st.swordGs, g_api.enableElemPhysics ? 1 : 0,
+        void* remPhys = IsValidPtr(g_st.chairGs) ? StopDynamicPhysicsOnCtrl(GsToCtrl(g_st.chairGs)) : nullptr;
+        LogMsg("[Shrine] Spawned on '%s': chair=%p sword=%p stopPhysApi=%d chairPhys=%p ownsYamato=%d swordVis=%d cam=(%.1f,%.1f,%.1f) chairPos=(%.3f,%.3f,%.3f) swordPos=(%.3f,%.3f,%.3f)",
+               lvlName, g_st.chairGs, g_st.swordGs,
+               (g_api.physicsBind && g_api.stopPhysics) ? 1 : 0, remPhys,
                g_st.ownsYamato ? 1 : 0, g_st.swordVisible ? 1 : 0,
+               camPos.x, camPos.y, camPos.z,
                pose.chairPos.x, pose.chairPos.y, pose.chairPos.z,
                pose.swordPos.x, pose.swordPos.y, pose.swordPos.z);
         return;
@@ -542,25 +568,39 @@ void Tick(void* player,
         g_st.lastInvCheckSec = nowSec;
         ShrinePose pose = ComputeShrinePose();
         if (!IsGsObjectAlive(g_st.chairGs)) {
-            g_st.chairGs = SpawnStaticModelObject(
-                level, "dmc5_plastic_chair.msh",
-                pose.chairPos, pose.chairUp, pose.chairFwd,
-                /*visible=*/true, /*enableCollision=*/true);
-            LogMsg("[Shrine] Respawned missing chairGs -> %p", g_st.chairGs);
+            if (hasCamera && !g_state.inCutsceneOrFreeze) {
+                float pdx = camPos.x - pose.chairPos.x;
+                float pdz = camPos.z - pose.chairPos.z;
+                float pdy = std::fabs(camPos.y - pose.chairPos.y);
+                if ((pdx * pdx + pdz * pdz) <= (32.0f * 32.0f) && pdy <= 7.5f) {
+                    g_st.chairGs = SpawnStaticModelObject(
+                        level, "dmc5_plastic_chair.msh",
+                        pose.chairPos, pose.chairUp, pose.chairFwd,
+                        /*visible=*/true, /*enableCollision=*/true);
+                    LogMsg("[Shrine] Respawned missing chairGs -> %p", g_st.chairGs);
+                }
+            }
         } else {
             void* chairModel = GsToModel(g_st.chairGs);
             void* chairCtrl  = GsToCtrl(g_st.chairGs);
-            if (g_api.enableElemPhysics) {
-                g_api.enableElemPhysics(chairModel, 0, false, false);
-            }
+            void* remPhys    = StopDynamicPhysicsOnCtrl(chairCtrl);
             g_api.enableRendering(chairModel, true);
             g_api.enableShadows(chairModel, true);
+            Vec3 curPos = pose.chairPos;
+            float drift = 0.0f;
             if (g_api.getWorldPosition) {
-                Vec3 curPos{};
                 g_api.getWorldPosition(chairCtrl, &curPos);
-                if (VLen(VSub(curPos, pose.chairPos)) > 0.02f) {
+                drift = VLen(VSub(curPos, pose.chairPos));
+                if (drift > 0.02f) {
                     g_api.fromUpForwardPos(chairCtrl, &pose.chairUp, &pose.chairFwd, &pose.chairPos);
+                    LogMsg("[Shrine] Re-pinned drifted chairGs (drift=%.3fm from (%.2f,%.2f,%.2f))",
+                           drift, curPos.x, curPos.y, curPos.z);
                 }
+            }
+            if (!g_st.postSpawnLogged && (nowSec - g_st.spawnedAtSec) >= 1.0) {
+                g_st.postSpawnLogged = true;
+                LogMsg("[Shrine] PostSpawnCheck @+1.0s: chairAlive=1 chairPos=(%.3f,%.3f,%.3f) drift=%.4fm phys=%p swordAlive=%d",
+                       curPos.x, curPos.y, curPos.z, drift, remPhys, IsGsObjectAlive(g_st.swordGs) ? 1 : 0);
             }
         }
         bool nowOwns = PlayerHasYamatoInInventory(player, holdingYamato);
