@@ -202,6 +202,9 @@ def build_anims_spec(vanilla_anims_rpack: Path, anims_build_dir: Path) -> bytes:
 
     z_anim = zlib.compress(bytes(anim_raw), 9)
     anm2_files = sorted(anims_build_dir.glob("m_fpp_dmc5_yamato_*.anm2"))
+    anm2_stems = {af.stem for af in anm2_files}
+    for req_anm in ("m_fpp_dmc5_yamato_idle", "m_fpp_dmc5_yamato_jc_peek", "m_fpp_dmc5_yamato_dwattacks"):
+        assert req_anm in anm2_stems, f"Missing required ANM2 in {anims_build_dir}: {req_anm}"
     out = bytearray()
     out += struct.pack("<B", 0)  # has_fx=0
     out += struct.pack("<BII", 1, len(anim_raw), len(z_anim)) + z_anim
@@ -302,12 +305,13 @@ def main() -> int:
     single_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== [1/3] Building 8 single YMTP v2 dynamic container specs ===")
-    # 1. common_meshes_PC.rpack (Yamato world mesh + Tower rooftop shrine chair & sheathed Yamato)
+    # 1. common_meshes_PC.rpack (Yamato world mesh + native 1P PBR scabbard + Tower rooftop shrine chair & sheathed Yamato)
     p_cm = single_dir / "common_meshes_PC.rpack.ymtp"
     p_cm.write_bytes(
         build_added_logicals_spec(
             [
                 ("dmc5_yamato", 0x01100005, load_mesh_5parts(build_dir / "msh" / "low", "dmc5_yamato")),
+                ("dmc5_yamato_scabbard", 0x01100005, load_mesh_5parts(build_dir / "msh" / "scabbard", "dmc5_yamato_scabbard")),
                 ("dmc5_plastic_chair", 0x01100005, load_mesh_5parts(build_dir / "msh" / "shrine", "dmc5_plastic_chair")),
                 ("dmc5_yamato_sheathed", 0x01100005, load_mesh_5parts(build_dir / "msh" / "shrine", "dmc5_yamato_sheathed")),
             ]
@@ -439,9 +443,12 @@ def main() -> int:
         with rpack.Rpack(str(sb / r"DW\Data\common_meshes_PC.rpack")) as rp:
             assert rp.find_logical("mgr_hf_murasama") is not None, "MGRR Murasama lost!"
             assert rp.find_logical("dmc5_yamato") is not None, "DMC5 Yamato missing!"
+            assert rp.find_logical("dmc5_yamato_scabbard") is not None, "DMC5 Native Scabbard missing!"
             assert rp.find_logical("dmc5_plastic_chair") is not None, "DMC5 Plastic Chair missing!"
             assert rp.find_logical("dmc5_yamato_sheathed") is not None, "DMC5 Sheathed Yamato missing!"
         with rpack.Rpack(str(sb / r"DW\Data\common_anims_PC.rpack")) as rp:
+            assert rp.find_logical("m_fpp_dmc5_yamato_idle") is not None, "Yamato idle ANM2 missing!"
+            assert rp.find_logical("m_fpp_dmc5_yamato_jc_peek") is not None, "Yamato jc_peek ANM2 missing!"
             li = rp.find_logical("anims_player")
             d0, d1 = rp.logical_parts(li)
             sc = anim_mod.parse_animscript(d0, d1)

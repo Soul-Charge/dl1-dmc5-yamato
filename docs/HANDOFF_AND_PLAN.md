@@ -14,6 +14,7 @@
 | **`v0.2.0`** | 双轨毫秒级次元斩/完美 4 连手感重制 + Capcom 原生 13 贴图 `YFX1` 资产包 & DX11 GrabPass `REV_Z` 8 层绚丽次元斩视觉（含 Round 13 球心通透降曝与去灰盘）+ 1P 视角垂直抖动根治 + 塔楼楼顶白色塑料椅与收鞘阎魔刀圣坛实景获取 + 旧蓝图隐藏兼容桩与静默清理 | **已完成实机验收、落档、打包并打 Tag `v0.2.0`** |
 | **`v0.2.1`（本里程碑）** | 按本机 DMC5 `ui1008.gui` + `Enemy_HP_Target.mdf2` + `Enemy_HP_Target_V2.mmtr` 1:1 逆向重制程序化冰青锁定血量环（原厂 `Noise_ALP.tex` 扩充 `YFX1` 至 14 贴图、伪 3D 半球外锐内雾、11:30 顺时针双针尖新月缺口、10f 入锁凝结 / 15f 解锁雾散、预乘混合与 DL1 外晕补偿） | **已完成实机验收、部署、打包并打 Tag `v0.2.1`** |
 | **后续可选（1P 刀鞘与居合动作精修）** | 1P 待机态刀入鞘视觉表现（参考 `F:\DL1-ModDev\reference\minecraft-slashblade`）与居合/ComboA 动作及 2D 纳刀闪光挂点对齐 3D 刀鞘护手 | **按用户指令暂缓冻结，待明确重启** |
+| **`v0.2.2`（成长与 UI 定稿，待开工）** | **红/紫魔魂石独立成长体系 + 鬼泣风升级界面 + 右上角瞬态魂石 HUD**：废弃共鸣并彻底抵消原版传奇加成，实装 12 阶本体/幻影剑红魂成长、4 招幻影剑技红魂解锁、8 把对称急袭剑、粉碎者紫魂三档 DT 扩容（默认耐玩 80 颗）、ESC 暂停菜单入口与 DMC5 原版魂石图标 HUD（见 [20261206-yamato-progression-and-orb-ui-spec.md](../research/20261206-yamato-progression-and-orb-ui-spec.md)） | **设计已定稿落档，待开工指令** |
 | **二期（规划 `v0.3.0`）** | **次元斩·绝（Judgement Cut End, JCE）**：满 10 格紫色 DT 消耗释放全屏时空冻结、残影瞬移收刀碎屏大招（不做 SDT 真魔人槽与专注度槽） | 待启动 |
 | **三期（规划 `v0.4.0`）** | **DMC5 连击评价系统（Style Rank D → SSS）**：实时招式多样性与无伤连段徽章，并注入 `g_cfg.styleRankMul` 动态放大 DT 回复效率 | 待启动 |
 
@@ -73,6 +74,7 @@
 - **逆向与帧数据规格书**：
   - [20261201-dmc5-yamato-and-dl1-hooks-spec.md](../research/20261201-dmc5-yamato-and-dl1-hooks-spec.md)、[20261201-dl1-fx-dx11-signatures.md](../research/20261201-dl1-fx-dx11-signatures.md)
   - [20261204-dmc5-yamato-complete-framedata.md](../research/20261204-dmc5-yamato-complete-framedata.md)、[20261204-dmc5-jc-jce-live-capture-spec.md](../research/20261204-dmc5-jc-jce-live-capture-spec.md)
+  - [20261206-yamato-progression-and-orb-ui-spec.md](../research/20261206-yamato-progression-and-orb-ui-spec.md)（12 阶红/紫魔魂石独立成长、8 把急袭剑、ESC 升级界面与右上角瞬态魂石 HUD 定稿）
 - **资产与脚本工具链**：
   - [build_yamato_msh.py](../tools/msh/build_yamato_msh.py)、[build_shrine_assets.py](../tools/msh/build_shrine_assets.py)、[build_yamato_textures.py](../tools/tex/build_yamato_textures.py)、[build_yamato_icon.py](../tools/ui/build_yamato_icon.py)
   - [extract_vfx_assets.py](../tools/dmc5_extract/extract_vfx_assets.py)、[build_yamato_audio.py](../tools/scripts/build_yamato_audio.py)、[build_yamato_fx.py](../tools/fx/build_yamato_fx.py)、[build_yamato_anims.py](../tools/scripts/build_yamato_anims.py)、[build_coexist_pak.py](../tools/scripts/build_coexist_pak.py)

@@ -74,24 +74,41 @@ VFX_TEXTURES: List[Tuple[str, str]] = [
     ("electrical_0001", "VFX/Texture/TEX_Electrical/tex_capcom_electrical_00_0001_ALPG.tex.11"),
     # Lock-on Enemy_HP_Target_V2 procedural ring noise (UI/Mesh/ui1008/Enemy_HP_Target.mdf2 -> _Texture2D_1)
     ("lockon_noise_alp", "UI/MasterMaterial/tex/Noise_ALP.tex.11"),
+    # Phase 3 Progression & Authentic DMC5 Vergil DT Gauge + Red/Purple Orb GUI Icons
+    # (verified from UI/GUI/ui1000/gui/ui1027.gui.270020 & UI/GUI/ui2000/tex/ui_2020_00.uvs.7)
+    ("ui_2020_06_iam",    "UI/GUI/ui2000/tex/ui_2020_06_IAM.tex.11"),
+    ("dt_gauge_out_atos", "UI/Mesh/ui1011/tex/DT_GaugeOut_ATOS.tex.11"),
+    ("dt_gauge_out_nrmr", "UI/Mesh/ui1011/tex/DT_GaugeOut_NRMR.tex.11"),
+    ("dt_gauge_in_alp",   "UI/Mesh/ui1011/tex/DT_Gauge_ALP.tex.11"),
+    ("dt_noise_iam",      "UI/Mesh/ui1011/tex/DTNoise_IAM.tex.11"),
+    ("dt_atos_fx",        "UI/MasterMaterial/tex/DT_ATOS.tex.11"),
+    ("ui0007_iam",        "UI/GUI/ui0000/tex/ui0007_IAM.tex.11"),
 ]
 
 # GPU bundle slots packed into dist/yamato_vfx_gpu.bin ("YFX1")
 # Order is fixed contract with yamato_renderer.cpp enum VfxTexSlot:
-#   0: crystal_0001 (512x128)      - 8x2 razor crystal shard needles (RGB specular + A mask)
-#   1: smoke_0002 (256x256)        - 8x8 swirling void-rift smoke flipbook (A mask)
-#   2: pl0300_fractal (256x256)    - Boss Vergil dual-channel fractal turbulence (RG noise, A band)
-#   3: vector_dist_radial (256x256)- Capcom radial spatial distortion vector field (RG dir, A torus mask)
-#   4: light_ring_0009 (256x256)   - Capcom razor-sharp tapered 270-deg slash ring (A mask)
-#   5: light_lens_0042 (256x256)   - Capcom swept curved multi-streak slash crescent (A mask)
-#   6: light_lens_0025 (256x256)   - Capcom dual-arc rainbow prism dispersion halo (RGB + A)
-#   7: light_glint_0005 (256x256)  - Capcom radial starburst flare (A mask)
-#   8: light_lens_0002 (256x256)   - Capcom 360-deg radial rainbow diffraction comb ring (RGB + A)
-#   9: crystal_0000 (512x256)      - 8x4 faceted crystal/glass confetti chips (RGB specular + A mask)
-#  10: glass_0000 (512x512)        - Capcom radial & spiderweb glass fracture crack map (RGB + A)
-#  11: electrical_0001 (1024x1024) - 8x8 crackling Vergil cyan lightning arc flipbook (RGB + A)
-#  12: glass_debris_alb (128x128)  - Capcom 3D glass shard surface albedo texture (RGBA)
-#  13: lockon_noise_alp (256x256)  - Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
+#   0: crystal_0001 (512x128)        - 8x2 razor crystal shard needles (RGB specular + A mask)
+#   1: smoke_0002 (256x256)          - 8x8 swirling void-rift smoke flipbook (A mask)
+#   2: pl0300_fractal (256x256)      - Boss Vergil dual-channel fractal turbulence (RG noise, A band)
+#   3: vector_dist_radial (256x256)  - Capcom radial spatial distortion vector field (RG dir, A torus mask)
+#   4: light_ring_0009 (256x256)     - Capcom razor-sharp tapered 270-deg slash ring (A mask)
+#   5: light_lens_0042 (256x256)     - Capcom swept curved multi-streak slash crescent (A mask)
+#   6: light_lens_0025 (256x256)     - Capcom dual-arc rainbow prism dispersion halo (RGB + A)
+#   7: light_glint_0005 (256x256)    - Capcom radial starburst flare (A mask)
+#   8: light_lens_0002 (256x256)     - Capcom 360-deg radial rainbow diffraction comb ring (RGB + A)
+#   9: crystal_0000 (512x256)        - 8x4 faceted crystal/glass confetti chips (RGB specular + A mask)
+#  10: glass_0000 (512x512)          - Capcom radial & spiderweb glass fracture crack map (RGB + A)
+#  11: electrical_0001 (1024x1024)   - 8x8 crackling Vergil cyan lightning arc flipbook (RGB + A)
+#  12: glass_debris_alb (128x128)    - Capcom 3D glass shard surface albedo texture (RGBA)
+#  13: lockon_noise_alp (256x256)    - Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
+#  14: ui_red_orb (128x128)          - Capcom DMC5 Red Orb GUI icon (Premultiplied RGBA, ui_2020_06_IAM pat[68])
+#  15: ui_purple_orb (128x128)       - Capcom DMC5 Purple Orb GUI icon (Premultiplied RGBA, ui_2020_06_IAM pat[70])
+#  16: dt_frame_atos_256 (256x256)   - Capcom DT_GaugeOut_ATOS 1:1 center crop [128..384] (R=frame cut, GB=cloud, A=bevel SDF)
+#  17: dt_frame_nrmr_128 (128x128)   - Capcom DT_GaugeOut_NRMR 1:1 center crop [64..192] (RG=3D bevel normal, A=crystal roughness)
+#  18: dt_fill_mask_256 (256x256)    - Capcom DT_Gauge_ALP 1:1 center crop [128..384] (Premul RGBA solid 50-deg fill mask)
+#  19: dt_plasma_noise_128 (128x128) - Capcom DTNoise_IAM native 128x128 seamless scrolling DT plasma turbulence
+#  20: dt_edge_wisps_256 (256x256)   - Capcom DT_ATOS 256x256 (R=rail glow band, GBA=3-layer scrolling flame wisps)
+#  21: dt_rune_glow_128 (128x128)    - Capcom ui0007_IAM pat[4] 120x120 centered in 128x128 (Premul RGBA full/Noto rune bloom)
 GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("crystal_0001", (512, 128)),
     ("smoke_0002", (256, 256)),
@@ -107,7 +124,131 @@ GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("electrical_0001", (1024, 1024)),
     ("glass_debris_alb", (128, 128)),
     ("lockon_noise_alp", (256, 256)),
+    ("ui_red_orb", (128, 128)),
+    ("ui_purple_orb", (128, 128)),
+    ("dt_frame_atos_256", (256, 256)),
+    ("dt_frame_nrmr_128", (128, 128)),
+    ("dt_fill_mask_256", (256, 256)),
+    ("dt_plasma_noise_128", (128, 128)),
+    ("dt_edge_wisps_256", (256, 256)),
+    ("dt_rune_glow_128", (128, 128)),
 ]
+
+
+def build_ui_derived_textures(tex_dir: Path) -> Dict[str, Any]:
+    """
+    Slice and package authentic DMC5 UI textures (slots 14..21) from lossless Blender-decoded
+    Capcom source PNGs in `tex_dir`, enforcing clean Premultiplied RGBA (`R,G,B <= A`) on
+    color/sprite slots and 1:1 native texel precision on centered DT gauge crops.
+    """
+    derived_meta: Dict[str, Any] = {}
+
+    def _clamp_premul(arr: np.ndarray) -> Tuple[np.ndarray, int]:
+        out = arr.copy()
+        a = out[:, :, 3:4]
+        clamped_mask = out[:, :, :3] > a
+        clamped_cnt = int(clamped_mask.sum())
+        out[:, :, :3] = np.minimum(out[:, :, :3], a)
+        return out, clamped_cnt
+
+    # 1. Slot 14 & 15: Red Orb (pat[68]) & Purple Orb (pat[70]) from ui_2020_06_IAM.png (512x512, already premultiplied)
+    orbs_arr = np.array(Image.open(tex_dir / "ui_2020_06_iam.png").convert("RGBA"))
+    assert orbs_arr.shape == (512, 512, 4), f"Unexpected ui_2020_06_iam shape: {orbs_arr.shape}"
+    for slug, (x0, y0, x1, y1), pat_id in [
+        ("ui_red_orb", (0, 0, 128, 128), 68),
+        ("ui_purple_orb", (256, 0, 384, 128), 70),
+    ]:
+        tile, clamped = _clamp_premul(orbs_arr[y0:y1, x0:x1])
+        Image.fromarray(tile, mode="RGBA").save(tex_dir / f"{slug}.png")
+        ys, xs = np.where(tile[:, :, 3] > 4)
+        derived_meta[slug] = {
+            "source": "UI/GUI/ui2000/tex/ui_2020_06_IAM.tex.11",
+            "uvs": f"UI/GUI/ui2000/tex/ui_2020_00.uvs.7 pat[{pat_id}]",
+            "crop_px": [x0, y0, x1, y1],
+            "size": [128, 128],
+            "format": "premultiplied_rgba8",
+            "premul_clamped_channels": clamped,
+            "tight_bbox_px": [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1],
+        }
+
+    # 2. Slot 16: dt_frame_atos_256 (1:1 lossless center crop [128..384, 128..384] of 512x512 DT_GaugeOut_ATOS)
+    atos_arr = np.array(Image.open(tex_dir / "dt_gauge_out_atos.png").convert("RGBA"))
+    assert atos_arr.shape == (512, 512, 4)
+    atos_crop = atos_arr[128:384, 128:384].copy()
+    Image.fromarray(atos_crop, mode="RGBA").save(tex_dir / "dt_frame_atos_256.png")
+    derived_meta["dt_frame_atos_256"] = {
+        "source": "UI/Mesh/ui1011/tex/DT_GaugeOut_ATOS.tex.11",
+        "crop_px": [128, 128, 384, 384],
+        "size": [256, 256],
+        "format": "linear_rgba8_atos",
+        "channels": {"R": "frame_cutout_mask", "G": "crystal_cloud_fine", "B": "crystal_cloud_med", "A": "bevel_sdf_soft"},
+    }
+
+    # 3. Slot 17: dt_frame_nrmr_128 (1:1 lossless center crop [64..192, 64..192] of 256x256 DT_GaugeOut_NRMR)
+    nrmr_arr = np.array(Image.open(tex_dir / "dt_gauge_out_nrmr.png").convert("RGBA"))
+    assert nrmr_arr.shape == (256, 256, 4)
+    nrmr_crop = nrmr_arr[64:192, 64:192].copy()
+    Image.fromarray(nrmr_crop, mode="RGBA").save(tex_dir / "dt_frame_nrmr_128.png")
+    derived_meta["dt_frame_nrmr_128"] = {
+        "source": "UI/Mesh/ui1011/tex/DT_GaugeOut_NRMR.tex.11",
+        "crop_px": [64, 64, 192, 192],
+        "size": [128, 128],
+        "format": "linear_rgba8_nrmr",
+        "channels": {"RG": "tangent_bevel_normal_xy", "B": "normal_z", "A": "crystal_roughness"},
+    }
+
+    # 4. Slot 18: dt_fill_mask_256 (1:1 lossless center crop [128..384, 128..384] of 512x512 DT_Gauge_ALP -> Premul RGBA)
+    fill_arr = np.array(Image.open(tex_dir / "dt_gauge_in_alp.png").convert("RGBA"))
+    assert fill_arr.shape == (512, 512, 4)
+    fm = fill_arr[128:384, 128:384, 0]
+    fill_premul = np.stack([fm, fm, fm, fm], axis=-1)
+    Image.fromarray(fill_premul, mode="RGBA").save(tex_dir / "dt_fill_mask_256.png")
+    derived_meta["dt_fill_mask_256"] = {
+        "source": "UI/Mesh/ui1011/tex/DT_Gauge_ALP.tex.11",
+        "crop_px": [128, 128, 384, 384],
+        "size": [256, 256],
+        "format": "premultiplied_rgba8_mask",
+        "channels": {"RGBA": "solid_50deg_inner_fill_mask"},
+    }
+
+    # 5. Slot 19: dt_plasma_noise_128 (native 1:1 128x128 DTNoise_IAM)
+    noise_im = Image.open(tex_dir / "dt_noise_iam.png").convert("RGBA")
+    assert noise_im.size == (128, 128)
+    noise_im.save(tex_dir / "dt_plasma_noise_128.png")
+    derived_meta["dt_plasma_noise_128"] = {
+        "source": "UI/Mesh/ui1011/tex/DTNoise_IAM.tex.11",
+        "size": [128, 128],
+        "format": "tileable_rgba8_noise",
+    }
+
+    # 6. Slot 20: dt_edge_wisps_256 (512x512 -> 256x256 Lanczos DT_ATOS)
+    fx_im = Image.open(tex_dir / "dt_atos_fx.png").convert("RGBA").resize((256, 256), Image.LANCZOS)
+    fx_im.save(tex_dir / "dt_edge_wisps_256.png")
+    derived_meta["dt_edge_wisps_256"] = {
+        "source": "UI/MasterMaterial/tex/DT_ATOS.tex.11",
+        "size": [256, 256],
+        "format": "linear_rgba8_fx",
+        "channels": {"R": "horizontal_glow_band", "GBA": "scrolling_flame_wisps_3layer"},
+    }
+
+    # 7. Slot 21: dt_rune_glow_128 (ui0007_IAM pat[4] 120x120 centered +4,+4 in 128x128 Premultiplied RGBA)
+    u7_arr = np.array(Image.open(tex_dir / "ui0007_iam.png").convert("RGBA"))
+    assert u7_arr.shape == (256, 512, 4)
+    pat4, clamped_g = _clamp_premul(u7_arr[0:120, 220:340])
+    glow_128 = np.zeros((128, 128, 4), dtype=np.uint8)
+    glow_128[4:124, 4:124] = pat4
+    Image.fromarray(glow_128, mode="RGBA").save(tex_dir / "dt_rune_glow_128.png")
+    derived_meta["dt_rune_glow_128"] = {
+        "source": "UI/GUI/ui0000/tex/ui0007_IAM.tex.11",
+        "uvs": "UI/GUI/ui0000/tex/ui0007.uvs.7 pat[4]",
+        "crop_px": [220, 0, 340, 120],
+        "padded_offset_px": [4, 4],
+        "size": [128, 128],
+        "format": "premultiplied_rgba8",
+        "premul_clamped_channels": clamped_g,
+    }
+
+    return derived_meta
 
 
 def decode_tex11_r16g16b16a16f(tex_bytes: bytes, out_png: Path) -> Dict[str, Any]:
@@ -386,6 +527,7 @@ def pack_scabbard_ysc1(assets_dir: Path, out_bin: Path, radial_expand: float = 1
 def main() -> int:
     pack_only = "--pack-only" in sys.argv
     scabbard_only = "--scabbard-only" in sys.argv
+    vfx_only = "--vfx-only" in sys.argv
     raw_dir = OUT_ROOT / "raw"
     dds_dir = OUT_ROOT / "dds"
     tex_dir = OUT_ROOT / "textures"
@@ -402,14 +544,16 @@ def main() -> int:
         return 0
 
     if pack_only:
+        ui_derived = build_ui_derived_textures(tex_dir)
         pack_rep = pack_yfx1_bundle(tex_dir, mesh_dir, DIST_BIN)
         mf_path = OUT_ROOT / "vfx_manifest.json"
         if mf_path.exists():
             mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf["ui_derived_textures"] = ui_derived
             mf["gpu_bundle"] = pack_rep
             mf_path.write_text(json.dumps(mf, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[OK] Repacked {pack_rep['path']} ({pack_rep['bytes']:,} bytes, SHA256={pack_rep['sha256']})")
-        if (DMC5_ASSETS_DIR / "meshes" / "wp08_000_yamato_scabbard.npz").is_file():
+        if not vfx_only and (DMC5_ASSETS_DIR / "meshes" / "wp08_000_yamato_scabbard.npz").is_file():
             s_rep = pack_scabbard_ysc1(DMC5_ASSETS_DIR, DIST_SCABBARD_BIN)
             print(
                 f"[OK] Packed {s_rep['path']} ({s_rep['bytes']:,} bytes, {s_rep['verts']}v/{s_rep['indices']//3}t, "
@@ -486,18 +630,20 @@ def main() -> int:
     for m in brep["meshes_verified"]:
         assert m["nan_vertices"] == 0 and m["nan_normals"] == 0, f"NaN in mesh {m['name']}"
 
-    print(f"\n[4/4] Packing DX11 GPU runtime bundle -> {DIST_BIN} ...")
+    print(f"\n[4/4] Building derived DMC5 UI textures & packing DX11 GPU runtime bundle -> {DIST_BIN} ...")
+    ui_derived = build_ui_derived_textures(tex_dir)
     pack_rep = pack_yfx1_bundle(tex_dir, mesh_dir, DIST_BIN)
     manifest = {
         "source_game": DEFAULT_DMC5_DIR,
         "meshes": mesh_meta,
         "textures": tex_meta,
+        "ui_derived_textures": ui_derived,
         "blender_report": brep,
         "gpu_bundle": pack_rep,
     }
     (OUT_ROOT / "vfx_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"[OK] Packed {pack_rep['path']} ({pack_rep['bytes']:,} bytes, SHA256={pack_rep['sha256']})")
-    if (DMC5_ASSETS_DIR / "meshes" / "wp08_000_yamato_scabbard.npz").is_file():
+    if not vfx_only and (DMC5_ASSETS_DIR / "meshes" / "wp08_000_yamato_scabbard.npz").is_file():
         s_rep = pack_scabbard_ysc1(DMC5_ASSETS_DIR, DIST_SCABBARD_BIN)
         print(
             f"[OK] Packed {s_rep['path']} ({s_rep['bytes']:,} bytes, {s_rep['verts']}v/{s_rep['indices']//3}t, "

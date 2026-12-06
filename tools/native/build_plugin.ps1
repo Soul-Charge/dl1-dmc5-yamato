@@ -8,9 +8,13 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outDll) | Out-Nul
 $srcs = @(
     (Join-Path $here "dllmain.cpp"),
     (Join-Path $here "config.cpp"),
+    (Join-Path $here "yamato_progression.cpp"),
     (Join-Path $here "yamato_combat.cpp"),
+    (Join-Path $here "yamato_hud_dmc5.cpp"),
+    (Join-Path $here "yamato_upgrade_ui.cpp"),
     (Join-Path $here "yamato_renderer.cpp"),
     (Join-Path $here "yamato_shrine.cpp"),
+    (Join-Path $here "yamato_scabbard.cpp"),
     (Join-Path $here "msacm32.def")
 )
 

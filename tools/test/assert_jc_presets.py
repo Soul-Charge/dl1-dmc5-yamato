@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only automated verifier for DL1 x DMC5 Yamato JC/JJC input preset runs.
+"""Read-only automated verifier for DL1 x DMC5 Yamato streamlined Iaido & JC/JJC preset runs.
 
 Slices `dmc5_yamato.log` by each preset run's `[start_wall_time .. end_wall_time + tail_buffer]`
-(clamped before the next run's start so adjacent presets never bleed into each other),
-parses the structured Part 3.7 log contract lines, asserts all 14 `expected` contracts
-from `jc_feel_presets.json`, and prints a PASS/FAIL table plus exact failure diagnostics.
+(clamped before the next run's start so adjacent presets never bleed into each other), or by
+in-process `PresetStart:` / `PresetEnd:` markers, parses the structured combat log lines,
+asserts all `expected` contracts from `jc_feel_presets.json` (plus global guards against
+removed ComboA_2/3 / UpperSlash / VoidSlash / AerialRave / AerialCleave moves and any
+aerial hover/lift impulses), and prints a PASS/FAIL table plus exact failure diagnostics.
 
 Compatibility: Python 3.8+ (zero third-party dependencies, strictly read-only).
 """
@@ -16,7 +18,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Log line regexes (matched 1:1 to tools/native/yamato_combat.cpp)
@@ -42,8 +44,11 @@ RE_JC_FIRE = re.compile(
     r"^JC_Fire:\s+kind=(\S+)\s+onGnd=(\d+)\s+chain=(\d+)\s+drawAt=\+?([\-0-9.]+)ms\s+"
     r"shellAt=\+?([\-0-9.]+)ms\s+pulses=(\d+)"
 )
-RE_AERIAL_MOVE = re.compile(
-    r"^Yamato move:\s+AerialRave_(\d+)\s+\(.*lifts=(\d+)/(\d+)\)"
+RE_MOVE_DETAIL = re.compile(r"^Yamato move:\s+(\S+)(.*)$")
+RE_KV_SLOT = re.compile(r"\bslot=(\d+)")
+RE_AERIAL_LIFT_HINT = re.compile(
+    r"(\blifts=\d+/\d+|AerialRave_\d+|AerialCleave|UpperSlash\s+hold-to-follow|air[_\s-]?hover|air[_\s-]?lift)",
+    re.IGNORECASE,
 )
 RE_NOTO = re.compile(
     r"^Noto sheath click \((SHORT|FULL)\):\s+\+?([\-0-9.]+)\s+DT\s+->\s+([\-0-9.]+)/([\-0-9.]+)"
@@ -56,6 +61,18 @@ RE_KV_ELAPSED = re.compile(r"\belapsedMs=([0-9.]+)")
 RE_CRASH_HINT = re.compile(
     r"\b(SEH|EXCEPTION|ACCESS_VIOLATION|CRASH|FATAL)\b", re.IGNORECASE
 )
+
+# Streamlined spec hard guard: these legacy LMB moves must NEVER appear.
+REMOVED_LEGACY_MOVES: Set[str] = {
+    "ComboA_1",
+    "ComboA_2",
+    "ComboA_3",
+    "UpperSlash",
+    "VoidSlash",
+    "AerialRave_1",
+    "AerialRave_2",
+    "AerialCleave",
+}
 
 MS_PER_DAY = 86400 * 1000
 
@@ -246,7 +263,8 @@ def parse_sliced_events(sliced: List[Dict[str, Any]]) -> Dict[str, Any]:
     jump_precharges: List[Dict[str, Any]] = []
     releases: List[Dict[str, Any]] = []
     jc_fires: List[Dict[str, Any]] = []
-    aerial_moves: List[Dict[str, Any]] = []
+    move_details: List[Dict[str, Any]] = []
+    aerial_lift_lines: List[str] = []
     notos: List[Dict[str, Any]] = []
     crash_lines: List[str] = []
 
@@ -257,6 +275,9 @@ def parse_sliced_events(sliced: List[Dict[str, Any]]) -> Dict[str, Any]:
 
         if RE_CRASH_HINT.search(body):
             crash_lines.append(ent["raw"])
+
+        if RE_AERIAL_LIFT_HINT.search(body):
+            aerial_lift_lines.append(ent["raw"])
 
         m = RE_ATTACK.match(body)
         if m:
@@ -331,15 +352,18 @@ def parse_sliced_events(sliced: List[Dict[str, Any]]) -> Dict[str, Any]:
             )
             continue
 
-        m = RE_AERIAL_MOVE.match(body)
+        m = RE_MOVE_DETAIL.match(body)
         if m:
-            aerial_moves.append(
+            mv_name = m.group(1)
+            rest = m.group(2)
+            slot_m = RE_KV_SLOT.search(rest)
+            move_details.append(
                 {
                     "line_no": ln,
                     "wall_time": wt,
-                    "step": int(m.group(1)),
-                    "lifts_used": int(m.group(2)),
-                    "lifts_max": int(m.group(3)),
+                    "move": mv_name,
+                    "slot": int(slot_m.group(1)) if slot_m else None,
+                    "raw": body,
                 }
             )
             continue
@@ -364,7 +388,8 @@ def parse_sliced_events(sliced: List[Dict[str, Any]]) -> Dict[str, Any]:
         "jump_precharges": jump_precharges,
         "releases": releases,
         "jc_fires": jc_fires,
-        "aerial_moves": aerial_moves,
+        "move_details": move_details,
+        "aerial_lift_lines": aerial_lift_lines,
         "notos": notos,
         "crash_lines": crash_lines,
     }
@@ -406,7 +431,21 @@ def assert_single_run(
     if parsed["crash_lines"]:
         failures.append(f"crash/SEH indicator in log ({len(parsed['crash_lines'])} line(s))")
 
-    # 2. Expected contract assertions
+    # 2. Global streamlined combat invariants (no removed legacy moves ever)
+    actual_moves = [a["move"] for a in parsed["attacks"]]
+    actual_on_gnd = [a["on_gnd"] for a in parsed["attacks"]]
+    actual_release_moves = [r["move"] for r in parsed["releases"]]
+    actual_detail_moves = [d["move"] for d in parsed["move_details"]]
+    actual_verdicts = [r["verdict"] for r in parsed["releases"]]
+    actual_fires = parsed["jc_fires"]
+
+    leaked_legacy = sorted(
+        {m for m in (actual_moves + actual_release_moves + actual_detail_moves) if m in REMOVED_LEGACY_MOVES}
+    )
+    if leaked_legacy:
+        failures.append(f"removed legacy move(s) observed in log: {leaked_legacy}")
+
+    # 3. Expected contract assertions
     expected: Dict[str, Any] = {}
     if isinstance(preset_def, dict) and isinstance(preset_def.get("expected"), dict):
         expected = preset_def["expected"]
@@ -415,14 +454,21 @@ def assert_single_run(
     else:
         failures.append(f"no 'expected' contract found for preset {preset_name!r}")
 
-    actual_moves = [a["move"] for a in parsed["attacks"]]
-    actual_verdicts = [r["verdict"] for r in parsed["releases"]]
-    actual_fires = parsed["jc_fires"]
-
     if "moves" in expected:
         exp_moves = list(expected["moves"])
         if actual_moves != exp_moves:
             failures.append(f"moves mismatch: expected={exp_moves}, actual={actual_moves}")
+
+    if "attack_on_gnd" in expected:
+        exp_gnd = [int(x) for x in expected["attack_on_gnd"]]
+        if actual_on_gnd != exp_gnd:
+            failures.append(f"attack onGnd mismatch: expected={exp_gnd}, actual={actual_on_gnd}")
+
+    if "forbidden_moves" in expected:
+        forb = set(expected["forbidden_moves"])
+        hit_forb = sorted({m for m in (actual_moves + actual_detail_moves) if m in forb})
+        if hit_forb:
+            failures.append(f"forbidden move(s) observed: {hit_forb}")
 
     if "buffered_transitions" in expected:
         exp_buf = list(expected["buffered_transitions"])
@@ -459,7 +505,13 @@ def assert_single_run(
             )
         else:
             for idx, (exp_f, act_f) in enumerate(zip(exp_fire_specs, actual_fires)):
-                for key in ("kind", "chain", "pulses"):
+                if "kind_one_of" in exp_f:
+                    allowed = list(exp_f["kind_one_of"])
+                    if act_f.get("kind") not in allowed:
+                        failures.append(
+                            f"JC_Fire[{idx}].kind mismatch: expected one of {allowed!r}, actual={act_f.get('kind')!r}"
+                        )
+                for key in ("kind", "on_gnd", "chain", "pulses"):
                     if key in exp_f and act_f.get(key) != exp_f[key]:
                         failures.append(
                             f"JC_Fire[{idx}].{key} mismatch: expected={exp_f[key]!r}, actual={act_f.get(key)!r}"
@@ -476,21 +528,22 @@ def assert_single_run(
         if not parsed["notos"]:
             failures.append("expected Noto sheath click log, but none observed in slice")
 
-    if expected.get("aerial_rave_skipped"):
-        air_attacks = [a["move"] for a in parsed["attacks"] if a["move"].startswith("AerialRave")]
-        if air_attacks:
-            failures.append(
-                f"expected AerialRave skipped during Jump_Startup pre-charge, but observed {air_attacks}"
-            )
+    if expected.get("jump_precharge_expected"):
+        if not parsed["jump_precharges"]:
+            failures.append("expected YamatoInput: JUMP_PRECHARGE log, but none observed in slice")
 
-    if "aerial_lift_capped_at" in expected:
-        cap = int(expected["aerial_lift_capped_at"])
-        if not parsed["aerial_moves"]:
-            failures.append("expected AerialRave lifts log lines, but none observed")
-        else:
-            max_used = max(m["lifts_used"] for m in parsed["aerial_moves"])
-            if max_used > cap:
-                failures.append(f"aerial lifts exceeded cap: max_used={max_used} > cap={cap}")
+    if expected.get("no_aerial_hover_or_lift") and parsed["aerial_lift_lines"]:
+        failures.append(
+            f"unexpected aerial hover/lift log line(s) observed ({len(parsed['aerial_lift_lines'])} line(s))"
+        )
+
+    if "expected_wmc_slot" in expected:
+        exp_slot = int(expected["expected_wmc_slot"])
+        observed_slots = [d["slot"] for d in parsed["move_details"] if d["slot"] is not None]
+        if not observed_slots:
+            failures.append(f"expected WMC slot={exp_slot}, but no 'Yamato move: ... slot=N' line observed")
+        elif any(s != exp_slot for s in observed_slots):
+            failures.append(f"WMC slot mismatch: expected={exp_slot}, actual={observed_slots}")
 
     if "post_max_attack_move" in expected:
         exp_mv = str(expected["post_max_attack_move"])
@@ -516,6 +569,11 @@ def assert_single_run(
                         f"post_max_attack buffered mismatch: expected={exp_buf_flag}, actual={first_post['buffered']}"
                     )
 
+    move_slots_by_name: Dict[str, List[int]] = {}
+    for det in parsed["move_details"]:
+        if det["slot"] is not None:
+            move_slots_by_name.setdefault(det["move"], []).append(det["slot"])
+
     return {
         "preset": preset_name,
         "mode": mode,
@@ -527,6 +585,7 @@ def assert_single_run(
         "log_lines_in_slice": len(sliced),
         "observed": {
             "moves": actual_moves,
+            "attack_on_gnd": actual_on_gnd,
             "buffered_moves": [a["move"] for a in parsed["attacks"] if a["buffered"] == 1],
             "ignored_startup_count": len(parsed["ignored_startups"]),
             "jump_precharge_count": len(parsed["jump_precharges"]),
@@ -534,6 +593,7 @@ def assert_single_run(
             "jc_fires": [
                 {
                     "kind": f["kind"],
+                    "on_gnd": f["on_gnd"],
                     "chain": f["chain"],
                     "draw_ms": f["draw_ms"],
                     "shell_ms": f["shell_ms"],
@@ -541,12 +601,35 @@ def assert_single_run(
                 }
                 for f in actual_fires
             ],
+            "move_slots": move_slots_by_name,
             "noto_count": len(parsed["notos"]),
-            "max_aerial_lifts": max((m["lifts_used"] for m in parsed["aerial_moves"]), default=0),
+            "aerial_lift_line_count": len(parsed["aerial_lift_lines"]),
         },
         "failures": failures,
         "sliced_log": [e["raw"] for e in sliced],
+        "_expects_shared_rapid_slot": bool(expected.get("rapid_slash_shares_iai_slot", False)),
     }
+
+
+def apply_suite_cross_checks(results: List[Dict[str, Any]]) -> None:
+    """Enforce cross-preset invariants such as RapidSlash reusing the exact IaiSlash 1P WMC slot."""
+    iai_slots: Set[int] = set()
+    rapid_slots: Set[int] = set()
+    for r in results:
+        ms = r["observed"].get("move_slots", {})
+        iai_slots.update(ms.get("IaiSlash", []))
+        rapid_slots.update(ms.get("RapidSlash", []))
+
+    for r in results:
+        expects_shared = bool(r.pop("_expects_shared_rapid_slot", False))
+        if not expects_shared:
+            continue
+        r_rapid = set(r["observed"].get("move_slots", {}).get("RapidSlash", []))
+        if r_rapid and iai_slots and r_rapid != iai_slots:
+            r["failures"].append(
+                f"RapidSlash WMC slot(s) {sorted(r_rapid)} != IaiSlash WMC slot(s) {sorted(iai_slots)}"
+            )
+            r["status"] = "FAIL"
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +640,7 @@ def assert_single_run(
 def print_report(results: List[Dict[str, Any]], missing_presets: List[str], mode: str) -> None:
     passed = sum(1 for r in results if r["status"] == "PASS")
     total = len(results)
-    print(f"=== JC Feel Preset Verification Summary [{mode}]: {passed}/{total} PASS (missing={len(missing_presets)}) ===")
+    print(f"=== Yamato Streamlined Preset Verification Summary [{mode}]: {passed}/{total} PASS (missing={len(missing_presets)}) ===")
     metric_hdr = "Drift" if mode == "walltime" else "Elapsed"
     hdr = f"{'Preset':<36} | {'Status':<4} | {metric_hdr:>9} | {'JC':>2} | {'Verdicts / Observed'}"
     print(hdr)
@@ -571,7 +654,7 @@ def print_report(results: List[Dict[str, Any]], missing_presets: List[str], mode
         else:
             metric = f"{'N/A':>9}"
         summary_str = (
-            f"verdicts={obs['verdicts']} moves={obs['moves']} ign={obs['ignored_startup_count']}"
+            f"verdicts={obs['verdicts']} moves={obs['moves']} gnd={obs['attack_on_gnd']} ign={obs['ignored_startup_count']}"
         )
         print(
             f"{r['preset']:<36} | {r['status']:<4} | {metric} | "
@@ -608,7 +691,7 @@ def print_report(results: List[Dict[str, Any]], missing_presets: List[str], mode
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Read-only automated verifier for Yamato JC feel presets against dmc5_yamato.log."
+        description="Read-only automated verifier for Yamato streamlined Iaido & JC presets against dmc5_yamato.log."
     )
     p.add_argument(
         "--mode",
@@ -734,6 +817,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res["status"] = "FAIL"
                 res["failures"].append("missing start_wall_time or end_wall_time in playback JSON")
             results.append(res)
+
+    apply_suite_cross_checks(results)
 
     seen = {r["preset"] for r in results}
     missing = [k for k in presets_map.keys() if k not in seen]

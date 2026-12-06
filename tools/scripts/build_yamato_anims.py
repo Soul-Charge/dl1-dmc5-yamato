@@ -2,14 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 build_yamato_anims.py -- Clone Stick2Close -> DMCYamato in common_anims_PC.rpack
-(anims_player & anims_player_man_all), configure both CH_LR (slot 11) and CH_RL (slot 10)
-as crisp lower-left-sheath Iai quick-draw tracks for seamless JJC ping-ponging, and
-attach 3D StandardDef katana slash arcs (dmc5_yamato_slash_{rl,lr,ud}_seq.fx) on r_handholder.
-
-100% Coexistence-Safe:
-  Can run on EITHER vanilla common_anims_PC.rpack OR an active common_anims_PC.rpack
-  that already contains MGRBlade / MGRMura tracks — strips any old dmcyamato tracks
-  (idempotent) while preserving all MGRR & vanilla tracks untouched!
+(anims_player & anims_player_man_all):
+  1. Lower-left Iaido scabbard idle (m_fpp_dmc5_yamato_idle.anm2, n_dyn=0, 3360B):
+     6-DOF FK/IK solved so right hand grips the hilt in lower-left viewport
+     (Tsuba dtrailend1 @ NDC (-0.460, -0.560)) and l_handholder == r_handholder (0.000mm diff).
+  2. Judgement Cut coaxial peek-draw (m_fpp_dmc5_yamato_jc_peek.anm2, n_dyn=0, 3360B):
+     Bound to CH_RL (slot 10) & CH_LR (slot 11) with ultra-crisp 0.030s blend (2.0f @30fps)
+     and 0.040s snap-back rest into idle — draws blade 9.5cm coaxially while scabbard stays static.
+  3. Unified single-stroke Iai quick-draw (LR slot 1: melee_attack_lr_empty) for IaiSlash &
+     RapidSlash with left-arm/l_handholder locked to lower-left scabbard hold + slash_lr FX,
+     plus jump_*/ja_*/exhausted_idle converged to lower-left idle (100% zero camera bone leak).
 """
 
 from __future__ import annotations
@@ -251,16 +253,16 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
         trim_or_set_track(
             lr_norm,
             anm="m_fpp_dmc5_yamato_dwattacks",
-            blend=0.050,
-            fps=35.0,
+            blend=0.042,
+            fps=36.0,
             start=106.5,
-            end=115.5,
+            end=115.0,
             events_override=[
-                (0, 0, lr_act, 0, 0) if lr_act >= 0 else (0, 543, -1, 0, 0),
-                (0, 543, -1, 0, 0),
-                (11, 548, -1, 0, 0),   # +2.2f = frame 108.7 center return slice
-                (14, 510, -1, 0, 0),
-                (24, 547, -1, 0, 0),
+                (0, 0, lr_act, 1, 0) if lr_act >= 0 else (0, 543, -1, 1, 0),
+                (0, 543, -1, 1, 0),
+                (11, 548, -1, 65535, 0),   # +2.2f = frame 108.7 crisp oblique Iai slice
+                (14, 510, -1, 65535, 0),
+                (23, 547, -1, 65535, 0),
             ],
         )
     trim_or_set_track(
@@ -292,51 +294,72 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
     for ex_sfx in ("melee_attack_exhaustedpunch", "melee_attack_exhaustedpunch_rest"):
         trim_or_set_track(by_name.get(f"fpp_dmcyamato_{ex_sfx}"), anm="m_fpp_dmc5_yamato_idle", blend=0.14, fps=24.0, start=0.0, end=8.0)
 
-    # 2) Route ALL empty/hit-recovery *_rest tracks & calm idle stances (stand/vigilent/vigilentleft) to
-    #    m_fpp_dmc5_yamato_idle [0.0..10.0] (low-iaido scabbard hold, n_dyn=0, zero camera bones).
-    #    Leave standnoise/movenoise/sprintnoise/exhausted_idle/confused/jump_*/ballance_* untouched as
-    #    vanilla _stick2close_ non-attack tracks so additive noise layers stay completely vanilla & calm.
-    rest_suffixes = (
-        "melee_attack_rl_empty_rest",
-        "melee_attack_lr_empty_rest",
-        "melee_attack_ch_rl_empty_rest",
-        "melee_attack_ch_lr_empty_rest",
-        "melee_attack_ud_empty_rest",
-        "melee_attack_ud_empty1_rest",
-        "melee_attack_rl_hit_middle_rest",
-        "melee_attack_lr_hit_middle_rest",
-        "melee_attack_ud_hit_middle_rest",
-        "melee_attack_ud_hit_middle1_rest",
+    # 2) Route ALL empty/hit-recovery *_rest tracks, calm idle stances (stand/vigilent/vigilentleft),
+    #    and full-body jump/exhausted non-attack overrides to m_fpp_dmc5_yamato_idle (lower-left scabbard
+    #    hold, n_dyn=0, zero camera bones). Keep additive noise layers (standnoise/movenoise/sprintnoise) untouched.
+    rest_configs = (
+        ("melee_attack_rl_empty_rest", 0.16, 24.0, 7.0),
+        ("melee_attack_lr_empty_rest", 0.14, 26.0, 7.0),     # rapid clean Noto return before 516.7ms JR glint
+        ("melee_attack_ch_rl_empty_rest", 0.040, 30.0, 6.0),  # instant 40ms snap-back sheath after JC peek
+        ("melee_attack_ch_lr_empty_rest", 0.040, 30.0, 6.0),  # instant 40ms snap-back sheath after JC peek
+        ("melee_attack_ud_empty_rest", 0.16, 24.0, 7.0),
+        ("melee_attack_ud_empty1_rest", 0.16, 24.0, 7.0),
+        ("melee_attack_rl_hit_middle_rest", 0.16, 24.0, 7.0),
+        ("melee_attack_lr_hit_middle_rest", 0.16, 24.0, 7.0),
+        ("melee_attack_ud_hit_middle_rest", 0.16, 24.0, 7.0),
+        ("melee_attack_ud_hit_middle1_rest", 0.16, 24.0, 7.0),
     )
-    for rsfx in rest_suffixes:
+    for rsfx, r_blend, r_fps, r_end in rest_configs:
         t_rst = by_name.get(f"fpp_dmcyamato_{rsfx}")
         if t_rst is not None:
-            clamped = clamp_rest_events(t_rst.events, 7.0)
+            clamped = clamp_rest_events(t_rst.events, r_end)
             ev_list = [struct.unpack_from("<HHiHH", clamped, j * EV_SIZE) for j in range(len(clamped) // EV_SIZE)]
+            max_ev_fx5 = int(round(r_end * 5.0))
             tight_evs = [
-                (min(e[0], 1) if e[1] == 609 else (min(e[0], 2) if e[1] == 612 else min(e[0], 35)), e[1], e[2], e[3], e[4])
+                (min(e[0], 1) if e[1] == 609 else (min(e[0], 2) if e[1] == 612 else min(e[0], max_ev_fx5)), e[1], e[2], e[3], e[4])
                 for e in ev_list
             ]
-            trim_or_set_track(t_rst, anm="m_fpp_dmc5_yamato_idle", blend=0.18, fps=22.0, start=0.0, end=7.0, events_override=tight_evs)
+            trim_or_set_track(t_rst, anm="m_fpp_dmc5_yamato_idle", blend=r_blend, fps=r_fps, start=0.0, end=r_end, events_override=tight_evs)
 
     for idle_sfx in ("stand", "vigilent", "vigilentleft"):
         trim_or_set_track(
             by_name.get(f"fpp_dmcyamato_{idle_sfx}"),
             anm="m_fpp_dmc5_yamato_idle",
-            blend=0.22,
+            blend=0.20,
             fps=30.0,
             start=0.0,
             end=10.0,
         )
 
-    # 3) Configure genuine alternating CH_RL (slot 10: [16.5..24.5]@34 RL) and CH_LR (slot 11: [107.0..115.0]@34 LR)
-    #    on camera-stripped m_fpp_dmc5_yamato_dwattacks; keep ch_*_begin/loop on low-iaido m_fpp_dmc5_yamato_idle.
+    # Converge jump_*, jump-attack ja_*, and exhausted_idle to lower-left idle (prevents snapping to two-handed
+    # baseball bat overhead/right-side hold in midair and eliminates m_fpp_baseball_lowstamina camera bone leak).
+    for non_atk_sfx, na_blend, na_fps, na_end in (
+        ("jump_begin", 0.12, 30.0, 10.0),
+        ("jump_begin_1", 0.12, 30.0, 10.0),
+        ("jump_loop", 0.16, 30.0, 10.0),
+        ("jump_loop_1", 0.16, 30.0, 10.0),
+        ("melee_attack_ja_begin", 0.08, 30.0, 8.0),
+        ("melee_attack_ja_empty", 0.08, 30.0, 8.0),
+        ("exhausted_idle", 0.22, 24.0, 10.0),
+    ):
+        trim_or_set_track(
+            by_name.get(f"fpp_dmcyamato_{non_atk_sfx}"),
+            anm="m_fpp_dmc5_yamato_idle",
+            blend=na_blend,
+            fps=na_fps,
+            start=0.0,
+            end=na_end,
+        )
+
+    # 3) Configure Judgement Cut coaxial peek-draw on CH_RL (slot 10) and CH_LR (slot 11):
+    #    m_fpp_dmc5_yamato_jc_peek (9.5cm blade peek out of static lower-left scabbard, zero camera bones),
+    #    ultra-short blend=0.030s, 2.0 frames @30fps, followed immediately by 0.040s ch_*_empty_rest into idle!
     iai_configured = 0
     for side in ("rl", "lr"):
         if trim_or_set_track(
             by_name.get(f"fpp_dmcyamato_melee_attack_ch_{side}_begin"),
             anm="m_fpp_dmc5_yamato_idle",
-            blend=0.12,
+            blend=0.10,
             fps=30.0,
             start=0.0,
             end=6.0,
@@ -346,7 +369,7 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
         if trim_or_set_track(
             by_name.get(f"fpp_dmcyamato_melee_attack_ch_{side}_loop"),
             anm="m_fpp_dmc5_yamato_idle",
-            blend=0.12,
+            blend=0.10,
             fps=30.0,
             start=0.0,
             end=10.0,
@@ -355,35 +378,31 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
             iai_configured += 1
 
         t_emp = by_name.get(f"fpp_dmcyamato_melee_attack_ch_{side}_empty")
-        is_rl = side == "rl"
-        src_track = rl_norm if is_rl else lr_norm
-        act_idx = rl_act if is_rl else lr_act
+        src_track = rl_norm if side == "rl" else lr_norm
         if t_emp is not None and src_track is not None:
             fe = list(src_track.fields)
             fe[0] = t_emp.fields[0]
             t_emp.fields = tuple(fe)
-            ch_evs = [
-                (1, 0, act_idx, 0, 0) if act_idx >= 0 else (1, 543, -1, 0, 0),
-                (1, 543, -1, 0, 0),
-                (10, 548, -1, 0, 0),   # +2.0f (~59ms) = burst-synced center slice
-                (12, 510, -1, 0, 0),
-                (22, 547, -1, 0, 0),
+            peek_evs = [
+                (0, 543, -1, 1, 0),
+                (5, 510, -1, 65535, 0),
+                (8, 547, -1, 65535, 0),
             ]
             trim_or_set_track(
                 t_emp,
-                anm="m_fpp_dmc5_yamato_dwattacks",
-                blend=0.045,
-                fps=34.0,
-                start=16.5 if is_rl else 107.0,
-                end=24.5 if is_rl else 115.0,
-                events_override=ch_evs,
+                anm="m_fpp_dmc5_yamato_jc_peek",
+                blend=0.030,
+                fps=30.0,
+                start=0.0,
+                end=2.0,
+                events_override=peek_evs,
             )
             iai_configured += 1
 
         if by_name.get(f"fpp_dmcyamato_melee_attack_ch_{side}_empty_rest") is not None:
             iai_configured += 1
 
-    # Attach 3D StandardDef katana slash arcs on r_handholder (MOD-07 verified basis)
+    # Attach 3D StandardDef katana slash arcs ONLY on full melee swings (NOT on ch_{rl,lr}_empty JC peek!)
     arc_acts: Dict[str, int] = {}
     for dtag in ("rl", "lr", "ud"):
         arc_acts[dtag] = append_action(
@@ -400,9 +419,7 @@ def inject_dmcyamato(script: CompiledAnimScript) -> dict:
 
     fx_map = {
         "melee_attack_rl_empty": ("rl", -1.2),
-        "melee_attack_lr_empty": ("lr", -1.0),
-        "melee_attack_ch_rl_empty": ("rl", -1.4),
-        "melee_attack_ch_lr_empty": ("lr", -1.4),
+        "melee_attack_lr_empty": ("lr", -1.1),
         "melee_attack_ud_empty": ("ud", -0.8),
         "melee_attack_ud_empty1": ("ud", -0.8),
     }
@@ -438,30 +455,93 @@ _DUMMY_CAM_HASH_MAP = {
     0x5A736F73: 0x7F590002,
 }
 
-_CAMERA_TORSO_LOCK_HASHES = {
+_CAMERA_TORSO_AND_LEFT_SCABBARD_LOCK_HASHES = {
     0x9AAB60F0,
     0x5A736F73,
     0xE204EAE7,
     0x32C99F30,
     0xC9C05F6E,
-    _bone_hash41("eyecamera"),
-    _bone_hash41("spine"),
-    _bone_hash41("spine1"),
-    _bone_hash41("spine2"),
-    _bone_hash41("spine3"),
-    _bone_hash41("neck"),
-    _bone_hash41("head"),
+    *(
+        _bone_hash41(nm)
+        for nm in (
+            "bip01",
+            "pelvis",
+            "hspine",
+            "spine",
+            "spine1",
+            "spine2",
+            "spine3",
+            "hspine1",
+            "neck",
+            "neck1",
+            "head",
+            "eyecamera",
+            # Lock left arm & l_handholder to lower-left scabbard hold during single-handed Iai swings!
+            "l_clavicle",
+            "l_normal",
+            "l_normal2",
+            "l_upperarm",
+            "l_uparmtwist",
+            "l_forearm",
+            "l_foretwist",
+            "l_foretwistt",
+            "l_foretwist1",
+            "l_hand",
+            "l_hand1",
+            "l_handholder",
+            "l_finger01",
+            "l_finger01extra",
+            "l_finger02",
+            "l_finger03",
+            "l_finger11",
+            "l_finger12",
+            "l_finger13",
+            "l_finger21",
+            "l_finger22",
+            "l_finger23",
+            "l_finger31",
+            "l_finger32",
+            "l_finger33",
+            "l_finger41",
+            "l_finger42",
+            "l_finger43",
+        )
+    ),
 }
 
-_LOW_IAIDO_IDLE_ROTATIONS = {
-    _bone_hash41("r_clavicle"): (0.617896, -0.677799, 0.057347),
-    _bone_hash41("r_upperarm"): (0.062684, -0.342903, -0.005862),
-    _bone_hash41("r_forearm"): (-0.052701, -0.206882, 0.070448),
-    _bone_hash41("r_hand"): (0.591509, 0.241021, -0.085736),
-    _bone_hash41("l_clavicle"): (0.526384, 0.618867, -0.209314),
-    _bone_hash41("l_upperarm"): (-0.286839, -0.209544, -0.310774),
-    _bone_hash41("l_forearm"): (-0.027626, -0.221548, 0.021744),
-    _bone_hash41("l_hand"): (-0.490609, 0.037611, -0.030497),
+# Exact SO(3) 6-DOF FK/IK solution on player_1_fpp skeleton (calibrated against live fppScale=0.40, vFOV=55 deg):
+#   - Right hand grips Yamato hilt in lower-left viewport: Pommel (-0.133,-0.369), Grip (-0.244,-0.469),
+#     Tsuba dtrailend1 @ NDC (-0.460, -0.560), clipW=0.176; black scabbard extends down-left off-screen.
+#   - Left arm tucked cleanly below bottom-left viewport (NDC_y = -1.81); dummy bone l_handholder matches
+#     r_handholder 6-DOF world matrix to <1e-6 (0.000000 mm / 0.0000 deg) so native PBR scabbard & blade align!
+_LOWER_LEFT_IAIDO_IDLE_ROTATIONS = {
+    _bone_hash41("r_clavicle"): (0.560359, -0.472923, -0.367170),
+    _bone_hash41("r_upperarm"): (0.196093, -0.420768, -0.124364),
+    _bone_hash41("r_forearm"): (-0.063570, -0.122895, -0.100086),
+    _bone_hash41("r_hand"): (0.451474, -0.314688, -0.162641),
+    _bone_hash41("r_foretwist"): (0.000000, -0.911979, -0.410235),
+    _bone_hash41("l_clavicle"): (0.577720, 0.649128, -0.138717),
+    _bone_hash41("l_upperarm"): (-0.106995, -0.007785, -0.322419),
+    _bone_hash41("l_forearm"): (-0.166366, -0.549043, 0.004509),
+    _bone_hash41("l_hand"): (-0.487358, 0.041539, -0.025366),
+}
+
+_LOWER_LEFT_IAIDO_L_HANDHOLDER_XFORM = (
+    0.554703,
+    -0.198392,
+    0.465630,
+    0.288767,
+    0.099988,
+    -0.147825,
+)
+
+# Exact 9.50 cm coaxial peek-draw along -Y_wpn (out of stationary lower-left scabbard; Tsuba -> NDC (-0.316, -0.448)):
+_JC_PEEK_RIGHT_ARM_ROTATIONS = {
+    _bone_hash41("r_clavicle"): (0.560328, -0.373142, -0.468210),
+    _bone_hash41("r_upperarm"): (0.286347, -0.343329, -0.165819),
+    _bone_hash41("r_forearm"): (-0.049805, -0.054649, -0.064015),
+    _bone_hash41("r_hand"): (0.482361, -0.395108, -0.125671),
+    _bone_hash41("r_foretwist"): (0.000000, -0.929269, -0.369403),
 }
 
 
@@ -474,22 +554,43 @@ def _parse_stand_reference(stand_bytes: bytes) -> Dict[int, Tuple[float, ...]]:
 
 
 def build_low_iaido_idle_anm2(stand_bytes: bytes) -> bytes:
-    """Clone zero-camera m_fpp_baseball_stand (n_dyn=0) into a calm low-iaido scabbard hold."""
+    """Clone zero-camera m_fpp_baseball_stand (n_dyn=0, 3360B) into lower-left Iaido scabbard hold."""
     out = bytearray(stand_bytes)
     hashes = struct.unpack_from("<80I", stand_bytes, 0x20)
-    patched = 0
+    h_lhh = _bone_hash41("l_handholder")
+    patched_arm = 0
+    patched_lhh = 0
     for bi, h in enumerate(hashes):
-        rot = _LOW_IAIDO_IDLE_ROTATIONS.get(h)
+        rot = _LOWER_LEFT_IAIDO_IDLE_ROTATIONS.get(h)
         if rot is not None:
             struct.pack_into("<3f", out, 0x190 + bi * 36, *rot)
-            patched += 1
-    assert patched == len(_LOW_IAIDO_IDLE_ROTATIONS), f"Expected 8 idle arm joints, patched {patched}"
+            patched_arm += 1
+        elif h == h_lhh:
+            struct.pack_into("<6f", out, 0x190 + bi * 36, *_LOWER_LEFT_IAIDO_L_HANDHOLDER_XFORM)
+            patched_lhh += 1
+    assert patched_arm == len(_LOWER_LEFT_IAIDO_IDLE_ROTATIONS), f"Expected {len(_LOWER_LEFT_IAIDO_IDLE_ROTATIONS)} arm joints, patched {patched_arm}"
+    assert patched_lhh == 1, f"Expected 1 l_handholder bone, patched {patched_lhh}"
     assert 0x9AAB60F0 not in hashes and 0x5A736F73 not in hashes
     return bytes(out)
 
 
-def strip_anm2_camera_bones(src_bytes: bytes, stand_ref: Dict[int, Tuple[float, ...]]) -> bytes:
-    """Replace 0x9aab60f0/0x5a736f73 hashes and freeze eyecamera/spine dynamic channels to rest pose."""
+def build_jc_peek_anm2(idle_bytes: bytes) -> bytes:
+    """Clone lower-left idle (n_dyn=0, 3360B) with spine/left-arm/l_handholder 100% static and right arm drawn 9.5cm."""
+    out = bytearray(idle_bytes)
+    hashes = struct.unpack_from("<80I", idle_bytes, 0x20)
+    patched = 0
+    for bi, h in enumerate(hashes):
+        rot = _JC_PEEK_RIGHT_ARM_ROTATIONS.get(h)
+        if rot is not None:
+            struct.pack_into("<3f", out, 0x190 + bi * 36, *rot)
+            patched += 1
+    assert patched == len(_JC_PEEK_RIGHT_ARM_ROTATIONS), f"Expected {len(_JC_PEEK_RIGHT_ARM_ROTATIONS)} peek right-arm joints, patched {patched}"
+    assert 0x9AAB60F0 not in hashes and 0x5A736F73 not in hashes
+    return bytes(out)
+
+
+def strip_anm2_camera_bones(src_bytes: bytes, pose_ref: Dict[int, Tuple[float, ...]]) -> bytes:
+    """Replace 0x9aab60f0/0x5a736f73 hashes and freeze torso/eyecamera + left-arm scabbard hold to pose_ref."""
     assert src_bytes[:4] == b"ANM2"
     nf, nb, _, off1, sz = struct.unpack_from("<HHHHI", src_bytes, 8)
     assert sz == len(src_bytes), (sz, len(src_bytes))
@@ -518,8 +619,8 @@ def strip_anm2_camera_bones(src_bytes: bytes, stand_ref: Dict[int, Tuple[float, 
     for bi in range(nb):
         h = hashes[bi]
         m = masks[bi]
-        lock_bone = h in _CAMERA_TORSO_LOCK_HASHES
-        ref_vec = stand_ref.get(h)
+        lock_bone = h in _CAMERA_TORSO_AND_LEFT_SCABBARD_LOCK_HASHES
+        ref_vec = pose_ref.get(h)
         for ch in range(6):
             if not (m & (1 << ch)):
                 if lock_bone:
@@ -544,16 +645,21 @@ def strip_anm2_camera_bones(src_bytes: bytes, stand_ref: Dict[int, Tuple[float, 
 
 
 def build_yamato_anm2_clones(rp: rpack.Rpack, out_dir: Path) -> List[str]:
-    """Build & validate the 5 camera-free m_fpp_dmc5_yamato_*.anm2 blobs from vanilla source."""
+    """Build & validate the 6 camera-free m_fpp_dmc5_yamato_*.anm2 blobs from vanilla source."""
     stand_li = rp.find_logical("m_fpp_baseball_stand")
     assert stand_li is not None
     stand_raw = rp.read_part(rp.logical_part_indices(stand_li)[0])
-    stand_ref = _parse_stand_reference(stand_raw)
 
     written: List[str] = []
     idle_blob = build_low_iaido_idle_anm2(stand_raw)
     (out_dir / "m_fpp_dmc5_yamato_idle.anm2").write_bytes(idle_blob)
     written.append("m_fpp_dmc5_yamato_idle")
+
+    peek_blob = build_jc_peek_anm2(idle_blob)
+    (out_dir / "m_fpp_dmc5_yamato_jc_peek.anm2").write_bytes(peek_blob)
+    written.append("m_fpp_dmc5_yamato_jc_peek")
+
+    idle_ref = _parse_stand_reference(idle_blob)
 
     clone_map = [
         ("m_fpp_baseball_dwattacks", "m_fpp_dmc5_yamato_dwattacks"),
@@ -565,7 +671,7 @@ def build_yamato_anm2_clones(rp: rpack.Rpack, out_dir: Path) -> List[str]:
         li = rp.find_logical(src_nm)
         assert li is not None, f"Missing vanilla {src_nm}"
         raw = rp.read_part(rp.logical_part_indices(li)[0])
-        stripped = strip_anm2_camera_bones(raw, stand_ref)
+        stripped = strip_anm2_camera_bones(raw, idle_ref)
         (out_dir / f"{dst_nm}.anm2").write_bytes(stripped)
         written.append(dst_nm)
     return written
@@ -601,7 +707,8 @@ def main() -> int:
                 parsed = parse_animscript(d0, d1)
                 assert serialize_animscript(parsed) == (d0, d1)
                 rep = inject_dmcyamato(parsed)
-                # Verify zero _dmcyamato_ FPP tracks have zero/negative length or reference camera ANM2s
+                # Exhaustive binary audit: ZERO fpp_dmcyamato_* tracks may have <=0 length or reference ANY ANM2
+                # containing camera bone hashes 0x9AAB60F0 / 0x5A736F73 (zero exemptions!).
                 bad_cam_anms = {
                     "m_fpp_baseball_dwattacks",
                     "m_fpp_baseball_ud_01",
@@ -609,12 +716,27 @@ def main() -> int:
                     "m_fpp_baseball_ud_hit_01",
                     "m_fpp_baseball_ud_hit_02b",
                     "m_fpp_baseball_chargeattack",
+                    "m_fpp_baseball_lowstamina",
                 }
+                checked_anm2_cache: Dict[str, bool] = {}
                 for t in parsed.tracks:
                     if t.name.startswith("fpp_dmcyamato_"):
                         assert float(t.fields[8]) > float(t.fields[7]), f"Zero-length track {t.name}"
-                        if "exhausted" not in t.name:
-                            assert t.anm_name not in bad_cam_anms, f"Camera ANM2 leak on {t.name}: {t.anm_name}"
+                        assert t.anm_name not in bad_cam_anms, f"Camera ANM2 leak on {t.name}: {t.anm_name}"
+                        if t.anm_name not in checked_anm2_cache:
+                            local_anm = out_dir / f"{t.anm_name}.anm2"
+                            if local_anm.is_file():
+                                anm_b = local_anm.read_bytes()
+                            else:
+                                ali = rp.find_logical(t.anm_name)
+                                assert ali is not None, f"Missing referenced ANM2 {t.anm_name} on {t.name}"
+                                anm_b = rp.read_part(rp.logical_part_indices(ali)[0])
+                            nb_chk = struct.unpack_from("<H", anm_b, 10)[0]
+                            hs_chk = set(struct.unpack_from(f"<{nb_chk}I", anm_b, 0x20))
+                            assert 0x9AAB60F0 not in hs_chk and 0x5A736F73 not in hs_chk, (
+                                f"Camera bone hash 0x9AAB60F0/0x5A736F73 leaked in {t.anm_name} (track {t.name})"
+                            )
+                            checked_anm2_cache[t.anm_name] = True
                 nd0, nd1 = serialize_animscript(parsed)
                 reparsed = parse_animscript(nd0, nd1)
                 assert serialize_animscript(reparsed) == (nd0, nd1)

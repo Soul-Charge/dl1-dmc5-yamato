@@ -274,38 +274,50 @@ def build_all_yamato_fx() -> List[FxRecord]:
     # 2. First-person 3D StandardDef katana slash arcs on r_handholder
     # ------------------------------------------------------------------
     slash_configs = [
-        ("rl", 90.0, 0.0, 156.0, 178.0),
-        ("lr", -90.0, 0.0, 156.0, 178.0),
-        ("ud", 0.0, 90.0, 150.0, 174.0),
+        ("rl", 90.0, 0.0, 156.0, 178.0, 0.165),
+        ("lr", -90.0, 0.0, 152.0, 180.0, 0.145),
+        ("ud", 0.0, 90.0, 150.0, 174.0, 0.165),
     ]
-    for tag, rx, ry, rz0, rz1 in slash_configs:
+    for tag, rx, ry, rz0, rz1, arc_lt in slash_configs:
         s_sun = f"dmc5_yamato_slash_{tag}_sun_std"
         s_glow = f"dmc5_yamato_slash_{tag}_glow_std"
-        # Clean 1P DMC5 katana crescent arc (NO wireframe crack plane on regular swings!)
-        sc_keys = [(0.0, 0.78, 0.78, 1.0), (0.055, 1.04, 1.04, 1.0), (0.165, 1.14, 1.14, 1.0)]
-        rt_keys = [(0.0, rx, ry, rz0), (0.060, rx, ry, (rz0 + rz1) * 0.5), (0.165, rx, ry, rz1)]
-        ps_keys = [(0.0, 0.0, 0.0, 0.0), (0.165, -0.05, 0.0, -0.03)]
+        glow_lt = round(arc_lt - 0.005, 4)
+        mid_t = round(arc_lt * 0.36, 4)
+        # Clean 1P DMC5 katana crescent arc (crisp 0.145s single-stroke Iai flash on lr!)
+        sc_keys = [(0.0, 0.82, 0.82, 1.0), (round(arc_lt * 0.33, 4), 1.06, 1.06, 1.0), (arc_lt, 1.16, 1.16, 1.0)]
+        rt_keys = [(0.0, rx, ry, rz0), (mid_t, rx, ry, (rz0 + rz1) * 0.5), (arc_lt, rx, ry, rz1)]
+        ps_keys = [(0.0, 0.0, 0.0, 0.0), (arc_lt, -0.05, 0.0, -0.03)]
 
         recs.append(
             make_standard_plane(
                 s_sun,
                 "dmc5_fx_yamato_arc_sun.mat",
-                0.165,
+                arc_lt,
                 sc_keys,
                 rt_keys,
                 ps_keys,
-                [(0.0, c_ice_white, 0.0), (0.014, c_azure, 0.62), (0.100, c_cobalt, 0.36), (0.165, c_deep_violet, 0.0)],
+                [
+                    (0.0, c_ice_white, 0.0),
+                    (0.012, c_azure, 0.66 if tag == "lr" else 0.62),
+                    (round(arc_lt * 0.60, 4), c_cobalt, 0.36),
+                    (arc_lt, c_deep_violet, 0.0),
+                ],
             )
         )
         recs.append(
             make_standard_plane(
                 s_glow,
                 "dmc5_fx_yamato_arc.mat",
-                0.160,
-                sc_keys[:-1] + [(0.160, 1.14, 1.14, 1.0)],
-                [(0.0, rx, ry + 3.0, rz0), (0.160, rx, ry + 3.0, rz1)],
-                ps_keys[:-1] + [(0.160, -0.05, 0.0, -0.03)],
-                [(0.0, c_ice_white, 0.0), (0.014, c_ice_white, 0.40), (0.095, c_azure, 0.24), (0.160, c_violet, 0.0)],
+                glow_lt,
+                sc_keys[:-1] + [(glow_lt, 1.16, 1.16, 1.0)],
+                [(0.0, rx, ry + 3.0, rz0), (glow_lt, rx, ry + 3.0, rz1)],
+                ps_keys[:-1] + [(glow_lt, -0.05, 0.0, -0.03)],
+                [
+                    (0.0, c_ice_white, 0.0),
+                    (0.012, c_ice_white, 0.44 if tag == "lr" else 0.40),
+                    (round(glow_lt * 0.58, 4), c_azure, 0.24),
+                    (glow_lt, c_violet, 0.0),
+                ],
             )
         )
         recs.append(
@@ -316,7 +328,7 @@ def build_all_yamato_fx() -> List[FxRecord]:
                     {"delay": 0.0, "kind": "standard", "standard": s_glow},
                 ],
                 pos_xyz=(0.0, 0.0, 0.0),
-                lifetime=0.19,
+                lifetime=round(arc_lt + 0.025, 4),
                 repeat=1,
             )
         )

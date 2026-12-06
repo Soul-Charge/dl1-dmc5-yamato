@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_yamato_msh.py -- Build & offline-verify standalone DL1 world mesh (dmc5_yamato)
-and first-person HQ mesh (dmc5_yamato_hq) from DMC5 Vergil's Yamato (wp08_000 / wp03_000.mesh),
+build_yamato_msh.py -- Build & offline-verify standalone DL1 world mesh (dmc5_yamato),
+first-person HQ mesh (dmc5_yamato_hq), and native 1P/world PBR scabbard mesh
+(dmc5_yamato_scabbard) from DMC5 Vergil's Yamato (wp08_000 / wp03_000.mesh),
 plus export the compact GPU binary (mirage_blade_gpu.bin) for DX11 3D Mirage Blades (wp08_001).
 
 Coordinate & UV mapping (100% mathematically verified):
@@ -201,6 +202,133 @@ def prepare_yamato_geometry(npz_path: Path) -> Dict[str, object]:
         "translation": [float(x) for x in trans],
         "fixed_normals": fixed_n,
         "fixed_tangents": fixed_t,
+    }
+
+
+def prepare_scabbard_geometry(
+    scabbard_npz_path: Path,
+    rigid_body_npz_path: Path,
+    sword_geom: Dict[str, object],
+    radial_expand: float = 1.08,
+) -> Dict[str, object]:
+    """Transform DMC5 Yamato scabbard (wp08_000_yamato_scabbard.npz) into the exact same
+    DL1 carrier frame & scale as dmc5_yamato_hq.msh, with smooth 1.08x radial expansion
+    around the curved scabbard centerline so the blade is 100% enclosed with zero Z-fighting.
+    """
+    z = np.load(str(scabbard_npz_path), allow_pickle=True)
+    pos_dmc5 = z["positions"].astype(np.float64)
+    nrm_dmc5 = z["normals"].astype(np.float64)
+    uv_dx = z["uv0_dx"].astype(np.float64)
+    tris = z["triangles"].astype(np.int64)
+    subs = json.loads(str(z["submeshes_json"]))
+
+    scale = float(sword_geom["scale"])
+    trans = np.asarray(sword_geom["translation"], dtype=np.float64)
+
+    V_rot = (R_DMC5_TO_DL1 @ pos_dmc5.T).T
+    N_rot = (R_DMC5_TO_DL1 @ nrm_dmc5.T).T
+    P_base = scale * V_rot + trans[None, :]
+
+    if rigid_body_npz_path.is_file():
+        z_rig = np.load(str(rigid_body_npz_path), allow_pickle=True)
+        P_rig = scale * (R_DMC5_TO_DL1 @ z_rig["positions"].astype(np.float64).T).T + trans[None, :]
+    else:
+        P_rig = P_base
+
+    y_lo = float(P_rig[:, 1].min())
+    y_hi = float(P_rig[:, 1].max())
+    poly_x = np.poly1d(np.polyfit(P_rig[:, 1], P_rig[:, 0], 3))
+    poly_z = np.poly1d(np.polyfit(P_rig[:, 1], P_rig[:, 2], 3))
+
+    y_clamped = np.clip(P_base[:, 1], y_lo, y_hi)
+    cx = poly_x(y_clamped)
+    cz = poly_z(y_clamped)
+
+    new_P = P_base.copy()
+    new_P[:, 0] = cx + (P_base[:, 0] - cx) * radial_expand
+    new_P[:, 2] = cz + (P_base[:, 2] - cz) * radial_expand
+
+    N_adj = N_rot.copy()
+    N_adj[:, 0] /= radial_expand
+    N_adj[:, 2] /= radial_expand
+
+    new_UV = remap_yamato_atlas_uv(uv_dx, subs)
+    flat_I = tris.reshape(-1)
+    new_N, new_T, new_B, fixed_n, fixed_t = sanitize_normals_and_tangents(new_P, N_adj, flat_I, new_UV)
+    v_raw = tr.build_vertex_stream(new_P, new_N, new_UV, new_T, new_B, weights_mode="carrier")
+
+    return {
+        "P": new_P,
+        "N": new_N,
+        "UV": new_UV,
+        "I": flat_I,
+        "v_raw": v_raw,
+        "v_cnt": int(new_P.shape[0]),
+        "tri_cnt": int(tris.shape[0]),
+        "scale": scale,
+        "radial_expand": float(radial_expand),
+        "translation": [float(x) for x in trans],
+        "fixed_normals": fixed_n,
+        "fixed_tangents": fixed_t,
+    }
+
+
+def build_scabbard_mesh(
+    carrier_parts: List[bytes], scabbard_geom: Dict[str, object], out_dir: Path
+) -> Tuple[List[bytes], dict]:
+    """Build native 5-part DL1 mesh dmc5_yamato_scabbard.msh (carrier=wn_short_sword_c,
+    PBR materials=dmc5_yamato{,_hl,_blood,_blood_hl}.mat).
+    """
+    p0_o, p1_o, p2_o, p3_o, p4_o = carrier_parts
+    img_o = msh_io.parse_part(msh_io.PART_MESH, p0_o)
+    decls_o = hq.parse_vdecls(p0_o, img_o)
+    groups_o = hq.parse_submeshes(p0_o, img_o, decls_o, len(p3_o), len(p4_o))
+    bg_o = groups_o[0]
+
+    new_P = scabbard_geom["P"]
+    new_I = scabbard_geom["I"]
+    new_v_cnt = scabbard_geom["v_cnt"]
+    p3_n = scabbard_geom["v_raw"]
+    assert len(p3_n) == new_v_cnt * 32
+
+    idx_bytes = struct.pack("<%dH" % new_I.size, *[int(x) for x in new_I])
+    new_icnts = [int(new_I.size), int(new_I.size)]
+    p4_raw = idx_bytes + idx_bytes
+    p4_n = p4_raw + b"\x00" * (hq.align_up(len(p4_raw), 4) - len(p4_raw))
+
+    p0_buf = bytearray(p0_o)
+    pmin, pmax = new_P.min(axis=0), new_P.max(axis=0)
+    b_org = 0.5 * (pmin + pmax)
+    b_sp = 0.5 * (pmax - pmin)
+    struct.pack_into(
+        "<6f", p0_buf, bg_o["node_off"] + 0x60,
+        float(b_org[0]), float(b_org[1]), float(b_org[2]),
+        float(b_sp[0]), float(b_sp[1]), float(b_sp[2]),
+    )
+    struct.pack_into("<I", p0_buf, bg_o["rg_off"] + 0x28, new_v_cnt)
+    struct.pack_into("<2I", p0_buf, bg_o["icnt_off"], new_icnts[0], new_icnts[1])
+    hq.patch_unique_name(p0_buf, img_o, "dmc5_yamato_scabbard.msh")
+    p0_n = patch_part00_materials(bytes(p0_buf), "dmc5_yamato")
+
+    parts_n = [p0_n, p1_o, p2_o, p3_n, p4_n]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for i, d in enumerate(parts_n):
+        (out_dir / f"dmc5_yamato_scabbard_part{i:02d}.bin").write_bytes(d)
+
+    fx = msh_io.parse_part(msh_io.PART_FIXUPS, p2_o)
+    ptr_ok = all(p0_n[po : po + 8] == p0_o[po : po + 8] for po in fx.pointer_resolve_offsets)
+    rt_ok = all(msh_io.parse_part(i, d, 32).to_bytes() == d for i, d in enumerate(parts_n))
+    assert len(p0_n) == 11560 and ptr_ok and rt_ok and (len(p3_n) % 32 == 0) and (len(p4_n) % 4 == 0)
+
+    return parts_n, {
+        "name": "dmc5_yamato_scabbard",
+        "v_cnt": new_v_cnt,
+        "tri_cnt": scabbard_geom["tri_cnt"],
+        "radial_expand": scabbard_geom["radial_expand"],
+        "bbox_min": [round(float(x), 4) for x in pmin],
+        "bbox_max": [round(float(x), 4) for x in pmax],
+        "sizes": [len(x) for x in parts_n],
+        "checks_all_passed": True,
     }
 
 
@@ -405,24 +533,37 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     dist_dir = Path(args.dist_dir)
 
-    print(f"[1/4] Extracting vanilla carriers from {cm_src.name} & {wp_src.name} ...")
+    print(f"[1/5] Extracting vanilla carriers from {cm_src.name} & {wp_src.name} ...")
     low_carrier = extract_carrier_parts(cm_src, "wn_short_sword_c")
     hq_carrier = extract_carrier_parts(wp_src, "wn_short_sword_c_hq")
 
-    print("[2/4] Transforming DMC5 Yamato (wp08_000_yamato_sword.npz) -> DL1 katana frame ...")
+    print("[2/5] Transforming DMC5 Yamato (wp08_000_yamato_sword.npz) -> DL1 katana frame ...")
     geom = prepare_yamato_geometry(assets_dir / "meshes" / "wp08_000_yamato_sword.npz")
     print(
         f"      verts={geom['v_cnt']}, tris={geom['tri_cnt']}, scale={geom['scale']:.6f}, "
         f"len={geom['P'][:,1].max() - geom['P'][:,1].min():.4f}m"
     )
 
-    print("[3/4] Building & verifying dmc5_yamato (world) + dmc5_yamato_hq (1P HQ) ...")
+    print("[3/5] Building & verifying dmc5_yamato (world) + dmc5_yamato_hq (1P HQ) ...")
     _, low_rep = build_world_mesh(low_carrier, geom, out_dir / "low")
     _, hq_rep = build_hq_mesh(hq_carrier, geom, out_dir / "hq")
     print(f"      LOW OK: {low_rep['sizes']} B | bbox={low_rep['bbox_min']}..{low_rep['bbox_max']}")
     print(f"      HQ  OK: {hq_rep['sizes']} B")
 
-    print("[4/4] Exporting DX11 3D Mirage Blade GPU binary (mirage_blade_gpu.bin) ...")
+    print("[4/5] Building & verifying native 1P PBR scabbard dmc5_yamato_scabbard.msh ...")
+    scab_geom = prepare_scabbard_geometry(
+        assets_dir / "meshes" / "wp08_000_yamato_scabbard.npz",
+        assets_dir / "meshes" / "wp08_000_yamato_scabbard_body_only.npz",
+        geom,
+        radial_expand=1.08,
+    )
+    _, scab_rep = build_scabbard_mesh(low_carrier, scab_geom, out_dir / "scabbard")
+    print(
+        f"      SCAB OK: {scab_rep['sizes']} B ({scab_rep['v_cnt']}v / {scab_rep['tri_cnt']}t, "
+        f"radial={scab_rep['radial_expand']:.2f}x) | bbox={scab_rep['bbox_min']}..{scab_rep['bbox_max']}"
+    )
+
+    print("[5/5] Exporting DX11 3D Mirage Blade GPU binary (mirage_blade_gpu.bin) ...")
     mb_rep = build_mirage_blade_gpu_bin(
         assets_dir / "meshes" / "wp08_001_mirage_blade.npz",
         assets_dir / "textures",
@@ -433,7 +574,13 @@ def main() -> int:
         f"bbox={mb_rep['scaled_bbox_min']}..{mb_rep['scaled_bbox_max']}"
     )
 
-    summary = {"transform": {k: geom[k] for k in ("scale", "translation", "v_cnt", "tri_cnt")}, "low": low_rep, "hq": hq_rep, "mirage_gpu": mb_rep}
+    summary = {
+        "transform": {k: geom[k] for k in ("scale", "translation", "v_cnt", "tri_cnt")},
+        "low": low_rep,
+        "hq": hq_rep,
+        "scabbard": scab_rep,
+        "mirage_gpu": mb_rep,
+    }
     (out_dir / "yamato_mesh_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return 0
 

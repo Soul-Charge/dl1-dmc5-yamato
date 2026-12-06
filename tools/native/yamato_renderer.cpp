@@ -2,6 +2,9 @@
 #include "config.h"
 #include "engine_types.h"
 #include "yamato_combat.h"
+#include "yamato_hud_dmc5.h"
+#include "yamato_progression.h"
+#include "yamato_upgrade_ui.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -67,16 +70,6 @@ struct alignas(16) BladeCBData {
     float viewProj[16];
     float camPosAndAlpha[4]; // xyz = camPos, w = alpha
     float tintAndGlow[4];    // rgb = tint, w = glow
-};
-
-struct alignas(16) ScabbardCBData {
-    float worldRow0[4];
-    float worldRow1[4];
-    float worldRow2[4];
-    float worldRow3[4];
-    float viewProj[16];
-    float camPosAndAlpha[4]; // xyz = camPos, w = alpha
-    float lightAndSrgb[4];   // xyz = sunDir (unit), w = rtvIsSrgb
 };
 
 struct alignas(16) World3DCBData {
@@ -371,74 +364,6 @@ float4 PS_Blade(PS_IN i) : SV_TARGET {
     float3 rgb = lerp(cDeep, cMid, core) + cRim * (fres * 0.95f * uTintAndGlow.w);
     float alpha = saturate((0.56f + 0.38f * fres + 0.22f * core) * uCamAndAlpha.w);
     return float4(rgb * uTintAndGlow.w, alpha);
-}
-)";
-
-// Capcom 3D Yamato Scabbard (Saya + Kurikata/Koiguchi/Kojiri + Sageo) Daylight + Specular Shader
-const char* const kShaderScabbardSrc = R"(
-cbuffer CBScabbard : register(b0) {
-    row_major float4x4 uWorld;
-    row_major float4x4 uViewProj;
-    float4 uCamAndAlpha;   // xyz = camPos, w = alpha
-    float4 uLightAndSrgb;  // xyz = sunDir, w = rtvIsSrgb
-};
-struct VS_IN {
-    float3 pos : POSITION;
-    float3 nrm : NORMAL;
-    float2 uv  : TEXCOORD0;
-};
-struct PS_IN {
-    float4 pos  : SV_POSITION;
-    float3 wpos : TEXCOORD0;
-    float3 wnrm : TEXCOORD1;
-    float2 uv   : TEXCOORD2;
-};
-PS_IN VS_Scabbard(VS_IN i) {
-    PS_IN o;
-    float4 wp = mul(float4(i.pos, 1.0f), uWorld);
-    float3 wn = normalize(mul(float4(i.nrm, 0.0f), uWorld).xyz);
-    o.pos  = mul(uViewProj, wp);
-    o.wpos = wp.xyz;
-    o.wnrm = wn;
-    o.uv   = i.uv;
-    return o;
-}
-Texture2D texScabbard : register(t0);
-SamplerState sampLin  : register(s0);
-float3 MaybeToLinScab(float3 c) {
-    return (uLightAndSrgb.w > 0.5f) ? pow(max(c, 0.0f), 2.2f) : c;
-}
-float4 PS_Scabbard(PS_IN i) : SV_TARGET {
-    float4 tex = texScabbard.Sample(sampLin, i.uv);
-    float3 alb = MaybeToLinScab(tex.rgb);
-    float metal = saturate(tex.a);
-
-    float3 N = normalize(i.wnrm);
-    float3 V = normalize(uCamAndAlpha.xyz - i.wpos);
-    if (dot(N, V) < 0.0f) N = -N;
-    float ndv = saturate(dot(N, V));
-    float fres = pow(1.0f - ndv, 4.0f);
-
-    float3 L = normalize(uLightAndSrgb.xyz);
-    float3 H = normalize(L + V);
-    float diffSun = saturate(dot(N, L) * 0.72f + 0.28f);
-
-    float hemi = saturate(N.y * 0.5f + 0.5f);
-    float3 ambCol = lerp(MaybeToLinScab(float3(0.26f, 0.23f, 0.20f)),
-                         MaybeToLinScab(float3(0.32f, 0.37f, 0.44f)), hemi);
-    float3 sunCol = MaybeToLinScab(float3(1.00f, 0.96f, 0.90f));
-
-    float3 diffAlb = alb * lerp(1.0f, 0.34f, metal);
-    float3 diffuse = diffAlb * (sunCol * diffSun * 0.92f + ambCol * 0.82f);
-
-    // Sleek black lacquer clearcoat (non-metal) vs warm metallic fittings sheen
-    float coatSpec = pow(saturate(dot(N, H)), 58.0f) * (0.36f * (1.0f - metal));
-    float metalSpec = pow(saturate(dot(N, H)), 22.0f) * (1.15f * metal);
-    float3 specCol = lerp(float3(0.96f, 0.98f, 1.00f), alb * 1.35f + 0.12f, metal);
-    float rimEnv = fres * lerp(0.16f, 0.65f, metal);
-
-    float3 lit = diffuse + sunCol * (specCol * (coatSpec + metalSpec)) + ambCol * (specCol * rimEnv);
-    return float4(lit, saturate(uCamAndAlpha.w));
 }
 )";
 
@@ -1106,16 +1031,6 @@ ID3D11SamplerState*       g_sampLinear   = nullptr;
 UINT                      g_bladeIdxCnt  = 0;
 bool                      g_bladeGpuReady= false;
 
-// 3D Yamato Scabbard (Saya) pipeline (wp08_000_yamato_scabbard, YSC1)
-ID3D11VertexShader*       g_vsScabbard      = nullptr;
-ID3D11PixelShader*        g_psScabbard      = nullptr;
-ID3D11Buffer*             g_vbScabbardMesh  = nullptr;
-ID3D11Buffer*             g_ibScabbardMesh  = nullptr;
-ID3D11Buffer*             g_cbScabbard      = nullptr;
-ID3D11ShaderResourceView* g_srvScabbardTex  = nullptr;
-UINT                      g_scabbardIdxCnt  = 0;
-bool                      g_scabbardGpuReady= false;
-
 // 3D Rift Sphere & Wake Ribbon pipeline
 ID3D11VertexShader*       g_vsCol3D      = nullptr;
 ID3D11PixelShader*        g_psCol3D      = nullptr;
@@ -1151,8 +1066,17 @@ ID3D11InputLayout*        g_ilTex3D      = nullptr;
 ID3D11Buffer*             g_vbTex3D      = nullptr;
 ID3D11Buffer*             g_cbTex3D      = nullptr;
 ID3D11SamplerState*       g_sampClamp    = nullptr;
-ID3D11ShaderResourceView* g_vfxTexSRV[VFX_TEX_COUNT] = {};
+ID3D11ShaderResourceView* g_vfxTexSRV[VFX_TEX_COUNT] = {}; // Non-owning aliases for slots 0..13
+std::vector<ID3D11ShaderResourceView*> g_vfxAllSRVs;       // Owning dynamic table for all YFX1 textures (0..N-1, incl. 14+ UI/DT)
+std::vector<uint32_t>     g_vfxAllW;
+std::vector<uint32_t>     g_vfxAllH;
 bool                      g_vfxGpuReady  = false;
+
+// Shared DX11 2D UI + Crisp CJK/English Typography renderer (DT Gauge + Orb HUD + DMC5 Upgrade UI)
+YamatoHudDmc5::Ui2DRenderer g_ui2D;
+LARGE_INTEGER             g_qpcFreq      = {};
+LARGE_INTEGER             g_lastFrameQpc = {};
+float                     g_hudAnimTimeSec = 0.0f;
 
 // DMC5 ui1008 Procedural Lock-On Ring pipeline
 ID3D11VertexShader*       g_vsLockOnRing = nullptr;
@@ -1281,9 +1205,6 @@ void ReleaseAllResources() {
     SafeRelease(g_vsBlade); SafeRelease(g_psBlade); SafeRelease(g_ilBlade);
     SafeRelease(g_vbBladeMesh); SafeRelease(g_ibBladeMesh); SafeRelease(g_cbBlade);
     SafeRelease(g_srvBladeTex); SafeRelease(g_sampLinear); SafeRelease(g_sampClamp);
-    SafeRelease(g_vsScabbard); SafeRelease(g_psScabbard);
-    SafeRelease(g_vbScabbardMesh); SafeRelease(g_ibScabbardMesh); SafeRelease(g_cbScabbard);
-    SafeRelease(g_srvScabbardTex);
     SafeRelease(g_vsCol3D); SafeRelease(g_psCol3D); SafeRelease(g_ilCol3D);
     SafeRelease(g_vbCol3D); SafeRelease(g_cbCol3D);
     SafeRelease(g_vsJcSphere); SafeRelease(g_psJcSphere); SafeRelease(g_cbJcSphere);
@@ -1297,14 +1218,19 @@ void ReleaseAllResources() {
     SafeRelease(g_vsTex3D); SafeRelease(g_psTex3D); SafeRelease(g_ilTex3D);
     SafeRelease(g_vbTex3D); SafeRelease(g_cbTex3D);
     SafeRelease(g_vsLockOnRing); SafeRelease(g_psLockOnRing); SafeRelease(g_cbLockOnRing);
-    for (int i = 0; i < VFX_TEX_COUNT; ++i) SafeRelease(g_vfxTexSRV[i]);
+    YamatoUpgradeUI::UnbindWindow();
+    YamatoHudDmc5::ResetOrbHudState();
+    g_ui2D.Shutdown();
+    for (auto*& srv : g_vfxAllSRVs) SafeRelease(srv);
+    g_vfxAllSRVs.clear();
+    g_vfxAllW.clear();
+    g_vfxAllH.clear();
+    for (int i = 0; i < VFX_TEX_COUNT; ++i) g_vfxTexSRV[i] = nullptr;
     SafeRelease(g_blendAlpha); SafeRelease(g_blendAdd); SafeRelease(g_blendPremul);
     SafeRelease(g_rsNoCull); SafeRelease(g_dssNoDepth);
     SafeRelease(g_dss3DReadWrite); SafeRelease(g_dss3DReadOnly);
     SafeRelease(g_ctx); SafeRelease(g_dev);
     g_bladeGpuReady = false;
-    g_scabbardGpuReady = false;
-    g_scabbardIdxCnt   = 0;
     g_vfxGpuReady   = false;
     g_debrisReady   = false;
     g_jcSphereIdx   = 0;
@@ -1992,7 +1918,7 @@ bool LoadYamatoVfxGpuAsset() {
     std::fseek(fp, 0, SEEK_END);
     long sz = std::ftell(fp);
     std::fseek(fp, 0, SEEK_SET);
-    if (sz < 64 || sz > 32 * 1024 * 1024) { std::fclose(fp); return false; }
+    if (sz < 64 || sz > 64 * 1024 * 1024) { std::fclose(fp); return false; }
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     if (std::fread(buf.data(), 1, buf.size(), fp) != buf.size()) { std::fclose(fp); return false; }
     std::fclose(fp);
@@ -2002,7 +1928,7 @@ bool LoadYamatoVfxGpuAsset() {
     std::memcpy(&ver,     buf.data() + 4,  4);
     std::memcpy(&texCnt,  buf.data() + 8,  4);
     std::memcpy(&meshCnt, buf.data() + 12, 4);
-    if (ver != 1 || texCnt < static_cast<uint32_t>(VFX_BASE_TEX_COUNT) || meshCnt < 1) {
+    if (ver != 1 || texCnt < static_cast<uint32_t>(VFX_BASE_TEX_COUNT) || texCnt > 128u || meshCnt < 1) {
         LogMsg("yamato_vfx_gpu.bin invalid header: ver=%u tex=%u mesh=%u", ver, texCnt, meshCnt);
         return false;
     }
@@ -2010,7 +1936,13 @@ bool LoadYamatoVfxGpuAsset() {
     size_t dirEnd = 16u + size_t(texCnt) * 16u + size_t(meshCnt) * 24u;
     if (dirEnd > buf.size()) return false;
 
-    int loadTexCnt = std::min(static_cast<int>(VFX_TEX_COUNT), static_cast<int>(texCnt));
+    for (auto*& srv : g_vfxAllSRVs) SafeRelease(srv);
+    g_vfxAllSRVs.assign(texCnt, nullptr);
+    g_vfxAllW.assign(texCnt, 0);
+    g_vfxAllH.assign(texCnt, 0);
+    for (int i = 0; i < VFX_TEX_COUNT; ++i) g_vfxTexSRV[i] = nullptr;
+
+    int loadTexCnt = static_cast<int>(texCnt);
     for (int i = 0; i < loadTexCnt; ++i) {
         uint32_t tw = 0, th = 0, doff = 0, dsz = 0;
         size_t off = 16u + size_t(i) * 16u;
@@ -2034,9 +1966,14 @@ bool LoadYamatoVfxGpuAsset() {
         D3D11_SUBRESOURCE_DATA tsd{buf.data() + doff, tw * 4u, 0};
         ID3D11Texture2D* tex = nullptr;
         if (FAILED(g_dev->CreateTexture2D(&td, &tsd, &tex)) || !tex) return false;
-        HRESULT hr = g_dev->CreateShaderResourceView(tex, nullptr, &g_vfxTexSRV[i]);
+        HRESULT hr = g_dev->CreateShaderResourceView(tex, nullptr, &g_vfxAllSRVs[static_cast<size_t>(i)]);
         tex->Release();
         if (FAILED(hr)) return false;
+        g_vfxAllW[static_cast<size_t>(i)] = tw;
+        g_vfxAllH[static_cast<size_t>(i)] = th;
+        if (i < VFX_TEX_COUNT) {
+            g_vfxTexSRV[i] = g_vfxAllSRVs[static_cast<size_t>(i)];
+        }
     }
 
     uint32_t sphereVerts = 0;
@@ -2070,7 +2007,7 @@ bool LoadYamatoVfxGpuAsset() {
 
     g_debrisReady = (meshCnt >= static_cast<uint32_t>(1 + MAX_DEBRIS_MESHES));
     g_vfxGpuReady = true;
-    LogMsg("Loaded DMC5 VFX GPU bundle (YFX1): %d/%d Capcom textures + jc_prim_sphere (%u verts, %u indices) + debris=%d",
+    LogMsg("Loaded DMC5 VFX GPU bundle (YFX1): %d dynamic Capcom textures (base=%d) + jc_prim_sphere (%u verts, %u indices) + debris=%d",
            loadTexCnt, VFX_TEX_COUNT, sphereVerts, g_jcSphereIdx, g_debrisReady ? MAX_DEBRIS_MESHES : 0);
     return true;
 }
@@ -2136,88 +2073,6 @@ bool LoadMirageBladeGpuAsset() {
     g_bladeIdxCnt   = iCnt;
     g_bladeGpuReady = true;
     LogMsg("Loaded wp08_001 Mirage Blade 3D GPU mesh: %u verts, %u indices, %ux%u astral tex", vCnt, iCnt, texW, texH);
-    return true;
-}
-
-bool LoadScabbardGpuAsset() {
-    char path[MAX_PATH] = {};
-    std::snprintf(path, sizeof(path), "%s\\scabbard_gpu.bin", g_modDir);
-    FILE* fp = std::fopen(path, "rb");
-    if (!fp) {
-        LogMsg("scabbard_gpu.bin not found at %s", path);
-        return false;
-    }
-    std::fseek(fp, 0, SEEK_END);
-    long sz = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    if (sz < 32 || sz > 24 * 1024 * 1024) { std::fclose(fp); return false; }
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (std::fread(buf.data(), 1, buf.size(), fp) != buf.size()) { std::fclose(fp); return false; }
-    std::fclose(fp);
-
-    if (std::memcmp(buf.data(), "YSC1", 4) != 0) {
-        LogMsg("scabbard_gpu.bin invalid magic at %s", path);
-        return false;
-    }
-    uint32_t vCnt = 0, iCnt = 0, texW = 0, texH = 0;
-    std::memcpy(&vCnt, buf.data() + 4, 4);
-    std::memcpy(&iCnt, buf.data() + 8, 4);
-    std::memcpy(&texW, buf.data() + 12, 4);
-    std::memcpy(&texH, buf.data() + 16, 4);
-
-    size_t vBytes = size_t(vCnt) * sizeof(Vertex3D);
-    size_t iBytes = size_t(iCnt) * sizeof(uint16_t);
-    size_t tBytes = size_t(texW) * size_t(texH) * 4u;
-    if (20u + vBytes + iBytes + tBytes > buf.size() || vCnt == 0 || iCnt == 0 || texW == 0 || texH == 0) {
-        LogMsg("scabbard_gpu.bin truncated or invalid counts (%u/%u, %ux%u)", vCnt, iCnt, texW, texH);
-        return false;
-    }
-
-    D3D11_BUFFER_DESC vbd{};
-    vbd.ByteWidth = static_cast<UINT>(vBytes);
-    vbd.Usage     = D3D11_USAGE_IMMUTABLE;
-    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA vsd{buf.data() + 20, 0, 0};
-    if (FAILED(g_dev->CreateBuffer(&vbd, &vsd, &g_vbScabbardMesh))) return false;
-
-    D3D11_BUFFER_DESC ibd{};
-    ibd.ByteWidth = static_cast<UINT>(iBytes);
-    ibd.Usage     = D3D11_USAGE_IMMUTABLE;
-    ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA isd{buf.data() + 20 + vBytes, 0, 0};
-    if (FAILED(g_dev->CreateBuffer(&ibd, &isd, &g_ibScabbardMesh))) {
-        SafeRelease(g_vbScabbardMesh);
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width            = texW;
-    td.Height           = texH;
-    td.MipLevels        = 1;
-    td.ArraySize        = 1;
-    td.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage            = D3D11_USAGE_IMMUTABLE;
-    td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA tsd{buf.data() + 20 + vBytes + iBytes, texW * 4, 0};
-    ID3D11Texture2D* tex = nullptr;
-    if (FAILED(g_dev->CreateTexture2D(&td, &tsd, &tex)) || !tex) {
-        SafeRelease(g_vbScabbardMesh);
-        SafeRelease(g_ibScabbardMesh);
-        return false;
-    }
-    HRESULT hr = g_dev->CreateShaderResourceView(tex, nullptr, &g_srvScabbardTex);
-    tex->Release();
-    if (FAILED(hr)) {
-        SafeRelease(g_vbScabbardMesh);
-        SafeRelease(g_ibScabbardMesh);
-        return false;
-    }
-
-    g_scabbardIdxCnt   = iCnt;
-    g_scabbardGpuReady = true;
-    LogMsg("Loaded wp08_000 Yamato Scabbard 3D GPU mesh (YSC1): %u verts, %u indices, %ux%u ALBM+metal tex",
-           vCnt, iCnt, texW, texH);
     return true;
 }
 
@@ -2330,21 +2185,6 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
 
             LoadMirageBladeGpuAsset();
             LoadYamatoVfxGpuAsset();
-
-            ID3DBlob* bSc = nullptr;
-            if (compileVS(kShaderScabbardSrc, "VS_Scabbard", &g_vsScabbard, &bSc) &&
-                compilePS(kShaderScabbardSrc, "PS_Scabbard", &g_psScabbard)) {
-                D3D11_BUFFER_DESC cbs{};
-                cbs.ByteWidth      = sizeof(ScabbardCBData);
-                cbs.Usage          = D3D11_USAGE_DYNAMIC;
-                cbs.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-                cbs.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                g_dev->CreateBuffer(&cbs, nullptr, &g_cbScabbard);
-                LoadScabbardGpuAsset();
-            } else {
-                LogMsg("WARNING: Failed to compile kShaderScabbardSrc!");
-            }
-            if (bSc) bSc->Release();
         }
 
         // 3. 3D Color Rift Sphere & Ribbon Shaders
@@ -2530,9 +2370,16 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
         dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         dsd.DepthFunc      = D3D11_COMPARISON_ALWAYS;
         g_dev->CreateDepthStencilState(&dsd, &g_dssAlwaysDepthWrite);
+
+        // 5. Crisp DX11 2D UI + CJK Typography Engine (Authentic DMC5 DT Gauge + Orb HUD + Upgrade UI)
+        g_ui2D.Init(g_dev, g_ctx, compile);
     }
 
     if (!g_rtv) {
+        DXGI_SWAP_CHAIN_DESC scDesc{};
+        if (SUCCEEDED(sc->GetDesc(&scDesc)) && scDesc.OutputWindow) {
+            YamatoUpgradeUI::BindWindow(scDesc.OutputWindow);
+        }
         ID3D11Texture2D* bb = nullptr;
         if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) || !bb)
             return false;
@@ -2718,51 +2565,14 @@ bool ProjectWorldToScreen(const Mtx44& vp, const Vec3& w, float& outX, float& ou
 //   2. 12-Segment Counter-Clockwise Lock-On Reticle (EnemyGaugeGUI + LockOnMarkGUI)
 //   3. Sheath Just-Release Blue-White Cross Star Glint
 // =========================================================================
-void BuildHud2D(const RenderFrameSnapshot& snap) {
+void BuildHud2D(const RenderFrameSnapshot& snap, bool gameplayOk, bool holdingYam) {
     float uiScale = g_screenH / 1080.0f;
-    bool gameMenuOpen = YamatoCombat::IsGameMenuOpen();
 
-    // 1. Top-Left 10-Segment Purple DT Gauge (shown only in active gameplay when holding Yamato, cleanly below Level/HP/+Medkit!)
-    if (!gameMenuOpen && g_cfg.showDtBar && g_state.holdingYamato) {
-        int maxRunes = std::max(3, std::min(10, g_cfg.dtMaxRunes));
-        float curR   = std::max(0.0f, std::min(float(maxRunes), g_state.dtCurrentRunes));
-        float flash  = std::min(1.0f, g_state.dtFlashTimer * 2.2f);
-
-        float baseX  = 60.0f * uiScale;
-        float baseY  = 138.0f * uiScale;
-        float segW   = 21.0f * uiScale;
-        float segH   = 10.5f * uiScale;
-        float gap    = 4.5f * uiScale;
-        float skew   = 5.0f * uiScale;
-
-        // Subtle dark backing plate
-        float totalW = maxRunes * (segW + gap) + 10.0f * uiScale;
-        PushSkewQuad2D(baseX - 5.0f * uiScale, baseY - 3.5f * uiScale, totalW, segH + 7.0f * uiScale,
-                       skew, 0.04f, 0.02f, 0.08f, 0.72f);
-
-        for (int i = 0; i < maxRunes; ++i) {
-            float sx = baseX + i * (segW + gap);
-            // Slot background
-            PushSkewQuad2D(sx, baseY, segW, segH, skew, 0.12f, 0.05f, 0.20f, 0.88f);
-
-            float fill = std::max(0.0f, std::min(1.0f, curR - float(i)));
-            if (fill > 0.005f) {
-                bool fullSeg = (fill >= 0.999f);
-                float r = fullSeg ? (0.66f + 0.34f * flash) : 0.42f;
-                float g = fullSeg ? (0.30f + 0.62f * flash) : 0.16f;
-                float b = fullSeg ? (1.00f)                 : 0.76f;
-                PushSkewQuad2D(sx, baseY, segW * fill, segH, skew, r, g, b, 0.96f);
-                if (fullSeg) {
-                    // Crisp top highlight bevel on filled DT runes
-                    PushSkewQuad2D(sx + 1.0f, baseY, segW - 2.0f, segH * 0.32f, skew * 0.32f,
-                                   0.92f, 0.78f, 1.00f, 0.75f + 0.25f * flash);
-                }
-            }
-        }
-    }
+    // 1. Authentic DMC5 Vergil DT Gauge is now rendered in Pass 2C via YamatoHudDmc5::DrawVergilDtGauge
+    //    (using exact DMC5 Vergil DT textures from YFX1 slots 16+ with dynamic 3..10 rune capacity).
 
     // 2. Refined Yamato Just-Release Timing Cue (4 delicate corner micro-arcs + tiny cardinal ticks, ONLY during JR window)
-    if (!gameMenuOpen && g_state.holdingYamato && snap.jrWindowActive) {
+    if (gameplayOk && holdingYam && snap.jrWindowActive) {
         float jrProg = std::max(0.0f, std::min(1.0f, snap.jrWindowProgress));
         float cx = g_screenW * 0.5f, cy = g_screenH * 0.5f;
         float cr = (22.0f - 8.5f * jrProg) * uiScale;
@@ -2790,7 +2600,7 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
     //    (UI/Mesh/ui1008/Enemy_HP_Target_V2 + Noise_ALP.tex, see DrawLockOnRing2D).
 
     // 3b. Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) [F] TAKE YAMATO Prompt
-    if (!gameMenuOpen && snap.shrinePromptActive) {
+    if (gameplayOk && snap.shrinePromptActive) {
         char keyCh = 'F';
         if ((g_cfg.shrineInteractKeyVK >= 'A' && g_cfg.shrineInteractKeyVK <= 'Z') ||
             (g_cfg.shrineInteractKeyVK >= '0' && g_cfg.shrineInteractKeyVK <= '9')) {
@@ -2825,15 +2635,7 @@ void BuildHud2D(const RenderFrameSnapshot& snap) {
         PushText2D(tx + kw + gap, ty, sc, actionTxt, 0.92f, 0.96f, 1.00f, 1.00f);
     }
 
-    // 4. Status toast (for Resonance imprint or DT notice)
-    if (g_state.statusMsg[0] && GetTickCount64() < g_state.statusMsgUntilMs) {
-        float sc = 2.0f * uiScale;
-        float tw = float(std::strlen(g_state.statusMsg)) * 6.0f * sc;
-        float tx = (g_screenW - tw) * 0.5f;
-        float ty = g_screenH * 0.14f;
-        PushSkewQuad2D(tx - 12.0f, ty - 8.0f, tw + 24.0f, 7.0f * sc + 16.0f, 4.0f, 0.06f, 0.03f, 0.12f, 0.85f);
-        PushText2D(tx, ty, sc, g_state.statusMsg, 0.85f, 0.72f, 1.0f, 1.0f);
-    }
+    // 4. Status toast is rendered in Pass 2C via g_ui2D (full CJK + English crisp UTF-8 rendering!)
 
     // 5. Optional F9 Tuning Panel (only when EnableTuningMenu=1)
     if (g_menuOpen) {
@@ -3110,7 +2912,7 @@ void Push3DSoftFilament(std::vector<ColorVertex3D>& dst, const Vec3& p0, const V
 
 // Pass 1 (Depth-Tested 3D World Space): Draw Burst Starburst + HDR Bloom Cloud + Diffraction Halo + Soft Filaments!
 void Build3DDrawBurstAtAnchor(const RenderFrameSnapshot& snap, const Vec3& camR, const Vec3& camU, const Vec3& camF) {
-    if (!g_vfxGpuReady || !g_state.holdingYamato || !snap.hasCamera) return;
+    if (!g_vfxGpuReady || !snap.holdingYamato || !snap.hasValidWorldCamera) return;
 
     // Compact bridge [u = 0.00..0.10, max 0.26] + detect active sphere to avoid duplicate Mode 6 / central starburst stacking!
     float bridgeA = 0.0f;
@@ -3216,7 +3018,7 @@ void Build2DVfxFlares(const RenderFrameSnapshot& snap) {
 
     // 1. Subtle cool peripheral contrast vignette during JC/JJC draw burst (center & 1P hands remain clean)
     float vigA = std::min(0.11f, std::max(snap.jcBurstVignette * 0.72f, g_state.jcDrawFlashAlpha * 0.09f));
-    if (g_state.holdingYamato && vigA > 0.01f) {
+    if (snap.holdingYamato && vigA > 0.01f) {
         float padX = g_screenW * 0.14f;
         float padY = g_screenH * 0.12f;
         PushSkewQuad2D(0.0f, 0.0f, g_screenW, padY, 0.0f, 0.02f, 0.05f, 0.10f, vigA);
@@ -3227,7 +3029,7 @@ void Build2DVfxFlares(const RenderFrameSnapshot& snap) {
 
     // 2. 1P Hilt / Tsuba Glint & Vivid DMC5 Prismatic Diffraction Ring + Anamorphic Streak (strictly anchored to visible 1P hilt!)
     float hiltA = std::max(g_state.sheathFlashAlpha, g_state.jcClickFlashAlpha * 0.92f);
-    if (g_state.holdingYamato && hiltA > 0.02f && snap.hasCamera && snap.hiltPosValid) {
+    if (snap.holdingYamato && hiltA > 0.02f && snap.hasValidWorldCamera && snap.hiltPosValid) {
         float sx = 0.0f, sy = 0.0f;
         if (ProjectWorldToScreen(snap.viewProj, snap.hiltWorldPos, sx, sy) &&
             sx >= 0.03f * g_screenW && sx <= 0.97f * g_screenW &&
@@ -3337,7 +3139,7 @@ void ComputeClampedSphereRadiusPair(const RenderFrameSnapshot& snap, const Vec3&
 }
 
 void BuildMirageBladeTrails(const RenderFrameSnapshot& snap) {
-    if (!snap.hasCamera) return;
+    if (!snap.hasValidWorldCamera) return;
     for (const auto& b : snap.blades) {
         if (b.occluded || !b.trailOn || b.alpha <= 0.02f) continue;
         Vec3 tailEnd = {b.pos.x - b.fwd.x * 0.95f, b.pos.y - b.fwd.y * 0.95f, b.pos.z - b.fwd.z * 0.95f};
@@ -4116,7 +3918,7 @@ void DrawGlassDebrisForSphere(const RenderFrameSnapshot& snap, const Vec3& camR,
 }
 
 void HandleTuningMenuKeys() {
-    if (!g_cfg.enableTuningMenu) {
+    if (!g_cfg.enableTuningMenu || YamatoUpgradeUI::IsOpen()) {
         g_menuOpen = false;
         return;
     }
@@ -4152,64 +3954,9 @@ void HandleTuningMenuKeys() {
     g_upWas = up; g_dnWas = dn; g_ltWas = lt; g_rtWas = rt;
 }
 
-void DrawYamatoScabbard3D(const RenderFrameSnapshot& snap) {
-    const YamatoScabbardVisual& sc = snap.scabbard;
-    if (!g_scabbardGpuReady || !g_vsScabbard || !g_psScabbard || !g_ilBlade ||
-        !g_cbScabbard || !g_vbScabbardMesh || !g_ibScabbardMesh || !g_srvScabbardTex ||
-        !sc.visible || sc.alpha <= 0.01f) {
-        return;
-    }
-
-    // Preserve bone handedness from r_handholder while keeping orthonormal unit basis
-    Vec3 ay = Norm3(sc.axisY, {0.0f, 1.0f, 0.0f});
-    float dzy = sc.axisZ.x * ay.x + sc.axisZ.y * ay.y + sc.axisZ.z * ay.z;
-    Vec3 az = Norm3({sc.axisZ.x - ay.x * dzy, sc.axisZ.y - ay.y * dzy, sc.axisZ.z - ay.z * dzy},
-                    Cross3(Norm3(sc.axisX, {1.0f, 0.0f, 0.0f}), ay));
-    float dxy = sc.axisX.x * ay.x + sc.axisX.y * ay.y + sc.axisX.z * ay.z;
-    float dxz = sc.axisX.x * az.x + sc.axisX.y * az.y + sc.axisX.z * az.z;
-    Vec3 ax = Norm3({sc.axisX.x - ay.x * dxy - az.x * dxz,
-                     sc.axisX.y - ay.y * dxy - az.y * dxz,
-                     sc.axisX.z - ay.z * dxy - az.z * dxz}, Cross3(ay, az));
-    float uScale = (sc.scale > 0.05f && sc.scale < 5.0f) ? sc.scale : 1.0f;
-
-    ScabbardCBData cb{};
-    cb.worldRow0[0] = ax.x * uScale; cb.worldRow0[1] = ax.y * uScale; cb.worldRow0[2] = ax.z * uScale; cb.worldRow0[3] = 0.0f;
-    cb.worldRow1[0] = ay.x * uScale; cb.worldRow1[1] = ay.y * uScale; cb.worldRow1[2] = ay.z * uScale; cb.worldRow1[3] = 0.0f;
-    cb.worldRow2[0] = az.x * uScale; cb.worldRow2[1] = az.y * uScale; cb.worldRow2[2] = az.z * uScale; cb.worldRow2[3] = 0.0f;
-    cb.worldRow3[0] = sc.origin.x;   cb.worldRow3[1] = sc.origin.y;   cb.worldRow3[2] = sc.origin.z;   cb.worldRow3[3] = 1.0f;
-    std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
-    cb.camPosAndAlpha[0] = snap.camPos.x; cb.camPosAndAlpha[1] = snap.camPos.y;
-    cb.camPosAndAlpha[2] = snap.camPos.z; cb.camPosAndAlpha[3] = std::min(1.0f, sc.alpha);
-    Vec3 sun = Norm3({-0.35f, 0.85f, 0.40f});
-    cb.lightAndSrgb[0] = sun.x; cb.lightAndSrgb[1] = sun.y; cb.lightAndSrgb[2] = sun.z;
-    cb.lightAndSrgb[3] = g_rtvIsSrgb ? 1.0f : 0.0f;
-
-    g_ctx->VSSetShader(g_vsScabbard, nullptr, 0);
-    g_ctx->PSSetShader(g_psScabbard, nullptr, 0);
-    g_ctx->IASetInputLayout(g_ilBlade);
-    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    UINT st = sizeof(Vertex3D), of = 0;
-    g_ctx->IASetVertexBuffers(0, 1, &g_vbScabbardMesh, &st, &of);
-    g_ctx->IASetIndexBuffer(g_ibScabbardMesh, DXGI_FORMAT_R16_UINT, 0);
-    g_ctx->VSSetConstantBuffers(0, 1, &g_cbScabbard);
-    g_ctx->PSSetConstantBuffers(0, 1, &g_cbScabbard);
-    g_ctx->PSSetShaderResources(0, 1, &g_srvScabbardTex);
-    g_ctx->PSSetSamplers(0, 1, &g_sampLinear);
-    FLOAT zeroBF[4] = {0, 0, 0, 0};
-    g_ctx->OMSetBlendState(g_blendAlpha, zeroBF, 0xFFFFFFFF);
-    g_ctx->OMSetDepthStencilState((sc.alpha >= 0.98f) ? g_dss3DReadWrite : g_dss3DReadOnly, 0);
-
-    D3D11_MAPPED_SUBRESOURCE mp{};
-    if (SUCCEEDED(g_ctx->Map(g_cbScabbard, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
-        std::memcpy(mp.pData, &cb, sizeof(cb));
-        g_ctx->Unmap(g_cbScabbard, 0);
-        g_ctx->DrawIndexed(g_scabbardIdxCnt, 0, 0);
-    }
-}
-
 void DrawLockOnRing2D(const RenderFrameSnapshot& snap) {
     if (!g_vsLockOnRing || !g_psLockOnRing || !g_cbLockOnRing || !g_blendPremul) return;
-    if (!snap.hasCamera || (!snap.lockOn.active && !snap.lockOn.fadingOut)) return;
+    if (!snap.hasValidWorldCamera || (!snap.lockOn.active && !snap.lockOn.fadingOut)) return;
 
     float cx = 0.0f, cy = 0.0f;
     if (!ProjectWorldToScreen(snap.viewProj, snap.lockOn.targetChestPos, cx, cy)) return;
@@ -4303,6 +4050,9 @@ void RenderFrame(IDXGISwapChain* sc) {
     HandleTuningMenuKeys();
 
     if (!g_cfg.enableOverlay) {
+        if (YamatoUpgradeUI::IsOpen()) {
+            YamatoUpgradeUI::ForceClose();
+        }
         ResetFrameDepthTracking();
         return;
     }
@@ -4323,46 +4073,149 @@ void RenderFrame(IDXGISwapChain* sc) {
     g_vfx3DBatches.clear();
     g_vfx2DBatches.clear();
 
-    bool gameMenuOpen = YamatoCombat::IsGameMenuOpen();
+    // Unified 5-fold real-time gameplay gate (blocks ALL combat 3D/2D passes during menus, loading screens, fades, and cutscenes!)
+    const bool upgradeOpen  = YamatoUpgradeUI::IsOpen();
+    const bool anyGameMenu  = snap.isGameMenuOpen || YamatoCombat::IsGameMenuOpen();
+    const bool validPlayer  = snap.hasValidLocalPlayer;
+    const bool validCam     = snap.hasValidWorldCamera;
+    const bool inFreeze     = snap.inCutsceneOrFreeze;
+    const bool gameplayOk   = !anyGameMenu && !upgradeOpen && validPlayer && validCam && !inFreeze;
+    const bool holdingYam   = snap.holdingYamato;
+
     std::vector<SortedSphere> sortedSpheres;
     Vec3 camR{}, camU{}, camF{};
-    if (!gameMenuOpen) {
-        if (snap.hasCamera) {
-            ComputeCamBasis(snap, camR, camU);
-            camF = Norm3(snap.camFwd, {0.0f, 0.0f, 1.0f});
-            BuildMirageBladeTrails(snap);
+    if (gameplayOk) {
+        ComputeCamBasis(snap, camR, camU);
+        camF = Norm3(snap.camFwd, {0.0f, 0.0f, 1.0f});
+        BuildMirageBladeTrails(snap);
+        if (holdingYam) {
             Build3DDrawBurstAtAnchor(snap, camR, camU, camF);
-            if (!snap.spheres.empty()) {
-                for (const auto& sp : snap.spheres) {
-                    if (sp.ageSec < 0.0f || sp.ageSec >= sp.durationSec) continue;
-                    float u = sp.ageSec / std::max(0.05f, sp.durationSec);
-                    float baseR = 0.0f, orbR = 0.0f;
-                    ComputeClampedSphereRadiusPair(snap, camU, sp, u, baseR, orbR);
-                    Vec3 d = {sp.center.x - snap.camPos.x, sp.center.y - snap.camPos.y, sp.center.z - snap.camPos.z};
-                    float dsq = d.x * d.x + d.y * d.y + d.z * d.z;
-                    sortedSpheres.push_back({&sp, dsq, baseR, orbR, u});
-                }
-                // Back-to-front (and oldest first on equal distance) so newer spheres render cleanly over older ones
-                std::sort(sortedSpheres.begin(), sortedSpheres.end(), [](const SortedSphere& a, const SortedSphere& b) {
-                    if (std::fabs(a.camDistSq - b.camDistSq) > 0.04f) return a.camDistSq > b.camDistSq;
-                    return a.sp->ageSec > b.sp->ageSec;
-                });
+        }
+        if (!snap.spheres.empty()) {
+            for (const auto& sp : snap.spheres) {
+                if (sp.ageSec < 0.0f || sp.ageSec >= sp.durationSec) continue;
+                float u = sp.ageSec / std::max(0.05f, sp.durationSec);
+                float baseR = 0.0f, orbR = 0.0f;
+                ComputeClampedSphereRadiusPair(snap, camU, sp, u, baseR, orbR);
+                Vec3 d = {sp.center.x - snap.camPos.x, sp.center.y - snap.camPos.y, sp.center.z - snap.camPos.z};
+                float dsq = d.x * d.x + d.y * d.y + d.z * d.z;
+                sortedSpheres.push_back({&sp, dsq, baseR, orbR, u});
+            }
+            // Back-to-front (and oldest first on equal distance) so newer spheres render cleanly over older ones
+            std::sort(sortedSpheres.begin(), sortedSpheres.end(), [](const SortedSphere& a, const SortedSphere& b) {
+                if (std::fabs(a.camDistSq - b.camDistSq) > 0.04f) return a.camDistSq > b.camDistSq;
+                return a.sp->ageSec > b.sp->ageSec;
+            });
+        }
+        if (holdingYam) {
+            Build2DVfxFlares(snap);
+        }
+    }
+    BuildHud2D(snap, gameplayOk, holdingYam);
+
+    // Compute monotonic frame dt for DMC5 DT Gauge shimmer, transient Orb HUD state machine, and Upgrade UI
+    if (g_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&g_qpcFreq);
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    float frameDtSec = 0.016f;
+    if (g_lastFrameQpc.QuadPart != 0 && g_qpcFreq.QuadPart > 0) {
+        double d = double(nowQpc.QuadPart - g_lastFrameQpc.QuadPart) / double(g_qpcFreq.QuadPart);
+        frameDtSec = static_cast<float>(std::max(0.001, std::min(0.10, d)));
+    }
+    g_lastFrameQpc = nowQpc;
+    g_hudAnimTimeSec += frameDtSec;
+
+    // Pass 2C queuing: Authentic DMC5 Vergil DT Gauge + Top-Right Transient Orb HUD + ESC Pause Entry / DMC5 Upgrade UI
+    if (g_ui2D.IsReady()) {
+        g_ui2D.BeginFrame(g_screenW, g_screenH, g_rtvIsSrgb);
+        YamatoHudDmc5::YfxTextureTable yfxTex{
+            g_vfxAllSRVs.empty() ? nullptr : g_vfxAllSRVs.data(),
+            g_vfxAllW.empty()    ? nullptr : g_vfxAllW.data(),
+            g_vfxAllH.empty()    ? nullptr : g_vfxAllH.data(),
+            static_cast<int>(g_vfxAllSRVs.size())
+        };
+
+        // 1. Authentic DMC5 Vergil DT Gauge (3..10 dynamic runes, strictly hidden in menus/upgrade UI/loading/cutscene)
+        if (gameplayOk && g_cfg.showDtBar && holdingYam) {
+            float uiScale = g_screenH / 1080.0f;
+            YamatoHudDmc5::DtGaugeParams dp{};
+            dp.maxRunes      = std::max(3, std::min(10, snap.dtMaxRunes > 0 ? snap.dtMaxRunes : YamatoProgression::GetCurrentDtMaxRunes()));
+            dp.currentRunes  = snap.dtCurrentRunes;
+            dp.flashAlpha    = std::min(1.0f, snap.dtFlashTimer * 2.2f);
+            dp.animTimeSec   = g_hudAnimTimeSec;
+            dp.baseX         = 60.0f * uiScale;
+            dp.baseY         = 138.0f * uiScale;
+            dp.scale         = uiScale;
+            dp.masterAlpha   = 1.0f;
+            dp.showNextGhost = false;
+            YamatoHudDmc5::DrawVergilDtGauge(g_ui2D, yfxTex, dp);
+        }
+
+        // 2. Top-Right Transient Red/Purple Orb HUD (strictly left of minimap + 5-fold hard gate)
+        {
+            YamatoProgression::OrbHudEventState orbEv = YamatoProgression::GetOrbHudEventState();
+            YamatoHudDmc5::OrbHudFrameInput orbIn{};
+            orbIn.dtSec               = frameDtSec;
+            orbIn.screenW             = g_screenW;
+            orbIn.screenH             = g_screenH;
+            orbIn.redOrbs             = orbEv.currentRedOrbs;
+            orbIn.purpleOrbs          = orbEv.currentPurpleOrbs;
+            orbIn.changeSeq           = orbEv.changeSeq;
+            orbIn.gainSeq             = orbEv.gainSeq;
+            orbIn.lastRedDelta        = orbEv.lastRedDelta;
+            orbIn.lastPurpleDelta     = orbEv.lastPurpleDelta;
+            orbIn.totalRedGained      = orbEv.totalRedGained;
+            orbIn.totalPurpleGained   = orbEv.totalPurpleGained;
+            orbIn.lastFromUpgradeUi   = orbEv.lastFromUpgradeUi;
+            orbIn.offsetX             = g_cfg.orbHudOffsetX;
+            orbIn.offsetY             = g_cfg.orbHudOffsetY;
+            orbIn.scale               = g_cfg.orbHudScale;
+            orbIn.isGameMenuOpen      = anyGameMenu;
+            orbIn.isUpgradeUiOpen     = upgradeOpen;
+            orbIn.hasValidLocalPlayer = validPlayer;
+            orbIn.hasValidWorldCamera = validCam;
+            orbIn.inCutsceneOrFreeze  = inFreeze;
+            YamatoHudDmc5::UpdateAndDrawOrbHud(g_ui2D, yfxTex, orbIn);
+        }
+
+        // 2b. Crisp UTF-8 CJK + English status toast (skill lock notice, config saved, etc.)
+        if (!upgradeOpen && g_state.statusMsg[0] && GetTickCount64() < g_state.statusMsgUntilMs) {
+            float uiScale = g_screenH / 1080.0f;
+            float pxH = 21.0f * uiScale;
+            std::wstring wmsg = YamatoHudDmc5::Utf8ToWide(g_state.statusMsg);
+            if (!wmsg.empty()) {
+                float tw = g_ui2D.MeasureTextW(wmsg.c_str(), pxH, true, false);
+                float padX = 22.0f * uiScale;
+                float padY = 10.0f * uiScale;
+                float bw = tw + padX * 2.0f;
+                float bh = pxH + padY * 2.0f;
+                float bx = (g_screenW - bw) * 0.5f;
+                float by = g_screenH * 0.135f;
+                g_ui2D.DrawAngularPanel(bx, by, bw, bh, 7.0f * uiScale,
+                                        YamatoHudDmc5::UiColor::FromHex(0x0E1628, 0.90f),
+                                        YamatoHudDmc5::UiColor::FromHex(0x080D18, 0.92f),
+                                        YamatoHudDmc5::UiColor::FromHex(0x52C8FF, 0.85f),
+                                        YamatoHudDmc5::UiColor::FromHex(0x88EAFF, 0.95f));
+                g_ui2D.DrawTextShadowW(bx + padX, by + padY - 1.0f * uiScale, pxH, wmsg.c_str(),
+                                       YamatoHudDmc5::UiColor::FromHex(0xE8F4FF, 1.0f), true, false);
             }
         }
-        Build2DVfxFlares(snap);
-    }
-    BuildHud2D(snap);
 
-    bool hasScabbard = !gameMenuOpen && snap.hasCamera && g_scabbardGpuReady && snap.scabbard.visible && snap.scabbard.alpha > 0.01f;
-    bool has3DBlades = !gameMenuOpen && snap.hasCamera && g_bladeGpuReady && !snap.blades.empty();
-    bool hasSpheres  = !gameMenuOpen && snap.hasCamera && !sortedSpheres.empty();
-    bool hasBladeTrl = !gameMenuOpen && snap.hasCamera && !g_verts3DAdd.empty();
-    bool has3DBurst    = !gameMenuOpen && snap.hasCamera && g_vfxGpuReady && !g_vfx3DBatches.empty();
-    bool hasTex2D      = !gameMenuOpen && g_vfxGpuReady && !g_vfx2DBatches.empty();
-    bool hasLockOnRing = !gameMenuOpen && snap.hasCamera && (snap.lockOn.active || snap.lockOn.fadingOut) &&
+        // 3. ESC Pause Menu Entry ("阎魔刀强化") & Full-Screen DMC5 Upgrade UI
+        YamatoUpgradeUI::UpdateAndRender(g_ui2D, yfxTex, snap, g_screenW, g_screenH, frameDtSec);
+    }
+
+    bool has3DBlades   = gameplayOk && g_bladeGpuReady && !snap.blades.empty();
+    bool hasSpheres    = gameplayOk && !sortedSpheres.empty();
+    bool hasBladeTrl   = gameplayOk && !g_verts3DAdd.empty();
+    bool has3DBurst    = gameplayOk && holdingYam && g_vfxGpuReady && !g_vfx3DBatches.empty();
+    bool hasTex2D      = gameplayOk && holdingYam && g_vfxGpuReady && !g_vfx2DBatches.empty();
+    bool hasLockOnRing = gameplayOk && holdingYam && g_cfg.showLockOnReticle &&
+                         (snap.lockOn.active || snap.lockOn.fadingOut) &&
                          g_vsLockOnRing && g_psLockOnRing && g_cbLockOnRing && g_blendPremul;
     bool has2D         = !g_verts2D.empty();
-    if (!hasScabbard && !has3DBlades && !hasSpheres && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D) {
+    bool hasUi2D       = g_ui2D.IsReady() && g_ui2D.HasQueuedDraws();
+    if (!has3DBlades && !hasSpheres && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D) {
         ResetFrameDepthTracking();
         g_inOurRender = false;
         return;
@@ -4428,12 +4281,12 @@ void RenderFrame(IDXGISwapChain* sc) {
     FLOAT zeroBF[4] = {0, 0, 0, 0};
 
     // -----------------------------------------------------------------
-    // Pass 1: Real Scene + 1P Depth Occlusion -> Scabbard -> GrabPass -> Mirage Blades -> Burst -> Per-Sphere VFX
+    // Pass 1: Real Scene + 1P Depth Occlusion -> GrabPass -> Mirage Blades -> Burst -> Per-Sphere VFX
     // -----------------------------------------------------------------
-    if (hasScabbard || has3DBlades || hasSpheres || hasBladeTrl || has3DBurst) {
+    if (has3DBlades || hasSpheres || hasBladeTrl || has3DBurst) {
         const Vec3* firstSpCenter = sortedSpheres.empty() ? nullptr : &sortedSpheres.back().sp->center;
         ID3D11DepthStencilView* activeDSV = nullptr;
-        if (CompositeCapturedSceneDepth(snap, gameMenuOpen, firstSpCenter) && g_workingDSV) {
+        if (CompositeCapturedSceneDepth(snap, !gameplayOk, firstSpCenter) && g_workingDSV) {
             activeDSV = g_workingDSV;
         } else {
             if (hasSpheres) {
@@ -4452,15 +4305,7 @@ void RenderFrame(IDXGISwapChain* sc) {
             }
         }
 
-        // Draw Capcom 3D Yamato Scabbard BEFORE GrabPass so sheathed/lowered scabbard writes depth & enters GrabPass cleanly
-        if (activeDSV && hasScabbard) {
-            g_ctx->RSSetViewports(1, &vp);
-            g_ctx->RSSetState(g_rsNoCull);
-            g_ctx->OMSetRenderTargets(1, &g_rtv, activeDSV);
-            DrawYamatoScabbard3D(snap);
-        }
-
-        // Conditional BackBuffer GrabPass (before drawing any spheres/shards, after 3D scabbard!)
+        // Conditional BackBuffer GrabPass (before drawing any spheres/shards!)
         bool grabPassReady = false;
         if (hasSpheres && g_vfxGpuReady && g_sceneCopyTex && g_sceneCopySRV) {
             g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -4606,6 +4451,14 @@ void RenderFrame(IDXGISwapChain* sc) {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Pass 2C: Authentic DMC5 Vergil DT Gauge, Transient Orb HUD, ESC Pause Entry & Upgrade UI
+    // -----------------------------------------------------------------
+    if (hasUi2D) {
+        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+        g_ui2D.Flush();
+    }
+
     // Restore complete DX11 state cleanly (including all 5 SRV slots & 2 Sampler slots!)
     g_ctx->OMSetRenderTargets(1, &oldRTV, oldDSV);
     SafeRelease(oldRTV); SafeRelease(oldDSV);
@@ -4732,7 +4585,7 @@ void Uninstall() {
 }
 
 bool IsMenuOpen() {
-    return g_menuOpen;
+    return g_menuOpen || YamatoUpgradeUI::IsOpen();
 }
 
 } // namespace YamatoRenderer

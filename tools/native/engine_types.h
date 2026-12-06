@@ -130,4 +130,23 @@ struct RenderFrameSnapshot {
     // Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) interact prompt
     bool  shrinePromptActive   = false;
     Vec3  shrinePromptWorldPos = {0.0f, 0.0f, 0.0f};
+
+    // 5-fold HUD gate, ESC pause menu probe, ownership & progression telemetry
+    int32_t menuState           = 0;     // CMenuLevel +0xA8C (EMenuState: 0=none, 1=common, 2=main, 3=ingame_sp, 4=ingame_mp)
+    int32_t activeMenuScreenId  = -1;    // CMenuLevel +0xA98 (-1 when gameplay)
+    int32_t overlayMenuScreenId = -1;    // CMenuLevel +0xAA0 (-1 when none)
+    int32_t menuMode            = 0;     // CMenuLevel +0xAA4 (0 when closed)
+    bool    isGameMenuOpen      = false; // True if any DL1 menu/overlay is open (+A98!=-1 || +AA0!=-1 || +AA4!=0)
+    bool    isEscPauseMainPage  = false; // True strictly on in-game ESC pause main page
+    bool    upgradeUiOpen       = false; // Mirror of g_upgradeUiOpen
+    bool    hasValidLocalPlayer = false; // True when LocalPlayer pointer is valid in world
+    bool    hasValidWorldCamera = false; // True when active world camera matrix is valid (mirror of hasCamera)
+    bool    inCutsceneOrFreeze  = false; // True during cutscenes / full-screen dialogue / sleep freeze
+    bool    hasYamatoOwned      = false; // True when player owns DMC5_Yamato (equipped or in inventory)
+    bool    holdingYamato       = false; // True when DMC5_Yamato is equipped in hand
+    int32_t survivorLevel       = 1;     // Clamped StatusLevel 1..25
+    float   survivorOrbMul      = 1.0f;  // kSurvivorOrbMul[survivorLevel - 1] (1.00..12.00)
+    int32_t dtMaxRunes          = 3;     // Current DT max runes (3..10)
+    float   dtCurrentRunes      = 3.0f;  // Current DT fill (0.0 .. dtMaxRunes)
+    float   dtFlashTimer        = 0.0f;  // Flash pulse timer on Noto click / DT expansion
 };

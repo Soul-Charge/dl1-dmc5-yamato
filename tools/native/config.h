@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -22,14 +23,15 @@ struct YamatoConfig {
 
     // Audio
     float masterSfxVolume        = 0.85f;
+    bool  enableOrbDropSfx       = true;
 
-    // Devil Trigger (DT) Gauge — Phase 1 fixed 10-rune max
-    int   dtMaxRunes             = 10;    // 10 segments (1000.0 pts each -> 10000.0 max)
-    float dtInitialRunes         = 3.0f;  // start with 3 runes (or full in test panel)
+    // Devil Trigger (DT) Gauge — Dynamic 3..10 runes driven by yamato_progression.ini
+    int   dtMaxRunes             = 3;     // Synced to YamatoProgression::DtMaxRunes (3..10, initial 3)
+    float dtInitialRunes         = 3.0f;  // Start with 3 runes (clamped to dtMaxRunes)
     float styleRankMul           = 1.0f;  // Phase 3 hook point (D..SSS multiplier)
-    float dtGainHitSlash         = 0.08f; // minor DT on melee hit
-    float dtGainHitMirage        = 0.04f; // minor DT on mirage blade hit
-    float dtGainPerfectJjc       = 0.35f; // bonus DT on Just Judgement Cut
+    float dtGainHitSlash         = 0.08f; // Minor DT on melee hit
+    float dtGainHitMirage        = 0.0f;  // Spec locked: Mirage Blade normal/skill hits grant 0 DT
+    float dtGainPerfectJjc       = 0.35f; // Bonus DT on Just Judgement Cut
     float dtGainNotoShort        = 0.50f; // Combo A-1 / A-2 short sheath click
     float dtGainNotoFull         = 1.20f; // Combo A-3 full Chiburi + Noto click
     float dtGainNotoSkill        = 0.85f; // Rapid / Upper / Void / Aerial Cleave Noto click
@@ -56,39 +58,52 @@ struct YamatoConfig {
     float jjcFinisherForce       = 195.0f; // Ragdoll burst launch force on JJC #3 9th (final) hit
 
     // Yamato Iai Melee Multipliers & Ranges
-    float comboA1DamageMul       = 0.90f;
-    float comboA2DamageMul       = 1.05f;
-    float comboA3DamageMul       = 1.65f;  // Dual cross slash
+    float comboA1DamageMul       = 1.00f;  // IaiSlash single-draw multiplier (1.00x; key kept for INI compat)
+    float comboA2DamageMul       = 1.05f;  // DEPRECATED (silent compat only)
+    float comboA3DamageMul       = 1.65f;  // DEPRECATED (silent compat only)
     float rapidSlashDamageMul    = 1.35f;
     float rapidSlashDashDist     = 6.8f;
-    float upperSlashDamageMul    = 1.30f;
-    float voidSlashDamageMul     = 1.40f;
-    float voidSlashSlowSec       = 3.2f;
-    float aerialCleaveDamageMul  = 1.55f;
+    float upperSlashDamageMul    = 1.30f;  // DEPRECATED (silent compat only)
+    float voidSlashDamageMul     = 1.40f;  // DEPRECATED (silent compat only)
+    float voidSlashSlowSec       = 3.2f;   // DEPRECATED (silent compat only)
+    float aerialCleaveDamageMul  = 1.55f;  // DEPRECATED (silent compat only)
 
     // Lock-on system
     float lockOnMaxRange         = 25.0f;
     float lockOnBreakRange       = 28.0f;
 
-    // Mirage Blades (Fixed damage, stuck-on-wall 2.0s, stuck-on-zombie until timeout or IsDead())
-    float mirageFixedDamage      = 360.0f; // Fixed damage per Mirage Blade hit (not velocity-based!)
-    bool  mirageScaleWithResonance = false; // Strict fixed damage by default per user spec (toggleable in INI)
-    float mirageWallStickSec     = 2.0f;   // Disappear 2.0s after hitting wall/ground
-    float mirageEnemyStickSec    = 3.5f;   // Disappear after 3.5s OR immediately on zombie death!
-    float mirageProjectileSpeed  = 46.0f;  // m/s
-    float mirageHoldThresholdMs  = 320.0f; // Hold RMB >= 320ms for 1-DT formations
-    float spiralRadius           = 1.42f;
-    float spiralDurationSec      = 9.0f;
-    int   spiralHitsPerBlade     = 3;
-    float stormRingRadius        = 1.90f;
-    float stormHoverSec          = 0.52f;
-    float stormLaunchForce       = 220.0f;
-    float heavyRainHeight        = 5.5f;
-    float heavyRainRadius        = 2.8f;
-    float heavyRainPinSec        = 2.8f;
+    // Mirage Blades (Damage driven by YamatoProgression 12-tier table; stuck-on-wall 2.0s)
+    float mirageFixedDamage        = 360.0f; // DEPRECATED (silent compat only; combat uses kMirageDmg[lv-1])
+    bool  mirageScaleWithResonance = false;  // DEPRECATED (silent compat only; combat never scales with resonance)
+    float mirageNormalCooldownSec  = 0.18f;  // Spec locked: 0.18s normal shot CD (max ~5.5 shots/s)
+    float mirageWallStickSec       = 2.0f;   // Disappear 2.0s after hitting wall/ground
+    float mirageEnemyStickSec      = 3.5f;   // Disappear after 3.5s OR immediately on zombie death!
+    float mirageProjectileSpeed    = 46.0f;  // m/s
+    float mirageHoldThresholdMs    = 320.0f; // Hold RMB >= 320ms for 1-DT formations
+    float spiralRadius             = 1.42f;
+    float spiralDurationSec        = 9.0f;
+    int   spiralHitsPerBlade       = 3;
+    float stormRingRadius          = 1.90f;
+    float stormHoverSec            = 0.52f;
+    float stormLaunchForce         = 220.0f;
+    float heavyRainHeight          = 5.5f;
+    float heavyRainRadius          = 2.8f;
+    float heavyRainPinSec          = 2.8f;
 
-    // Resonance persisted damage override (saved when using Craftplan_DMC5_Yamato_Resonance)
-    float yamatoResonanceDmg     = 0.0f;
+    // DEPRECATED legacy resonance field (silent compat only; never overrides combat damage)
+    float yamatoResonanceDmg       = 0.0f;
+
+    // [Progression] synced preset preference (0=55, 1=80 default, 2=125)
+    int   purpleOrbPreset          = 1;
+
+    // [OrbHud] Top-right transient Red/Purple Orb HUD layout tuning
+    float orbHudOffsetX            = 0.0f;
+    float orbHudOffsetY            = 0.0f;
+    float orbHudScale              = 1.0f;
+
+    // [UpgradeUI] ESC Pause Menu entry & DMC5 Upgrade UI options
+    bool  upgradeUiAllowWithoutYamato   = false;
+    int   escPauseMainScreenIdOverride  = -1; // -1 = use verified engine default screen ID
 
     // Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato acquisition)
     bool  shrineEnabled          = true;
@@ -121,7 +136,7 @@ struct YamatoRuntimeState {
     bool uiMenuActive      = false;
     bool holdingYamato     = false;
 
-    float dtCurrentRunes    = 3.0f; // 0.0 .. dtMaxRunes (10.0)
+    float dtCurrentRunes    = 3.0f; // 0.0 .. dtMaxRunes (3..10)
     float dtFlashTimer      = 0.0f; // flashes purple/white when Noto click restores DT!
     float sheathFlashAlpha  = 0.0f; // 0..1 blue-white cross flash when Just window opens!
     float jcDrawFlashAlpha  = 0.0f; // 0..1 explosive ~110ms (6f) JC/JJC draw starburst + anamorphic flare!
@@ -129,18 +144,36 @@ struct YamatoRuntimeState {
     float jcClickFlashAlpha = 0.0f; // 0..1 crisp cyan sheath-click glint on Noto return!
     int   currentJjcChain   = 0;
 
+    // 5-fold HUD gate, ESC pause menu probe, ownership & progression telemetry
+    bool    upgradeUiOpen       = false; // Mirror of g_upgradeUiOpen
+    int32_t menuState           = 0;     // CMenuLevel +0xA8C (EMenuState)
+    int32_t activeMenuScreenId  = -1;    // CMenuLevel +0xA98 (-1 when closed)
+    int32_t overlayMenuScreenId = -1;    // CMenuLevel +0xAA0 (-1 when none)
+    int32_t menuMode            = 0;     // CMenuLevel +0xAA4 (0 when closed)
+    bool    isGameMenuOpen      = false; // True if any DL1 menu/overlay is open
+    bool    isEscPauseMainPage  = false; // True strictly on in-game ESC pause main screen
+    bool    hasValidLocalPlayer = false; // True when LocalPlayer pointer is valid in world
+    bool    hasValidWorldCamera = false; // True when active world camera matrix is valid
+    bool    inCutsceneOrFreeze  = false; // True during cutscenes / dialogue / sleep freeze
+    bool    hasYamatoOwned      = false; // True when player owns DMC5_Yamato (equipped or in inventory)
+    int32_t survivorLevel       = 1;     // Clamped StatusLevel 1..25
+    float   survivorOrbMul      = 1.0f;  // kSurvivorOrbMul[survivorLevel - 1]
+
     char      statusMsg[128]   = {};
     ULONGLONG statusMsgUntilMs = 0;
 };
 
 extern YamatoConfig       g_cfg;
 extern YamatoRuntimeState g_state;
+extern std::atomic<bool>  g_upgradeUiOpen; // Shared flag controlled by yamato_upgrade_ui, read by combat & HUD gate
 extern char               g_gameDir[MAX_PATH];
 extern char               g_modDir[MAX_PATH];
 extern char               g_iniPath[MAX_PATH];
 
 void LogInit(const char* gameDir);
 void LogMsg(const char* fmt, ...);
+void LogFlushPending();
+void LogFlushAndShutdown(bool isProcessDetach);
 void LoadConfig();
 void ReloadShrineConfig();
 void SaveConfig();

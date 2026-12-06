@@ -4,6 +4,8 @@
     [string]$Lang = "",
     [ValidateSet("", "cn", "en")]
     [string]$UiLang = "",
+    [ValidateRange(-1, 2)]
+    [int]$PurpleOrbPreset = -1,
     [switch]$NonInteractive
 )
 
@@ -18,6 +20,62 @@ $isEn = ($UiLang -eq "en")
 
 function Msg([string]$cn, [string]$en) {
     if ($isEn) { return $en } else { return $cn }
+}
+
+function Set-IniVal([string]$Path, [string]$Section, [string]$Key, [string]$Value) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $Path) {
+        foreach ($l in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+            $lines.Add($l)
+        }
+    }
+    $secLower = $Section.Trim().ToLowerInvariant()
+    $keyLower = $Key.Trim().ToLowerInvariant()
+    $secStart = -1
+    $secEnd   = $lines.Count
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $t = $lines[$i].Trim()
+        if ($t.StartsWith("[") -and $t.EndsWith("]")) {
+            $curSec = $t.Substring(1, $t.Length - 2).Trim().ToLowerInvariant()
+            if ($secStart -ge 0) {
+                $secEnd = $i
+                break
+            }
+            if ($curSec -eq $secLower) {
+                $secStart = $i
+            }
+        }
+    }
+    if ($secStart -lt 0) {
+        if ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim() -ne "") {
+            $lines.Add("")
+        }
+        $lines.Add("[$Section]")
+        $lines.Add("$Key=$Value")
+    } else {
+        $updated = $false
+        for ($i = $secStart + 1; $i -lt $secEnd; $i++) {
+            $t = $lines[$i].Trim()
+            if ($t.Length -eq 0 -or $t.StartsWith(";") -or $t.StartsWith("#")) { continue }
+            $eq = $t.IndexOf("=")
+            if ($eq -gt 0) {
+                $k = $t.Substring(0, $eq).Trim().ToLowerInvariant()
+                if ($k -eq $keyLower) {
+                    $lines[$i] = "$Key=$Value"
+                    $updated = $true
+                    break
+                }
+            }
+        }
+        if (-not $updated) {
+            $insIdx = $secEnd
+            while ($insIdx -gt ($secStart + 1) -and $lines[$insIdx - 1].Trim() -eq "") {
+                $insIdx--
+            }
+            $lines.Insert($insIdx, "$Key=$Value")
+        }
+    }
+    [System.IO.File]::WriteAllLines($Path, $lines, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -167,6 +225,51 @@ if ([string]::IsNullOrWhiteSpace($Lang)) {
 }
 Write-Host ""
 
+# 2b. Choose Purple Orb requirement preset for DT Gauge expansion (3->10 runes)
+$presetNamesCn = @{
+    0 = "稳健档 (满10格共 55 颗)"
+    1 = "耐玩档 (满10格共 80 颗 · 默认)"
+    2 = "硬核档 (满10格共 125 颗)"
+}
+$presetNamesEn = @{
+    0 = "Steady (55 Purple Orbs total)"
+    1 = "Standard (80 Purple Orbs total, default)"
+    2 = "Hardcore (125 Purple Orbs total)"
+}
+
+if ($PurpleOrbPreset -lt 0) {
+    if ($NonInteractive) {
+        $PurpleOrbPreset = 1
+    } else {
+        if ($isEn) {
+            Write-Host "Select Purple Orb requirement preset for DT Gauge expansion (3->10 runes):" -ForegroundColor Cyan
+            Write-Host "  [0] Steady   ( 55 Purple Orbs total : 2 / 3 /  5 /  8 / 10 / 12 / 15)"
+            Write-Host "  [1] Standard ( 80 Purple Orbs total : 2 / 4 /  6 / 10 / 14 / 20 / 24)  [Default, press Enter]"
+            Write-Host "  [2] Hardcore (125 Purple Orbs total : 3 / 5 / 10 / 15 / 22 / 30 / 40)"
+            Write-Host "  (Note: Can be changed later via Configure_Mod.bat; never shrinks unlocked DT runes.)" -ForegroundColor Gray
+            while ($true) {
+                $pAns = (Read-Host "Select preset [0/1/2, default 1]").Trim()
+                if ([string]::IsNullOrWhiteSpace($pAns)) { $PurpleOrbPreset = 1; break }
+                if ($pAns -match '^[012]$') { $PurpleOrbPreset = [int]$pAns; break }
+                Write-Host "  Please enter 0, 1, or 2 (or press Enter for default 1)." -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "请选择魔人槽 (DT 3→10 格) 紫魔魂石扩容需求档位:" -ForegroundColor Cyan
+            Write-Host "  [0] 稳健档  (满10格共  55 颗 : 2 / 3 /  5 /  8 / 10 / 12 / 15)"
+            Write-Host "  [1] 耐玩档  (满10格共  80 颗 : 2 / 4 /  6 / 10 / 14 / 20 / 24)  [默认，直接按 Enter]"
+            Write-Host "  [2] 硬核档  (满10格共 125 颗 : 3 / 5 / 10 / 15 / 22 / 30 / 40)"
+            Write-Host "  (说明: 安装后也可运行 Configure_Mod.bat 修改，调整绝不回退已扩容格数。)" -ForegroundColor Gray
+            while ($true) {
+                $pAns = (Read-Host "请输入档位序号 [0/1/2，直接回车默认 1]").Trim()
+                if ([string]::IsNullOrWhiteSpace($pAns)) { $PurpleOrbPreset = 1; break }
+                if ($pAns -match '^[012]$') { $PurpleOrbPreset = [int]$pAns; break }
+                Write-Host "  请输入 0、1 或 2（直接按 Enter 选择默认档位 1）。" -ForegroundColor Yellow
+            }
+        }
+        Write-Host ""
+    }
+}
+
 # 3. Incremental container injection (with local workDir staging so HIPS/Antivirus never blocks unsigned .exe writes to SteamLibrary!)
 Write-Host (Msg "[2/4] 正在增量注入阎魔刀高模、金丝柄材质、居合动画与空间裂隙特效..." "[2/4] Incrementally injecting Yamato meshes, materials, Iai anims & spatial FX...") -ForegroundColor Cyan
 Write-Host (Msg "      (自动建立 *.backup-pre-yamato 增量快照，100% 保留高频刀等已装模组！weapons_PC 约 3.2GB 需十余秒)" "      (Creates *.backup-pre-yamato snapshots so HF Blades & other mods stay 100% intact!)") -ForegroundColor Gray
@@ -274,7 +377,6 @@ New-Item -ItemType Directory -Force -Path $modSfxDir | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $filesDir "mirage_blade_gpu.bin") -Destination (Join-Path $modSubDir "mirage_blade_gpu.bin") -Force
 Copy-Item -LiteralPath (Join-Path $filesDir "yamato_vfx_gpu.bin") -Destination (Join-Path $modSubDir "yamato_vfx_gpu.bin") -Force
-Copy-Item -LiteralPath (Join-Path $filesDir "scabbard_gpu.bin") -Destination (Join-Path $modSubDir "scabbard_gpu.bin") -Force
 Copy-Item -Path (Join-Path $filesDir "sfx\*.wav") -Destination $modSfxDir -Force
 $wavCount = @(Get-ChildItem -LiteralPath $modSfxDir -Filter "*.wav").Count
 Write-Host (Msg "  [OK] 已部署幻影剑 GPU 网格与 $wavCount 条原版维吉尔音效 -> mods\DMC5_Yamato\" "  [OK] Deployed Mirage Blade GPU mesh & $wavCount Vergil WAVs -> mods\DMC5_Yamato\") -ForegroundColor Green
@@ -306,6 +408,11 @@ if (Test-Path -LiteralPath $dllDst) {
 }
 Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
 Write-Host (Msg "  [OK] 已部署原生插件 -> msacm32.dll (与 avifil32.dll / winmm.dll / msvfw32.dll 零冲突链式共存)" "  [OK] Installed native plugin -> msacm32.dll (coexists with avifil32/winmm/msvfw32)") -ForegroundColor Green
+
+$iniPath = Join-Path $GameRoot "dmc5_yamato.ini"
+Set-IniVal -Path $iniPath -Section "Progression" -Key "PurpleOrbPreset" -Value "$PurpleOrbPreset"
+$presetDesc = if ($isEn) { $presetNamesEn[$PurpleOrbPreset] } else { $presetNamesCn[$PurpleOrbPreset] }
+Write-Host (Msg "  [OK] 已写入紫魔魂石扩容档位 -> dmc5_yamato.ini [Progression] PurpleOrbPreset=$PurpleOrbPreset ($presetDesc)" "  [OK] Saved Purple Orb preset -> dmc5_yamato.ini [Progression] PurpleOrbPreset=$PurpleOrbPreset ($presetDesc)") -ForegroundColor Green
 
 # 5. Dynamic Multi-Mod DLMM VFS Merger (Zero Python Required!)
 Write-Host ""
@@ -580,7 +687,7 @@ if (Test-Path -LiteralPath $dlmmIni) {
 }
 
 $manifestPath = Join-Path $modSubDir "install_manifest.json"
-$manifestJson = "{`n  `"version`": `"0.2.1`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
+$manifestJson = "{`n  `"version`": `"0.2.1`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"purple_orb_preset`": $PurpleOrbPreset,`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
 [System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host ""
@@ -588,12 +695,14 @@ Write-Host "============================================================" -Foreg
 Write-Host (Msg "  安装成功！现在可以启动《消逝的光芒》化身维吉尔了！" "  Installation Complete! Launch Dying Light and unleash Vergil's power!") -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
 if ($isEn) {
-    Write-Host "  [Tower Rooftop Shrine & Save Compatibility]" -ForegroundColor Cyan
+    Write-Host "  [Tower Rooftop Shrine & Progression]" -ForegroundColor Cyan
     Write-Host "  Find Vergil's white plastic chair on the Slums Tower Rooftop and press [F] to take the sheathed Yamato."
+    Write-Host "  Purple Orb DT preset: $presetDesc (re-run Configure_Mod.bat anytime to adjust)."
     Write-Host "  Legacy crafting blueprints have been retired into hidden save-compatibility stubs (zero save crashes)."
 } else {
-    Write-Host "  【获取方式与旧档兼容说明】" -ForegroundColor Cyan
+    Write-Host "  【获取方式、成长档位与旧档兼容说明】" -ForegroundColor Cyan
     Write-Host "  前往贫民窟【塔楼楼顶】即可找到维吉尔的白色塑料椅与左侧斜靠的收鞘阎魔刀，靠近按 [F] 即可入手。"
+    Write-Host "  当前紫魔魂石扩容档位: $presetDesc（后续可随时运行 Configure_Mod.bat 修改）。"
     Write-Host "  已停用并清理旧版锻造/共鸣蓝图，改为隐藏旧档兼容桩（旧存档读档零崩溃，进图自动清理残留蓝图）。"
 }
 exit 0
