@@ -2780,12 +2780,12 @@ void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
             LogMsg("JC Normal shell spawned: center=(%.1f,%.1f,%.1f) r=%.1f clipW=%.2f pulses=%d fx=%u",
                    center.x, center.y, center.z, r, cw, nHits, fxH);
         } else {
-            // Perfect JJC: 9 hits (45f = 750ms, +50.0ms first hit, +83.3ms step, 3.0x Normal total dmg!)
+            // Perfect JJC: 9 hits (45f = 750ms, +50.0ms first hit, +83.3ms step, >=2.5x Normal total dmg!)
             // Zero ragdoll across all 9 hits (micro-flinch 8.0 on hits 1..8, vanilla small impact 18.0 / 22.0 on hit 9)
             int nHits = std::max(1, g_cfg.jjcPerfectHitCount);
             float tot = isFinisher
-                ? std::max(g_cfg.jjc3FinisherDamageMul, g_cfg.jcBaseDamageMul * 3.0f)
-                : std::max(g_cfg.jjc12DamageMul, g_cfg.jcBaseDamageMul * 3.0f);
+                ? std::max(g_cfg.jjc3FinisherDamageMul, g_cfg.jcBaseDamageMul * 2.5f)
+                : std::max(g_cfg.jjc12DamageMul, g_cfg.jcBaseDamageMul * 2.5f);
             double t0 = nowSec + double(g_cfg.jjcPerfectPulseWaitMs * 0.001f);
             double stepSec = double(g_cfg.jjcPerfectPulseStepMs * 0.001f);
             float weightSum = 0.0f;
@@ -4533,7 +4533,7 @@ void TickCombatFrame() {
                 // Spawn path-verified delayed sword wakes along actual traveled corridor (zero behind-wall leaks!)
                 static constexpr float kWakeMilestones[3] = {2.4f, 5.8f, 9.2f};
                 while (g_ymt.rapidWakeStage < 3 && traveled >= kWakeMilestones[g_ymt.rapidWakeStage]) {
-                    g_ymt.slashWakes.push_back({nowSec + 0.14, pPos, 3.1f, g_cfg.rapidSlashDamageMul * 0.38f});
+                    g_ymt.slashWakes.push_back({nowSec + 0.14, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.20f});
                     ++g_ymt.rapidWakeStage;
                 }
 
@@ -4550,11 +4550,12 @@ void TickCombatFrame() {
                 }
 
                 if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.045f) {
-                    if (!pathClear && traveled >= 0.35f) {
-                        ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.40f);
+                    if (!pathClear && traveled >= 0.35f && g_ymt.rapidMidCutPending) {
+                        g_ymt.rapidMidCutPending = false;
+                        ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.30f);
                     }
                     if (g_ymt.rapidWakeStage == 0 && traveled >= 0.9f) {
-                        g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 3.0f, g_cfg.rapidSlashDamageMul * 0.50f});
+                        g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.25f});
                         g_ymt.rapidWakeStage = 1;
                     }
                     g_ymt.rapidDashUntilSec = 0.0;
@@ -4576,7 +4577,7 @@ void TickCombatFrame() {
         if (g_ymt.hit1Pending && nowSec >= g_ymt.hit1AtSec) {
             g_ymt.hit1Pending = false;
             if (g_ymt.move == YamatoMove::RapidSlash) {
-                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.45f);
+                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.30f);
             } else {
                 ExecuteArcSlashDamage(wmc, player, 3.5f, 0.30f, g_cfg.comboA1DamageMul);
             }
@@ -4584,7 +4585,7 @@ void TickCombatFrame() {
         if (g_ymt.rapidMidCutPending && nowSec >= g_ymt.rapidMidCutAtSec) {
             g_ymt.rapidMidCutPending = false;
             if (g_ymt.move == YamatoMove::RapidSlash) {
-                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.45f);
+                ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.30f);
             }
         }
 

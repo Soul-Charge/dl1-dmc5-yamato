@@ -1,6 +1,7 @@
 #include "config.h"
 #include "yamato_progression.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <share.h>
 #include <string>
@@ -177,6 +178,7 @@ void WriteOrbHudAndUiSections() {
     WriteIniInt("UpgradeUI", "AllowWithoutYamato", g_cfg.upgradeUiAllowWithoutYamato ? 1 : 0);
     WriteIniInt("UpgradeUI", "EscPauseMainScreenId", g_cfg.escPauseMainScreenIdOverride);
     WriteIniInt("Progression", "PurpleOrbPreset", g_cfg.purpleOrbPreset);
+    WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
 }
 
 } // namespace
@@ -422,19 +424,19 @@ void LoadConfig() {
 
     g_cfg.jcChargeThresholdMs   = ReadIniFloat("JudgementCut", "ChargeThresholdMs", 500.0f);
     g_cfg.jjcMaxChain           = ReadIniInt("JudgementCut", "JjcMaxChain", 3);
-    g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 1.10f);
-    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 3.30f);
-    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 3.60f);
+    g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 2.00f);
+    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 5.00f);
+    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 5.60f);
     g_cfg.jcNormalRadius        = ReadIniFloat("JudgementCut", "NormalRadius", 2.5f);
     g_cfg.jjc12Radius           = ReadIniFloat("JudgementCut", "Jjc12Radius", 3.0f);
     g_cfg.jjc3Radius            = ReadIniFloat("JudgementCut", "Jjc3Radius", 3.3f);
     g_cfg.jjcFinisherForce      = ReadIniFloat("JudgementCut", "JjcFinisherForce", 195.0f);
 
-    g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 1.00f);
+    g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.65f);
     // Legacy removed-move fields silently accepted for backwards INI compatibility
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
     g_cfg.comboA3DamageMul      = ReadIniFloat("YamatoMoves", "ComboA3DamageMul", 1.65f);
-    g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.35f);
+    g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.00f);
     g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 6.8f);
     g_cfg.upperSlashDamageMul   = ReadIniFloat("YamatoMoves", "UpperSlashDamageMul", 1.30f);
     g_cfg.voidSlashDamageMul    = ReadIniFloat("YamatoMoves", "VoidSlashDamageMul", 1.40f);
@@ -471,6 +473,8 @@ void LoadConfig() {
     g_cfg.upgradeUiAllowWithoutYamato  = ReadIniInt("UpgradeUI", "AllowWithoutYamato", 0) != 0;
     g_cfg.escPauseMainScreenIdOverride = ReadIniInt("UpgradeUI", "EscPauseMainScreenId", -1);
     g_cfg.purpleOrbPreset              = std::max(0, std::min(2, ReadIniInt("Progression", "PurpleOrbPreset", 1)));
+    const int fileBalanceRev           = ReadIniInt("Progression", "BalanceRevision", 1);
+    g_cfg.balanceRevision              = (exists && fileBalanceRev >= 2) ? fileBalanceRev : 2;
 
     ReloadShrineConfig();
 
@@ -487,6 +491,29 @@ void LoadConfig() {
     if (!exists || !hasUiSec) {
         SaveConfig();
     } else {
+        if (fileBalanceRev < 2) {
+            int migrated = 0;
+            auto migrateIfOld = [&](float& field, const char* sec, const char* key,
+                                    float oldDef1, float oldDef2, float newDef) {
+                if (std::fabs(field - oldDef1) < 1e-3f || std::fabs(field - oldDef2) < 1e-3f) {
+                    field = newDef;
+                    WriteIniFloat(sec, key, field);
+                    ++migrated;
+                }
+            };
+            // Migrate only untouched legacy defaults (v0.2.1 0.90 & v0.2.2 1.00 for ComboA1), preserving user edits
+            migrateIfOld(g_cfg.comboA1DamageMul,      "YamatoMoves",  "ComboA1DamageMul",      1.00f, 0.90f, 0.65f);
+            migrateIfOld(g_cfg.rapidSlashDamageMul,   "YamatoMoves",  "RapidSlashDamageMul",   1.35f, 1.35f, 1.00f);
+            migrateIfOld(g_cfg.jcBaseDamageMul,       "JudgementCut", "NormalDamageMul",       1.10f, 1.10f, 2.00f);
+            migrateIfOld(g_cfg.jjc12DamageMul,        "JudgementCut", "Jjc12DamageMul",        3.30f, 3.30f, 5.00f);
+            migrateIfOld(g_cfg.jjc3FinisherDamageMul, "JudgementCut", "Jjc3FinisherDamageMul", 3.60f, 3.60f, 5.60f);
+            g_cfg.balanceRevision = 2;
+            WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
+            LogMsg("Config balance migration rev %d -> 2: migrated=%d/5 (A1=%.2f Rapid=%.2f JC=%.2f JJC12=%.2f JJC3=%.2f)",
+                   fileBalanceRev, migrated,
+                   g_cfg.comboA1DamageMul, g_cfg.rapidSlashDamageMul,
+                   g_cfg.jcBaseDamageMul, g_cfg.jjc12DamageMul, g_cfg.jjc3FinisherDamageMul);
+        }
         if (ReadIniInt("Shrine", "Enabled", -1) < 0) {
             WriteShrineSection();
         }

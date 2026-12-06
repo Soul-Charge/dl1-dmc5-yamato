@@ -52,8 +52,8 @@ inline constexpr int64_t kBodyCost[kMaxDamageLevel] = {
 
 // Mirage Blade Base Damage (M): 12 tiers (Lv.1..12), total cost = 1,950,000 Red Orbs
 inline constexpr float kMirageDmg[kMaxDamageLevel] = {
-    8.0f, 14.0f, 24.0f, 38.0f, 60.0f, 95.0f,
-    150.0f, 230.0f, 340.0f, 460.0f, 600.0f, 750.0f
+    4.0f, 6.0f, 10.0f, 18.0f, 30.0f, 52.0f,
+    90.0f, 150.0f, 240.0f, 350.0f, 470.0f, 750.0f
 };
 // kMirageCost[lv - 1] = Red Orbs required to upgrade from (lv - 1) -> lv (kMirageCost[0] = 0 for initial Lv.1)
 inline constexpr int64_t kMirageCost[kMaxDamageLevel] = {
@@ -137,8 +137,8 @@ struct ProgressionSnapshot {
     float    currentBodyDamage    = 35.0f;
     float    nextBodyDamage       = 60.0f; // equals currentBodyDamage at max level
     int64_t  nextBodyCost         = 800;   // 0 at max level
-    float    currentMirageDamage  = 8.0f;
-    float    nextMirageDamage     = 14.0f; // equals currentMirageDamage at max level
+    float    currentMirageDamage  = 4.0f;
+    float    nextMirageDamage     = 6.0f; // equals currentMirageDamage at max level
     int64_t  nextMirageCost       = 600;   // 0 at max level
     int32_t  nextDtExpandCost     = 2;     // 0 at max (10 runes)
     int32_t  unlockedSkillCount   = 0;     // 0..4

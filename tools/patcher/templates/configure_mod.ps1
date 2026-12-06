@@ -144,12 +144,12 @@ while ($true) {
     $preset   = Get-IniVal $iniPath "Progression" "PurpleOrbPreset" "1"
     $theme    = Get-IniVal $iniPath "UI" "ReticleBlueTheme" "0"
     $f9Menu   = Get-IniVal $iniPath "UI" "EnableTuningMenu" "0"
-    $iaiMul   = Get-IniVal $iniPath "YamatoMoves" "ComboA1DamageMul" "1.00"
-    $rapidMul = Get-IniVal $iniPath "YamatoMoves" "RapidSlashDamageMul" "1.35"
+    $iaiMul   = Get-IniVal $iniPath "YamatoMoves" "ComboA1DamageMul" "0.65"
+    $rapidMul = Get-IniVal $iniPath "YamatoMoves" "RapidSlashDamageMul" "1.00"
     $jcThresh = Get-IniVal $iniPath "JudgementCut" "ChargeThresholdMs" "500.0"
-    $jcNorm   = Get-IniVal $iniPath "JudgementCut" "NormalDamageMul" "1.10"
-    $jjc12Mul = Get-IniVal $iniPath "JudgementCut" "Jjc12DamageMul" "3.30"
-    $jjc3Mul  = Get-IniVal $iniPath "JudgementCut" "Jjc3FinisherDamageMul" "3.60"
+    $jcNorm   = Get-IniVal $iniPath "JudgementCut" "NormalDamageMul" "2.00"
+    $jjc12Mul = Get-IniVal $iniPath "JudgementCut" "Jjc12DamageMul" "5.00"
+    $jjc3Mul  = Get-IniVal $iniPath "JudgementCut" "Jjc3FinisherDamageMul" "5.60"
     $vol      = Get-IniVal $iniPath "Audio" "MasterSfxVolume" "0.85"
     $dtInit   = Get-IniVal $iniPath "DevilTrigger" "InitialRunes" "3.0"
 
@@ -188,17 +188,17 @@ while ($true) {
         }
         "2" { Set-IniVal $iniPath "UI" "ReticleBlueTheme" ($(if ($theme -eq "1") { "0" } else { "1" })) }
         "3" {
-            $ia = (Read-Host (Msg "输入居合拔刀一闪倍率 (默认 1.00，回车保持当前)" "Enter IaiSlash damage multiplier (default 1.00, Enter to keep)")).Trim()
+            $ia = (Read-Host (Msg "输入居合拔刀一闪倍率 (默认 0.65，回车保持当前)" "Enter IaiSlash damage multiplier (default 0.65, Enter to keep)")).Trim()
             if ($ia -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "YamatoMoves" "ComboA1DamageMul" $ia }
-            $rp = (Read-Host (Msg "输入疾走居合倍率 (默认 1.35，回车保持当前)" "Enter RapidSlash damage multiplier (default 1.35, Enter to keep)")).Trim()
+            $rp = (Read-Host (Msg "输入疾走居合倍率 (默认 1.00，回车保持当前)" "Enter RapidSlash damage multiplier (default 1.00, Enter to keep)")).Trim()
             if ($rp -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "YamatoMoves" "RapidSlashDamageMul" $rp }
             $ct = (Read-Host (Msg "输入次元斩蓄力阈值毫秒数 (默认 500.0，回车保持当前)" "Enter Judgement Cut charge threshold ms (default 500.0, Enter to keep)")).Trim()
             if ($ct -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "ChargeThresholdMs" $ct }
-            $mn = (Read-Host (Msg "输入普通次元斩 JC 总倍率 (默认 1.10，回车保持当前)" "Enter Normal JC total damage multiplier (default 1.10, Enter to keep)")).Trim()
+            $mn = (Read-Host (Msg "输入普通次元斩 JC 总倍率 (默认 2.00，回车保持当前)" "Enter Normal JC total damage multiplier (default 2.00, Enter to keep)")).Trim()
             if ($mn -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "NormalDamageMul" $mn }
-            $m12 = (Read-Host (Msg "输入完美连斩 JJC #1/#2 总倍率 (默认 3.30，回车保持当前)" "Enter JJC #1/#2 total damage multiplier (default 3.30, Enter to keep)")).Trim()
+            $m12 = (Read-Host (Msg "输入完美连斩 JJC #1/#2 总倍率 (默认 5.00，回车保持当前)" "Enter JJC #1/#2 total damage multiplier (default 5.00, Enter to keep)")).Trim()
             if ($m12 -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "Jjc12DamageMul" $m12 }
-            $m3 = (Read-Host (Msg "输入完美连斩终结 JJC #3 总倍率 (默认 3.60，回车保持当前)" "Enter JJC #3 Finisher total damage multiplier (default 3.60, Enter to keep)")).Trim()
+            $m3 = (Read-Host (Msg "输入完美连斩终结 JJC #3 总倍率 (默认 5.60，回车保持当前)" "Enter JJC #3 Finisher total damage multiplier (default 5.60, Enter to keep)")).Trim()
             if ($m3 -match '^\d+(\.\d+)?$') { Set-IniVal $iniPath "JudgementCut" "Jjc3FinisherDamageMul" $m3 }
         }
         "4" {

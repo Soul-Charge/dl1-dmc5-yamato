@@ -49,19 +49,19 @@ struct YamatoConfig {
     float attackBufferMaxAgeMs   = 220.0f; // AttackReserve pre-input buffer lifetime
     int   aerialLiftMaxCount     = 3;      // Max AerialRave micro-lifts per jump (reset on landing)
     float jumpPreChargeGraceMs   = 70.0f;  // Jump_Startup silent pre-charge grace (midpoint: 40ms T12 vs 100ms T11)
-    float jcBaseDamageMul        = 1.10f;  // Normal JC total multiplier (split across 3 hits)
-    float jjc12DamageMul         = 3.30f;  // JJC #1 & #2 total multiplier (DMC5 1:1 = 3.0x Normal JC across 9 hits)
-    float jjc3FinisherDamageMul  = 3.60f;  // JJC #3 Finisher total multiplier (9 hits, 9th hit Ragdoll burst)
+    float jcBaseDamageMul        = 2.00f;  // Normal JC total multiplier (split across 3 hits)
+    float jjc12DamageMul         = 5.00f;  // JJC #1 & #2 total multiplier (2.5x Normal JC across 9 hits)
+    float jjc3FinisherDamageMul  = 5.60f;  // JJC #3 Finisher total multiplier (9 hits, 9th hit Ragdoll burst)
     float jcNormalRadius         = 2.5f;
     float jjc12Radius            = 3.0f;
     float jjc3Radius             = 3.3f;
     float jjcFinisherForce       = 195.0f; // Ragdoll burst launch force on JJC #3 9th (final) hit
 
     // Yamato Iai Melee Multipliers & Ranges
-    float comboA1DamageMul       = 1.00f;  // IaiSlash single-draw multiplier (1.00x; key kept for INI compat)
+    float comboA1DamageMul       = 0.65f;  // IaiSlash single-draw multiplier (0.65x; key kept for INI compat)
     float comboA2DamageMul       = 1.05f;  // DEPRECATED (silent compat only)
     float comboA3DamageMul       = 1.65f;  // DEPRECATED (silent compat only)
-    float rapidSlashDamageMul    = 1.35f;
+    float rapidSlashDamageMul    = 1.00f;
     float rapidSlashDashDist     = 6.8f;
     float upperSlashDamageMul    = 1.30f;  // DEPRECATED (silent compat only)
     float voidSlashDamageMul     = 1.40f;  // DEPRECATED (silent compat only)
@@ -93,8 +93,9 @@ struct YamatoConfig {
     // DEPRECATED legacy resonance field (silent compat only; never overrides combat damage)
     float yamatoResonanceDmg       = 0.0f;
 
-    // [Progression] synced preset preference (0=55, 1=80 default, 2=125)
+    // [Progression] synced preset preference (0=55, 1=80 default, 2=125) & balance schema revision
     int   purpleOrbPreset          = 1;
+    int   balanceRevision          = 2;
 
     // [OrbHud] Top-right transient Red/Purple Orb HUD layout tuning
     float orbHudOffsetX            = 0.0f;

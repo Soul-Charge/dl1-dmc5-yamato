@@ -1883,19 +1883,21 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                            UiColor::FromHex(0x78DCFF, a), true, false);
         dy += 34.0f * sc;
 
-        auto drawPreviewLine = [&](float lx, float ly, const wchar_t* lbl, float mul) {
+        auto drawPreviewLine = [&](float lx, float ly, const wchar_t* name, float mul) {
             int64_t cv = static_cast<int64_t>(std::llround(cD * mul));
             int64_t nv = static_cast<int64_t>(std::llround(nD * mul));
-            std::wstring sLine = std::wstring(lbl) + L":  " + FormatCommaInt64(cv);
+            wchar_t mulBuf[32];
+            std::swprintf(mulBuf, 32, L" (%.2fx)", mul);
+            std::wstring sLine = std::wstring(name) + mulBuf + L":  " + FormatCommaInt64(cv);
             if (!isMax) sLine += L"  →  " + FormatCommaInt64(nv);
             ui.DrawTextShadowW(lx, ly, 17.5f * sc, sLine.c_str(), UiColor::FromHex(0xDCEBFF, a), false, true);
         };
         float col2X = rx + rw * 0.50f;
-        drawPreviewLine(rx,    dy,              L"· 居合拔刀一闪 (1.00x)", g_cfg.comboA1DamageMul);
-        drawPreviewLine(col2X, dy,              L"· 疾走居合 (1.35x)", g_cfg.rapidSlashDamageMul);
-        drawPreviewLine(rx,    dy + 30.0f * sc, L"· 普通次元斩 JC (1.10x)", g_cfg.jcBaseDamageMul);
-        drawPreviewLine(col2X, dy + 30.0f * sc, L"· 单发完美 JJC (3.30x)", g_cfg.jjc12DamageMul);
-        drawPreviewLine(rx,    dy + 60.0f * sc, L"· 三连完美 JJC 总伤 (10.20x)",
+        drawPreviewLine(rx,    dy,              L"· 居合拔刀一闪", g_cfg.comboA1DamageMul);
+        drawPreviewLine(col2X, dy,              L"· 疾走居合", g_cfg.rapidSlashDamageMul);
+        drawPreviewLine(rx,    dy + 30.0f * sc, L"· 普通次元斩 JC", g_cfg.jcBaseDamageMul);
+        drawPreviewLine(col2X, dy + 30.0f * sc, L"· 单发完美 JJC", g_cfg.jjc12DamageMul);
+        drawPreviewLine(rx,    dy + 60.0f * sc, L"· 三连完美 JJC 总伤",
                         g_cfg.jjc12DamageMul * 2.0f + g_cfg.jjc3FinisherDamageMul);
     } else if (g_selectedCategory == 1) {
         bool isMax = (prog.mirageDamageLevel >= kMaxDamageLevel);
