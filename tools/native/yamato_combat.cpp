@@ -79,6 +79,7 @@ constexpr int ACT_ZOMBIE_MELEE      = 0xD4;
 constexpr int ACT_WEAPON_AIM_TOGGLE = 0x114;
 
 // Function pointer typedefs
+using FnGsGetLevel          = void*       (__fastcall*)(void* iGsObj);
 using FnLevelGetFXManager   = void*       (__fastcall*)(void* level);
 using FnGetActiveCamera     = void*       (__fastcall*)(void* level);
 using FnGetCombinedMatrix   = const Mtx44*(__fastcall*)(void* cam);
@@ -130,9 +131,13 @@ using FnItemGetDmgType      = int         (__fastcall*)(void*);
 using FnItemGetUpLift       = float       (__fastcall*)(void*);
 using FnFsExists            = bool        (__cdecl*)(const char* path); // filesystem_x64_rwdi.dll!fs::exists (RVA 0x14020)
 
-// Module bases & resolved exports
-uintptr_t g_engineBase = 0;
-uintptr_t g_gameBase   = 0;
+// Module bases, PE image bounds & resolved exports
+uintptr_t g_engineBase      = 0;
+uintptr_t g_gameBase        = 0;
+size_t    g_engineImageSize = 0;
+size_t    g_gameImageSize   = 0;
+
+FnGsGetLevel          g_fnGsGetLevel       = nullptr;
 
 FnFsExists            g_fnFsExists         = nullptr;
 SRWLOCK               g_vfsProbeLock       = SRWLOCK_INIT;
@@ -233,6 +238,61 @@ inline bool IsValidPtr(const void* p) {
 inline bool IsReadablePtr(const void* p, size_t bytes = sizeof(void*)) {
     if (!IsValidPtr(p)) return false;
     return IsBadReadPtr(p, static_cast<UINT_PTR>(bytes)) == 0;
+}
+
+size_t ReadModuleSizeOfImage(uintptr_t base) {
+    if (!IsReadablePtr(reinterpret_cast<const void*>(base), sizeof(IMAGE_DOS_HEADER))) return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return 0;
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsReadablePtr(reinterpret_cast<const void*>(ntAddr), sizeof(IMAGE_NT_HEADERS64))) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return 0;
+    }
+    return static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+}
+
+inline bool IsInGameImage(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return g_gameBase != 0 && g_gameImageSize != 0 &&
+           a >= g_gameBase && (a - g_gameBase) < g_gameImageSize;
+}
+
+inline bool IsInEngineImage(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return g_engineBase != 0 && g_engineImageSize != 0 &&
+           a >= g_engineBase && (a - g_engineBase) < g_engineImageSize;
+}
+
+inline bool IsInEngineOrGameImage(const void* p) {
+    return IsInGameImage(p) || IsInEngineImage(p);
+}
+
+// Validates that an object's vtable and target virtual function pointer reside inside
+// engine_x64_rwdi.dll or gamedll_x64_rwdi.dll PE image bounds (prevents UAF jumps into driver/heap memory).
+inline bool ReadValidEngineOrGameVfn(const void* obj, size_t minObjBytes, size_t slotByteOffset, void*& outFn) {
+    outFn = nullptr;
+    if (!IsReadablePtr(obj, minObjBytes)) return false;
+    void* const* vtbl = *reinterpret_cast<void* const* const*>(obj);
+    if (!IsInEngineOrGameImage(vtbl) || !IsReadablePtr(vtbl, slotByteOffset + sizeof(void*))) return false;
+    void* fn = vtbl[slotByteOffset / sizeof(void*)];
+    if (!IsInEngineOrGameImage(fn)) return false;
+    outFn = fn;
+    return true;
+}
+
+inline bool IsLiveGameControlActor(const void* actor) {
+    if (!IsReadablePtr(actor, 0x360)) return false;
+    const void* mainVtbl = *reinterpret_cast<const void* const*>(actor);
+    const void* ctrlVtbl = *reinterpret_cast<const void* const*>(
+        reinterpret_cast<const uint8_t*>(actor) + 0x18);
+    const void* lifeVtbl = *reinterpret_cast<const void* const*>(
+        reinterpret_cast<const uint8_t*>(actor) + 0x350);
+    return IsInEngineOrGameImage(mainVtbl) &&
+           IsInEngineOrGameImage(ctrlVtbl) &&
+           IsInEngineOrGameImage(lifeVtbl);
 }
 
 inline Vec3 VAdd(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -341,11 +401,8 @@ inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, f
 // Engine Object Inspection Helpers
 // =========================================================================
 const TtlString* GetItemDescName(void* desc) {
-    if (!IsReadablePtr(desc, 0x10)) return nullptr;
-    void** vtbl = *reinterpret_cast<void***>(desc);
-    if (!IsReadablePtr(vtbl, 0x1A0)) return nullptr;
-    void* fnPtr = vtbl[0x198 / 8];
-    if (!IsValidPtr(fnPtr)) return nullptr;
+    void* fnPtr = nullptr;
+    if (!ReadValidEngineOrGameVfn(desc, 0x10, 0x198, fnPtr)) return nullptr;
     // Mandatory null guard on ItemDescWithContext->m_InnerDesc (+0x8) per MOD-12!
     if (g_gameBase && reinterpret_cast<uintptr_t>(fnPtr) == (g_gameBase + RVA_GAME_CTX_GET_NAME)) {
         void* inner = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(desc) + 0x8);
@@ -389,18 +446,16 @@ void MaybePurgeLegacyYamatoCraftplans(void* player, double nowSec) {
     g_purgePassCount++;
 
     void* inv = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(player) + 0x938);
-    if (!IsReadablePtr(inv, 0x90)) return;
-    void** vtbl = *reinterpret_cast<void***>(inv);
-    if (!IsReadablePtr(vtbl, 0x80)) return;
-
-    using FnGetAllItems = TtlPtrVec* (__fastcall*)(void*, TtlPtrVec*, int);
-    using FnRemoveOne   = uint8_t    (__fastcall*)(void*, void*, int);
-    auto fnGetAll    = reinterpret_cast<FnGetAllItems>(vtbl[0x78 / 8]);
-    auto fnRemoveOne = reinterpret_cast<FnRemoveOne>(vtbl[0x48 / 8]);
-    if (!IsValidPtr(reinterpret_cast<void*>(fnGetAll)) ||
-        !IsValidPtr(reinterpret_cast<void*>(fnRemoveOne))) {
+    void* rawGetAll = nullptr;
+    void* rawRemoveOne = nullptr;
+    if (!ReadValidEngineOrGameVfn(inv, 0x90, 0x78, rawGetAll) ||
+        !ReadValidEngineOrGameVfn(inv, 0x90, 0x48, rawRemoveOne)) {
         return;
     }
+    using FnGetAllItems = TtlPtrVec* (__fastcall*)(void*, TtlPtrVec*, int);
+    using FnRemoveOne   = uint8_t    (__fastcall*)(void*, void*, int);
+    auto fnGetAll    = reinterpret_cast<FnGetAllItems>(rawGetAll);
+    auto fnRemoveOne = reinterpret_cast<FnRemoveOne>(rawRemoveOne);
 
     struct LegacyHit {
         void*       item;
@@ -457,28 +512,24 @@ bool RefreshYamatoOwnedState(void* player, bool holding, double nowSec) {
     bool found = false;
     if (IsReadablePtr(player, 0x940)) {
         void* inv = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(player) + 0x938);
-        if (IsReadablePtr(inv, 0x90)) {
-            void** vtbl = *reinterpret_cast<void***>(inv);
-            if (IsReadablePtr(vtbl, 0x80)) {
-                using FnGetAllItems = TtlPtrVec* (__fastcall*)(void*, TtlPtrVec*, int);
-                auto fnGetAll = reinterpret_cast<FnGetAllItems>(vtbl[0x78 / 8]);
-                if (IsValidPtr(reinterpret_cast<void*>(fnGetAll))) {
-                    TtlPtrVec vec{};
-                    fnGetAll(inv, &vec, 10);
-                    if (IsValidPtr(vec.data) && vec.count > 0 && vec.count < 8192) {
-                        for (uint32_t i = 0; i < vec.count; ++i) {
-                            void* item = vec.data[i];
-                            if (!IsReadablePtr(item, 0x68)) continue;
-                            void* desc = reinterpret_cast<uint8_t*>(item) + 0x58;
-                            if (IsYamatoDesc(desc)) {
-                                found = true;
-                                break;
-                            }
-                        }
+        void* rawGetAll = nullptr;
+        if (ReadValidEngineOrGameVfn(inv, 0x90, 0x78, rawGetAll)) {
+            using FnGetAllItems = TtlPtrVec* (__fastcall*)(void*, TtlPtrVec*, int);
+            auto fnGetAll = reinterpret_cast<FnGetAllItems>(rawGetAll);
+            TtlPtrVec vec{};
+            fnGetAll(inv, &vec, 10);
+            if (IsValidPtr(vec.data) && vec.count > 0 && vec.count < 8192) {
+                for (uint32_t i = 0; i < vec.count; ++i) {
+                    void* item = vec.data[i];
+                    if (!IsReadablePtr(item, 0x68)) continue;
+                    void* desc = reinterpret_cast<uint8_t*>(item) + 0x58;
+                    if (IsYamatoDesc(desc)) {
+                        found = true;
+                        break;
                     }
-                    FreeTtlVec(vec);
                 }
             }
+            FreeTtlVec(vec);
         }
     }
     g_cachedYamatoOwned = found;
@@ -505,20 +556,21 @@ void* GetEquippedWeapon(void* player) {
 }
 
 void* GetWmcOwnerPlayer(void* wmc) {
-    if (!IsValidPtr(wmc)) return nullptr;
-    void** vtbl = *reinterpret_cast<void***>(wmc);
-    if (!IsValidPtr(vtbl) || !IsValidPtr(vtbl[4])) return nullptr;
+    if (!IsReadablePtr(wmc, 0x40)) return nullptr;
+    void* const* vtbl = *reinterpret_cast<void* const* const*>(wmc);
+    if (!IsInGameImage(vtbl) || !IsReadablePtr(vtbl, 0x28) || !IsInGameImage(vtbl[4])) {
+        return nullptr;
+    }
     using FnGetOwner = void* (__fastcall*)(void*);
     return reinterpret_cast<FnGetOwner>(vtbl[4])(wmc);
 }
 
 bool GetActorPos(void* actor, Vec3& out) {
-    if (!IsReadablePtr(actor, 0x20)) return false;
-    void** vtbl = *reinterpret_cast<void***>(actor);
-    if (!IsReadablePtr(vtbl, 0x278) || !IsValidPtr(vtbl[0x270 / 8])) return false;
+    void* fn = nullptr;
+    if (!ReadValidEngineOrGameVfn(actor, 0x20, 0x270, fn)) return false;
     using FnPos = Vec3* (__fastcall*)(void*, Vec3*);
     Vec3 tmp{};
-    Vec3* r = reinterpret_cast<FnPos>(vtbl[0x270 / 8])(actor, &tmp);
+    Vec3* r = reinterpret_cast<FnPos>(fn)(actor, &tmp);
     if (!r || !std::isfinite(r->x)) return false;
     out = *r;
     return true;
@@ -527,11 +579,11 @@ bool GetActorPos(void* actor, Vec3& out) {
 bool GetEnemyHeadPos(void* enemy, Vec3& out) {
     if (!IsReadablePtr(enemy, 0x28)) return false;
     void* sub = reinterpret_cast<uint8_t*>(enemy) + 0x18;
-    void** vtbl = *reinterpret_cast<void***>(sub);
-    if (!IsReadablePtr(vtbl, 0x1D0) || !IsValidPtr(vtbl[0x1C8 / 8])) return GetActorPos(enemy, out);
+    void* fn  = nullptr;
+    if (!ReadValidEngineOrGameVfn(sub, 0x10, 0x1C8, fn)) return GetActorPos(enemy, out);
     using FnHead = Vec3* (__fastcall*)(void*, Vec3*);
     Vec3 tmp{};
-    Vec3* r = reinterpret_cast<FnHead>(vtbl[0x1C8 / 8])(sub, &tmp);
+    Vec3* r = reinterpret_cast<FnHead>(fn)(sub, &tmp);
     if (!r || !std::isfinite(r->x)) return GetActorPos(enemy, out);
     out = *r;
     return true;
@@ -540,10 +592,10 @@ bool GetEnemyHeadPos(void* enemy, Vec3& out) {
 bool IsEnemyDead(void* enemy) {
     if (!IsReadablePtr(enemy, 0x360)) return true;
     void* sub = reinterpret_cast<uint8_t*>(enemy) + 0x350;
-    void** vtbl = *reinterpret_cast<void***>(sub);
-    if (!IsReadablePtr(vtbl, 0x48) || !IsValidPtr(vtbl[0x40 / 8])) return true;
+    void* fn  = nullptr;
+    if (!ReadValidEngineOrGameVfn(sub, 0x10, 0x40, fn)) return true;
     using FnDead = bool (__fastcall*)(void*);
-    return reinterpret_cast<FnDead>(vtbl[0x40 / 8])(sub);
+    return reinterpret_cast<FnDead>(fn)(sub);
 }
 
 // Cache true static maxHP per enemy (populated from enemy->vcall[+0x148](-1) and Hook_HudEnemyHp_Update).
@@ -576,10 +628,10 @@ bool ReadEnemyHealth(void* enemy, float& curHP, float& maxHP) {
     //   hm + 0x78 = curHP, hm + 0x7C = decaying HUD displayHP (NOT maxHP!),
     //   enemy->vcall[+0x148](enemy, -1) = TRUE static maxHP!
     float trueMax = 0.0f;
-    void** vtbl = *reinterpret_cast<void***>(enemy);
-    if (IsReadablePtr(vtbl, 0x150) && IsValidPtr(vtbl[0x148 / 8])) {
+    void* fnMaxHp = nullptr;
+    if (ReadValidEngineOrGameVfn(enemy, 0xCF0, 0x148, fnMaxHp)) {
         using FnGetMaxHP = float (__fastcall*)(void*, int32_t);
-        float v = reinterpret_cast<FnGetMaxHP>(vtbl[0x148 / 8])(enemy, -1);
+        float v = reinterpret_cast<FnGetMaxHP>(fnMaxHp)(enemy, -1);
         if (std::isfinite(v) && v > 1.0f && v < 1e7f) {
             trueMax = v;
         }
@@ -625,51 +677,55 @@ bool ReadEnemyHealth(void* enemy, float& curHP, float& maxHP) {
 }
 
 bool IsHostileToPlayer(void* player, void* cand) {
-    if (!IsReadablePtr(player, 0x10) || !IsReadablePtr(cand, 0x10) || player == cand) return false;
-    void** vtbl = *reinterpret_cast<void***>(player);
-    if (!IsReadablePtr(vtbl, 0x158) || !IsValidPtr(vtbl[0x150 / 8])) return false;
+    if (!IsReadablePtr(cand, 0x10) || player == cand) return false;
+    if (!IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(cand))) return false;
+    void* fn = nullptr;
+    if (!ReadValidEngineOrGameVfn(player, 0x10, 0x150, fn)) return false;
     using FnHostile = uint8_t (__fastcall*)(void*, void*);
-    return reinterpret_cast<FnHostile>(vtbl[0x150 / 8])(player, cand) != 0;
+    return reinterpret_cast<FnHostile>(fn)(player, cand) != 0;
 }
 
 bool IsTargetRagdollActive(void* target) {
     // Verified in gamedll 0x002CC6FD..0x002CC748 + engine 0x00334450 / 0x00308950 / 0x003C32D0:
     //   target+0x18 -> PhysicsBind() -> vcall[+0xD8]() (IPhysicsRagdollConfig*)
     //   -> GetPhysicsRagdoll() (IPhysicsRagdoll*) -> vcall[+0x2A8](false) (any active ragdoll bone!)
-    if (!IsReadablePtr(target, 0x28) || !g_fnCtrlPhysicsBind || !g_fnGetPhysicsRagdoll) return false;
+    if (!IsLiveGameControlActor(target) || !g_fnCtrlPhysicsBind || !g_fnGetPhysicsRagdoll) return false;
     void* pb = g_fnCtrlPhysicsBind(reinterpret_cast<uint8_t*>(target) + 0x18);
-    if (!IsReadablePtr(pb, 0x10)) return false;
-    void** vtblPb = *reinterpret_cast<void***>(pb);
-    if (!IsReadablePtr(vtblPb, 0xE0) || !IsValidPtr(vtblPb[0xD8 / 8])) return false;
+    void* fnRagCfg = nullptr;
+    if (!ReadValidEngineOrGameVfn(pb, 0x10, 0xD8, fnRagCfg)) return false;
     using FnGetRagCfg = void* (__fastcall*)(void*);
-    void* ragCfg = reinterpret_cast<FnGetRagCfg>(vtblPb[0xD8 / 8])(pb);
+    void* ragCfg = reinterpret_cast<FnGetRagCfg>(fnRagCfg)(pb);
     if (!IsReadablePtr(ragCfg, 0x30)) return false;
     void* rag = g_fnGetPhysicsRagdoll(ragCfg);
-    if (!IsReadablePtr(rag, 0xD8)) return false;
-    void** vtblRag = *reinterpret_cast<void***>(rag);
-    if (!IsReadablePtr(vtblRag, 0x2B0) || !IsValidPtr(vtblRag[0x2A8 / 8])) return false;
+    void* fnRagAct = nullptr;
+    if (!ReadValidEngineOrGameVfn(rag, 0xD8, 0x2A8, fnRagAct)) return false;
     using FnRagActive = bool (__fastcall*)(void*, bool);
-    return reinterpret_cast<FnRagActive>(vtblRag[0x2A8 / 8])(rag, false);
+    return reinterpret_cast<FnRagActive>(fnRagAct)(rag, false);
 }
 
 void* GetActorPhysicsWalk(void* actor) {
     if (!IsReadablePtr(actor, 0x28) || !g_fnCtrlPhysicsBind) return nullptr;
-    void* pb = g_fnCtrlPhysicsBind(reinterpret_cast<uint8_t*>(actor) + 0x18);
-    if (!IsReadablePtr(pb, 0x10)) return nullptr;
-    void** vtblPb = *reinterpret_cast<void***>(pb);
-    if (!IsReadablePtr(vtblPb, 0xB8) || !IsValidPtr(vtblPb[0xB0 / 8])) return nullptr;
+    void* ctrl = reinterpret_cast<uint8_t*>(actor) + 0x18;
+    if (!IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(actor)) ||
+        !IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(ctrl))) {
+        return nullptr;
+    }
+    void* pb = g_fnCtrlPhysicsBind(ctrl);
+    void* fnGetWalk = nullptr;
+    if (!ReadValidEngineOrGameVfn(pb, 0x10, 0xB0, fnGetWalk)) return nullptr;
     using FnGetWalk = void* (__fastcall*)(void*);
-    void* pw = reinterpret_cast<FnGetWalk>(vtblPb[0xB0 / 8])(pb);
-    return IsReadablePtr(pw, 0x3E0) ? pw : nullptr;
+    void* pw = reinterpret_cast<FnGetWalk>(fnGetWalk)(pb);
+    return (IsReadablePtr(pw, 0x3E0) && IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(pw)))
+        ? pw
+        : nullptr;
 }
 
 uint16_t GetActorPhysicsFlags(void* actor) {
     void* pw = GetActorPhysicsWalk(actor);
-    if (!pw) return 0;
-    void** vtbl = *reinterpret_cast<void***>(pw);
-    if (IsReadablePtr(vtbl, 0x3E0) && IsValidPtr(vtbl[0x3D8 / 8])) {
+    void* fn = nullptr;
+    if (pw && ReadValidEngineOrGameVfn(pw, 0x3E0, 0x3D8, fn)) {
         using FnGetFlags = uint16_t (__fastcall*)(void*);
-        return reinterpret_cast<FnGetFlags>(vtbl[0x3D8 / 8])(pw);
+        return reinterpret_cast<FnGetFlags>(fn)(pw);
     }
     return 0;
 }
@@ -681,22 +737,20 @@ bool IsPlayerOnGround(void* player) {
     // Standing on ground -> IsInAir()==false (0) -> IsPlayerOnGround()==true (1).
     // Jumping / falling  -> IsInAir()==true  (1) -> IsPlayerOnGround()==false (0).
     void* pw = GetActorPhysicsWalk(player);
-    if (!pw) return true;
-    void** vtbl = *reinterpret_cast<void***>(pw);
-    if (IsReadablePtr(vtbl, 0x470) && IsValidPtr(vtbl[0x468 / 8])) {
+    void* fn = nullptr;
+    if (pw && ReadValidEngineOrGameVfn(pw, 0x3E0, 0x468, fn)) {
         using FnIsInAir = bool (__fastcall*)(void*);
-        return !reinterpret_cast<FnIsInAir>(vtbl[0x468 / 8])(pw);
+        return !reinterpret_cast<FnIsInAir>(fn)(pw);
     }
     return true;
 }
 
 void ApplyActorImpulse(void* actor, const Vec3& vel) {
     void* pw = GetActorPhysicsWalk(actor);
-    if (!pw) return;
-    void** vtbl = *reinterpret_cast<void***>(pw);
-    if (IsReadablePtr(vtbl, 0x420) && IsValidPtr(vtbl[0x418 / 8])) {
+    void* fn = nullptr;
+    if (pw && ReadValidEngineOrGameVfn(pw, 0x3E0, 0x418, fn)) {
         using FnImp = void (__fastcall*)(void*, const Vec3*);
-        reinterpret_cast<FnImp>(vtbl[0x418 / 8])(pw, &vel);
+        reinterpret_cast<FnImp>(fn)(pw, &vel);
     }
 }
 
@@ -887,6 +941,12 @@ bool TryReadBoneWorldMtxReadOnly(void* modelObj, int elemId, float outM[3][4]) {
     return true;
 }
 
+void*       g_cachedWpnProbeModel   = nullptr;
+void*       g_cachedFppModel        = nullptr;
+int         g_cachedFppHandElemId   = -1;
+const char* g_cachedFppHandBoneName = "none";
+bool        g_loggedFppProbe        = false;
+
 bool ResolveYamatoWeaponModel(void* player, void*& outWpnModel, int& outBodyId,
                               int& outEnd1Id, bool& outHidden) {
     outWpnModel = nullptr;
@@ -896,11 +956,10 @@ bool ResolveYamatoWeaponModel(void* player, void*& outWpnModel, int& outBodyId,
     if (!IsReadablePtr(player, 0x340) || !g_fnModelGetElemID) return false;
 
     void* animOwner = reinterpret_cast<uint8_t*>(player) + 0x330;
-    if (!IsReadablePtr(animOwner, 0x10)) return false;
-    void** vtblOwner = *reinterpret_cast<void***>(animOwner);
-    if (!IsReadablePtr(vtblOwner, 0x10) || !IsValidPtr(vtblOwner[1])) return false;
+    void* fnOwner = nullptr;
+    if (!ReadValidEngineOrGameVfn(animOwner, 0x10, 0x08, fnOwner)) return false;
     using FnGetPlayerAnim = void* (__fastcall*)(void*);
-    void* playerAnim = reinterpret_cast<FnGetPlayerAnim>(vtblOwner[1])(animOwner);
+    void* playerAnim = reinterpret_cast<FnGetPlayerAnim>(fnOwner)(animOwner);
     if (!IsReadablePtr(playerAnim, 0x1038)) return false;
 
     auto findElem2 = [](void* mdl, const char* a, const char* b) -> int {
@@ -916,7 +975,7 @@ bool ResolveYamatoWeaponModel(void* player, void*& outWpnModel, int& outBodyId,
     int   foundEnd1 = -1;
     int   foundBody = -1;
     for (void* cand : slots) {
-        if (!IsReadablePtr(cand, 0x18)) continue;
+        if (!IsReadablePtr(cand, 0x18) || !IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(cand))) continue;
         int e1 = findElem2(cand, "dtrailend1", "DTrailEnd1");
         if (e1 >= 0) {
             foundWpn  = cand;
@@ -931,9 +990,8 @@ bool ResolveYamatoWeaponModel(void* player, void*& outWpnModel, int& outBodyId,
         ? g_fnModelIsHidden(foundWpn, foundBody)
         : (g_fnModelIsHidden ? g_fnModelIsHidden(foundWpn, foundEnd1) : false);
 
-    static void* s_cachedWpn = nullptr;
-    if (foundWpn != s_cachedWpn) {
-        s_cachedWpn = foundWpn;
+    if (foundWpn != g_cachedWpnProbeModel) {
+        g_cachedWpnProbeModel = foundWpn;
         float mtx[3][4]{};
         Vec3 worldEnd{};
         float logScale = 1.0f;
@@ -965,60 +1023,59 @@ bool ResolveFppHandHolderModel(void* player, void*& outModel, int& outElemId, bo
     //   player + 0x330 is an EMBEDDED subobject (lea), whose vtbl[1] returns playerAnim;
     //   playerAnim + 0x40 is an EMBEDDED subobject (lea), whose vtbl[2] returns 1P IModelObject* fppModel!
     void* animOwner = reinterpret_cast<uint8_t*>(player) + 0x330;
-    if (!IsReadablePtr(animOwner, 0x10)) return false;
-    void** vtblOwner = *reinterpret_cast<void***>(animOwner);
-    if (!IsReadablePtr(vtblOwner, 0x10) || !IsValidPtr(vtblOwner[1])) return false;
+    void* fnOwner = nullptr;
+    if (!ReadValidEngineOrGameVfn(animOwner, 0x10, 0x08, fnOwner)) return false;
     using FnGetPlayerAnim = void* (__fastcall*)(void*);
-    void* playerAnim = reinterpret_cast<FnGetPlayerAnim>(vtblOwner[1])(animOwner);
+    void* playerAnim = reinterpret_cast<FnGetPlayerAnim>(fnOwner)(animOwner);
     if (!IsReadablePtr(playerAnim, 0x48)) return false;
 
     void* fppBind = reinterpret_cast<uint8_t*>(playerAnim) + 0x40;
-    void** vtblBind = *reinterpret_cast<void***>(fppBind);
-    if (!IsReadablePtr(vtblBind, 0x18) || !IsValidPtr(vtblBind[2])) return false;
+    void* fnBind = nullptr;
+    if (!ReadValidEngineOrGameVfn(fppBind, 0x10, 0x10, fnBind)) return false;
     using FnGetFppModel = void* (__fastcall*)(void*);
-    void* fppModel = reinterpret_cast<FnGetFppModel>(vtblBind[2])(fppBind);
-    if (!IsReadablePtr(fppModel, 0x18)) return false;
+    void* fppModel = reinterpret_cast<FnGetFppModel>(fnBind)(fppBind);
+    if (!IsReadablePtr(fppModel, 0x18) || !IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(fppModel))) {
+        return false;
+    }
 
     static const char* const kBoneCands[] = {
         "r_handholder", "R_HandHolder", "Bip01 R Hand", "r_hand", "weapon_r"
     };
-    static void*       s_cachedModel = nullptr;
-    static int         s_handElemId  = -1;
-    static const char* s_handBoneName = "none";
-    static bool        s_loggedProbe = false;
 
-    if (fppModel != s_cachedModel || s_handElemId < 0) {
-        s_cachedModel  = fppModel;
-        s_handElemId   = -1;
-        s_handBoneName = "none";
+    if (fppModel != g_cachedFppModel || g_cachedFppHandElemId < 0) {
+        g_cachedFppModel        = fppModel;
+        g_cachedFppHandElemId   = -1;
+        g_cachedFppHandBoneName = "none";
         for (const char* bname : kBoneCands) {
             int id = g_fnModelGetElemID(fppModel, bname);
             if (id >= 0) {
-                s_handElemId   = id;
-                s_handBoneName = bname;
+                g_cachedFppHandElemId   = id;
+                g_cachedFppHandBoneName = bname;
                 break;
             }
         }
-        s_loggedProbe = false;
+        g_loggedFppProbe = false;
     }
 
-    bool hidden = (s_handElemId >= 0 && g_fnModelIsHidden) ? g_fnModelIsHidden(fppModel, s_handElemId) : false;
-    if (!s_loggedProbe && s_handElemId >= 0) {
-        s_loggedProbe = true;
+    bool hidden = (g_cachedFppHandElemId >= 0 && g_fnModelIsHidden)
+        ? g_fnModelIsHidden(fppModel, g_cachedFppHandElemId)
+        : false;
+    if (!g_loggedFppProbe && g_cachedFppHandElemId >= 0) {
+        g_loggedFppProbe = true;
         const Vec3 localTsuba = {0.0f, 0.152f, 0.022f};
         float mtx[3][4]{};
         Vec3 worldPos{};
-        if (TryReadBoneWorldMtxReadOnly(fppModel, s_handElemId, mtx)) {
+        if (TryReadBoneWorldMtxReadOnly(fppModel, g_cachedFppHandElemId, mtx)) {
             worldPos = TransformMtx34(mtx, localTsuba);
         }
         LogMsg("HiltModelProbe: player=%p animOwner=%p playerAnim=%p fppBind=%p fppModel=%p bone=%s elemId=%d hidden=%d world=(%.2f,%.2f,%.2f)",
-               player, animOwner, playerAnim, fppBind, fppModel, s_handBoneName, s_handElemId,
+               player, animOwner, playerAnim, fppBind, fppModel, g_cachedFppHandBoneName, g_cachedFppHandElemId,
                hidden ? 1 : 0, worldPos.x, worldPos.y, worldPos.z);
     }
-    if (s_handElemId < 0) return false;
+    if (g_cachedFppHandElemId < 0) return false;
 
     outModel  = fppModel;
-    outElemId = s_handElemId;
+    outElemId = g_cachedFppHandElemId;
     outHidden = hidden;
     return true;
 }
@@ -1096,11 +1153,10 @@ void* GetSpatialMgr() {
     void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
     if (!IsReadablePtr(gGame, 0x548)) return nullptr;
     void* sess = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
-    if (!IsReadablePtr(sess, 0x10)) return nullptr;
-    void** vtbl = *reinterpret_cast<void***>(sess);
-    if (!IsReadablePtr(vtbl, 0x7A8) || !IsValidPtr(vtbl[0x7A0 / 8])) return nullptr;
+    void* fnWorld = nullptr;
+    if (!ReadValidEngineOrGameVfn(sess, 0x10, 0x7A0, fnWorld)) return nullptr;
     using FnWorld = void* (__fastcall*)(void*);
-    void* world = reinterpret_cast<FnWorld>(vtbl[0x7A0 / 8])(sess);
+    void* world = reinterpret_cast<FnWorld>(fnWorld)(sess);
     if (!IsReadablePtr(world, 0x9F8)) return nullptr;
     void* sm = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(world) + 0x9F0);
     return IsValidPtr(sm) ? sm : nullptr;
@@ -1126,13 +1182,16 @@ uint32_t SpawnWorldFX(const char* fxShortName, const Vec3& pos, const Vec3& dir)
     void* fxMgr = g_fnGetFXManager(gsObj);
     if (!IsReadablePtr(fxMgr, 0x10)) return 0;
 
-    auto** vtblRes = *reinterpret_cast<void***>(engRes);
-    if (!IsReadablePtr(vtblRes, 0xF18)) return 0;
+    void* rawAcq = nullptr;
+    void* rawRel = nullptr;
+    if (!ReadValidEngineOrGameVfn(engRes, 0x10, 0xEF0, rawAcq) ||
+        !ReadValidEngineOrGameVfn(engRes, 0x10, 0xF10, rawRel)) {
+        return 0;
+    }
     using FnAcquire = void* (__fastcall*)(void*, const TtlString*);
     using FnRelease = void  (__fastcall*)(void*, void**);
-    auto fnAcq = reinterpret_cast<FnAcquire>(vtblRes[0xEF0 / 8]);
-    auto fnRel = reinterpret_cast<FnRelease>(vtblRes[0xF10 / 8]);
-    if (!IsValidPtr(reinterpret_cast<void*>(fnAcq)) || !IsValidPtr(reinterpret_cast<void*>(fnRel))) return 0;
+    auto fnAcq = reinterpret_cast<FnAcquire>(rawAcq);
+    auto fnRel = reinterpret_cast<FnRelease>(rawRel);
 
     TtlString s{const_cast<char*>(fxShortName), static_cast<uint32_t>(std::strlen(fxShortName)),
                 static_cast<uint32_t>(std::strlen(fxShortName) + 1)};
@@ -1145,13 +1204,13 @@ uint32_t SpawnWorldFX(const char* fxShortName, const Vec3& pos, const Vec3& dir)
     }
     if (!IsValidPtr(fxDef)) return 0;
 
-    auto** vtblFx = *reinterpret_cast<void***>(fxMgr);
-    if (!IsReadablePtr(vtblFx, 0x150)) {
+    void* rawCreate = nullptr;
+    if (!ReadValidEngineOrGameVfn(fxMgr, 0x10, 0x148, rawCreate)) {
         fnRel(engRes, &fxDef);
         return 0;
     }
     using FnCreateSeqDir = uint32_t (__fastcall*)(void*, void*, const Vec3*, const Vec3*, void*, int32_t);
-    auto fnCreate = reinterpret_cast<FnCreateSeqDir>(vtblFx[0x148 / 8]);
+    auto fnCreate = reinterpret_cast<FnCreateSeqDir>(rawCreate);
     Vec3 nDir = VNorm(dir, {0.0f, 0.0f, 1.0f});
     uint32_t h = fnCreate(fxMgr, fxDef, &pos, &nDir, nullptr, -1);
     fnRel(engRes, &fxDef);
@@ -1203,10 +1262,10 @@ void* ResolvePlayerProgress(void* player) {
     auto* p = reinterpret_cast<uint8_t*>(player);
     bool useGlobal = false;
     if (*(p + 0x50) != 0) {
-        void** vtbl = *reinterpret_cast<void***>(player);
-        if (IsReadablePtr(vtbl, 0x9D0) && IsValidPtr(vtbl[0x9C8 / 8])) {
+        void* fnSpec = nullptr;
+        if (ReadValidEngineOrGameVfn(player, 0x0E60, 0x9C8, fnSpec)) {
             using FnIsSpecial = bool(__fastcall*)(void*);
-            bool isSpecial = reinterpret_cast<FnIsSpecial>(vtbl[0x9C8 / 8])(player);
+            bool isSpecial = reinterpret_cast<FnIsSpecial>(fnSpec)(player);
             useGlobal = !isSpecial;
         }
     }
@@ -1256,11 +1315,11 @@ float ReadPlayerVarFloat(void* player, uint32_t statId, float fallback = 0.0f) {
 // Mirrors gamedll+0x006FD53A..0x006FD598: dynamically branches on desc->GetItemType()
 // (DMC5_Yamato uses ItemType_TwoHandedCloseStick = 0x10 -> LegendSkillTwoHandedDamageMul 0x84!)
 float GetWeaponLegendDisplayMul(void* player, void* desc) {
-    if (!IsValidPtr(player) || !IsReadablePtr(desc, 0x10)) return 1.0f;
-    void** vtbl = *reinterpret_cast<void***>(desc);
-    if (!IsReadablePtr(vtbl, 0x1C8) || !IsValidPtr(vtbl[0x1C0 / 8])) return 1.0f;
+    if (!IsValidPtr(player)) return 1.0f;
+    void* fnType = nullptr;
+    if (!ReadValidEngineOrGameVfn(desc, 0x10, 0x1C0, fnType)) return 1.0f;
     using FnGetItemType = int(__fastcall*)(void*);
-    int itemType = reinterpret_cast<FnGetItemType>(vtbl[0x1C0 / 8])(desc);
+    int itemType = reinterpret_cast<FnGetItemType>(fnType)(desc);
 
     uint32_t statId = 0;
     if (itemType == 0x0C || itemType == 0x0D) {
@@ -1351,8 +1410,8 @@ uint32_t SafeReadAIModuleVtblRva(void* enemy, size_t cachedSlotOffset) {
     if (!g_gameBase || !IsReadablePtr(enemy, cachedSlotOffset + 8)) return 0;
     void* mod = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(enemy) + cachedSlotOffset);
     if (!IsReadablePtr(mod, 8)) return 0;
-    uintptr_t vt = *reinterpret_cast<const uintptr_t*>(mod);
-    if (vt < g_gameBase || vt >= (g_gameBase + 0x02000000ULL)) return 0;
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(mod);
+    if (!IsInGameImage(reinterpret_cast<const void*>(vt))) return 0;
     return static_cast<uint32_t>(vt - g_gameBase);
 }
 
@@ -1686,7 +1745,7 @@ void UpdateYamatoKillAttributionWindow(double nowSec) {
             continue;
         }
         void* ePtr = reinterpret_cast<void*>(ek);
-        if (!IsReadablePtr(ePtr, 0xD68)) {
+        if (!IsLiveGameControlActor(ePtr) || !IsReadablePtr(ePtr, 0xD68)) {
             it = g_yamatoAttrib.erase(it);
             continue;
         }
@@ -1771,10 +1830,10 @@ bool ProbeCutsceneOrFreezeMainThread(void* localPlayer) {
     using FnIsInCutscene = bool(__fastcall*)(void*);
     isCut = reinterpret_cast<FnIsInCutscene>(g_gameBase + RVA_GAME_IS_IN_CUTSCENE)(gGame);
 
-    void** sVtbl = *reinterpret_cast<void***>(sess);
-    if (IsReadablePtr(sVtbl, 0xD50) && IsValidPtr(sVtbl[0xD48 / 8])) {
+    void* fnHudBlk = nullptr;
+    if (ReadValidEngineOrGameVfn(sess, 0x7D50, 0xD48, fnHudBlk)) {
         using FnIsHudBlocked = bool(__fastcall*)(void*, bool);
-        isHudBlk = reinterpret_cast<FnIsHudBlocked>(sVtbl[0xD48 / 8])(sess, true);
+        isHudBlk = reinterpret_cast<FnIsHudBlocked>(fnHudBlk)(sess, true);
     }
 
     bool frozen = (pState == 0x0B) || (fadeByte != 0) || (movieLen != 0) || isCut || isHudBlk;
@@ -1928,11 +1987,12 @@ void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, co
 void UpdatePinnedEnemies(double nowSec, float dt) {
     for (auto it = g_pinnedEnemies.begin(); it != g_pinnedEnemies.end();) {
         PinnedEnemyState& st = it->second;
-        bool deadOrInvalid = !IsReadablePtr(st.enemy, 0x360) || IsEnemyDead(st.enemy) || IsTargetRagdollActive(st.enemy);
+        const bool liveActor = IsLiveGameControlActor(st.enemy);
+        bool deadOrInvalid = !liveActor || IsEnemyDead(st.enemy) || IsTargetRagdollActive(st.enemy);
         bool expired = (nowSec >= st.pinUntilSec) && (nowSec >= st.pullUntilSec);
 
         if (deadOrInvalid || expired) {
-            if (st.animFrozen && IsReadablePtr(st.enemy, 0x360) && g_fnSetDontApplyAnim) {
+            if (st.animFrozen && liveActor && g_fnSetDontApplyAnim) {
                 g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(st.enemy) + 0x18, false);
                 LogMsg("Pin RELEASED: e=%p reason=%s (SetDontApplyAnim=0)",
                        st.enemy, deadOrInvalid ? "dead_or_ragdoll" : "expired");
@@ -1979,7 +2039,7 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
 
 void ClearAllPinnedEnemies() {
     for (auto& kv : g_pinnedEnemies) {
-        if (kv.second.animFrozen && IsReadablePtr(kv.second.enemy, 0x360) && g_fnSetDontApplyAnim) {
+        if (kv.second.animFrozen && IsLiveGameControlActor(kv.second.enemy) && g_fnSetDontApplyAnim) {
             g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(kv.second.enemy) + 0x18, false);
         }
     }
@@ -2011,18 +2071,25 @@ struct LockOnTracker {
 } g_lock;
 
 void* GetActiveOrRecentLockTarget(double nowSec) {
-    if (g_lock.shiftHeld && IsValidPtr(g_lock.target) && !IsEnemyDead(g_lock.target)) {
+    if (g_lock.shiftHeld && IsLiveGameControlActor(g_lock.target) && !IsEnemyDead(g_lock.target)) {
         return g_lock.target;
     }
-    if ((nowSec - g_lock.recentTargetSec) <= 0.14 && IsValidPtr(g_lock.recentTarget) && !IsEnemyDead(g_lock.recentTarget)) {
+    if ((nowSec - g_lock.recentTargetSec) <= 0.14 &&
+        IsLiveGameControlActor(g_lock.recentTarget) && !IsEnemyDead(g_lock.recentTarget)) {
         return g_lock.recentTarget;
     }
     return nullptr;
 }
 
 void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& camFwd, double nowSec, bool forceCycle) {
-    if (!IsValidPtr(player) || !g_lock.shiftHeld) {
-        if (IsValidPtr(g_lock.target) && !IsEnemyDead(g_lock.target)) {
+    if (!IsValidPtr(player)) {
+        g_lock.target          = nullptr;
+        g_lock.recentTarget    = nullptr;
+        g_lock.recentTargetSec = 0.0;
+        return;
+    }
+    if (!g_lock.shiftHeld) {
+        if (IsLiveGameControlActor(g_lock.target) && !IsEnemyDead(g_lock.target)) {
             g_lock.recentTarget    = g_lock.target;
             g_lock.recentTargetSec = nowSec;
         }
@@ -4052,6 +4119,83 @@ void ClearYamatoWmcThrowState(void* wmc, void* player) {
     }
 }
 
+void* g_lastTickPlayer = nullptr;
+void* g_lastTickLevel  = nullptr;
+
+// Purges all cross-frame raw engine pointers & level-scoped combat state WITHOUT dereferencing
+// any potentially destroyed old-level objects (prevents UAF on Level OnDestroy / map teleport / respawn).
+void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newPlayer,
+                                void* prevLevel, void* newLevel) {
+    g_ymt.lastWmc                = nullptr;
+    g_ymt.move                   = YamatoMove::None;
+    g_ymt.hit1Pending            = false;
+    g_ymt.rapidMidCutPending     = false;
+    g_ymt.rapidDashUntilSec      = 0.0;
+    g_ymt.meleeSwingStartedAtSec = -10.0;
+    g_ymt.jcAnimFiredAtSec       = -10.0;
+    CancelPendingNoto();
+    g_ymt.lmbHeld                = false;
+    g_ymt.chargeAccumMs          = 0.0;
+    g_ymt.chargeCompletePinged   = false;
+    g_ymt.sheathFlashPinged      = false;
+    g_ymt.silentAirPreCharge     = false;
+    g_ymt.jcPreRollPending       = false;
+    g_ymt.jcDrawPending          = false;
+    g_ymt.jcShellPending         = false;
+    g_ymt.jcShatterPending       = false;
+    g_ymt.jcDrawAnchorValid      = false;
+    g_ymt.fovPunchDeg            = 0.0f;
+    g_ymt.jcBurstVignette        = 0.0f;
+    g_ymt.worldHitstopUntilSec   = 0.0;
+    g_ymt.lastWmcSwingUntilSec   = 0.0;
+    g_ymt.pendingHiltLogCount    = 0;
+    g_ymt.bufferedMeleeAttack    = false;
+    g_ymt.prevSpaceDown          = false;
+    g_ymt.jjcChainCount          = 0;
+    g_state.currentJjcChain      = 0;
+    g_ymt.cutPulses.clear();
+    g_ymt.slashWakes.clear();
+    g_ymt.activeSpheres.clear();
+
+    g_lock.target          = nullptr;
+    g_lock.recentTarget    = nullptr;
+    g_lock.recentTargetSec = 0.0;
+    g_lock.shiftHeld       = false;
+    g_lock.wasRingActive   = false;
+    g_lock.hasFadeOut      = false;
+    g_lock.fadeOutFromDeath= false;
+
+    // CRITICAL: drop pinned enemy map directly without calling SetDontApplyAnim on freed old-level actors!
+    g_pinnedEnemies.clear();
+
+    g_mirage.rmbHeld                 = false;
+    g_mirage.rmbPressedWithBackToFwd = false;
+    g_mirage.rain.active             = false;
+    g_mirage.rain.primaryEnemy       = nullptr;
+    g_mirage.rain.spawned            = 0;
+    g_mirage.blades.clear();
+
+    AcquireSRWLockExclusive(&g_maxHpCacheLock);
+    g_enemyTrueMaxHp.clear();
+    ReleaseSRWLockExclusive(&g_maxHpCacheLock);
+
+    AcquireSRWLockExclusive(&g_killAttribLock);
+    g_yamatoAttrib.clear();
+    g_awardedDeadEnemies.clear();
+    ReleaseSRWLockExclusive(&g_killAttribLock);
+
+    g_lastOwnedCheckPlayer  = nullptr;
+    g_cachedYamatoOwned     = false;
+    g_cachedWpnProbeModel   = nullptr;
+    g_cachedFppModel        = nullptr;
+    g_cachedFppHandElemId   = -1;
+    g_cachedFppHandBoneName = "none";
+    g_loggedFppProbe        = false;
+
+    LogMsg("CombatStateReset [%s]: player=%p->%p level=%p->%p (all cross-level pointers purged)",
+           reason ? reason : "transition", prevPlayer, newPlayer, prevLevel, newLevel);
+}
+
 void TickCombatFrame() {
     if (g_inTick.exchange(true, std::memory_order_acquire)) return;
     AtomicTickGuard tickGuard{g_inTick};
@@ -4086,7 +4230,23 @@ void TickCombatFrame() {
     }
 
     void* player = GetLocalPlayer();
-    bool hasPlayerPtr = IsValidPtr(player);
+    bool hasPlayerPtr = IsReadablePtr(player, 0x940) &&
+                        IsInGameImage(*reinterpret_cast<const void* const*>(player));
+    if (!hasPlayerPtr) {
+        player = nullptr;
+    }
+    void* curLevel = (hasPlayerPtr && g_fnGsGetLevel)
+        ? g_fnGsGetLevel(reinterpret_cast<uint8_t*>(player) + 0x28)
+        : nullptr;
+    if (player != g_lastTickPlayer || curLevel != g_lastTickLevel) {
+        if (g_lastTickPlayer != nullptr || g_lastTickLevel != nullptr) {
+            PurgeCrossLevelCombatState(
+                hasPlayerPtr ? "player_or_level_changed" : "level_unload_no_player",
+                g_lastTickPlayer, player, g_lastTickLevel, curLevel);
+        }
+        g_lastTickPlayer = player;
+        g_lastTickLevel  = curLevel;
+    }
     if (hasPlayerPtr && !menuActive) {
         MaybePurgeLegacyYamatoCraftplans(player, nowSec);
     }
@@ -4120,18 +4280,16 @@ void TickCombatFrame() {
         g_state.dtCurrentRunes = static_cast<float>(g_cfg.dtMaxRunes);
     }
 
-    // Resolve player's WeaponMeleeController* (HumanPlayer + 0x0C10, verified in gamedll 0xBB83FA & 0xDBDA0B!)
+    // Resolve player's WeaponMeleeController* strictly from live HumanPlayer + 0x0C10
+    // (never fall back to cross-frame g_ymt.lastWmc: old WMC heap blocks can be reused on level unload!)
     void* wmc = nullptr;
-    if (IsReadablePtr(player, 0x0C18)) {
+    if (hasPlayerPtr && IsReadablePtr(player, 0x0C18)) {
         void* cand = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(player) + 0x0C10);
         if (IsReadablePtr(cand, 0x330) && GetWmcOwnerPlayer(cand) == player) {
             wmc = cand;
-            g_ymt.lastWmc = cand;
         }
     }
-    if (!IsValidPtr(wmc) && IsValidPtr(g_ymt.lastWmc) && GetWmcOwnerPlayer(g_ymt.lastWmc) == player) {
-        wmc = g_ymt.lastWmc;
-    }
+    g_ymt.lastWmc = wmc;
 
     if (holding && IsValidPtr(wmc)) {
         ClearYamatoWmcThrowState(wmc, player);
@@ -4866,7 +5024,9 @@ void __fastcall Hook_AnimTrackInstance_Update(AnimTrackInstance* self, float dt)
     TickCombatFrame();
 
     float animDt = dt;
-    if (IsValidPtr(self) && IsValidPtr(self->seqTrack) && IsValidPtr(self->seqTrack->name)) {
+    if (IsReadablePtr(self, sizeof(AnimTrackInstance)) &&
+        IsReadablePtr(self->seqTrack, sizeof(SeqTrack)) &&
+        IsReadablePtr(self->seqTrack->name, 16)) {
         const char* tn = self->seqTrack->name;
         if (std::strncmp(tn, "fpp_dmcyamato_", 14) == 0 && std::strstr(tn, "noise") == nullptr) {
             std::snprintf(g_ymt.lastAnimTrack, sizeof(g_ymt.lastAnimTrack), "%s", tn);
@@ -5388,10 +5548,20 @@ bool Install() {
         LogMsg("Missing engine or gamedll module!");
         return false;
     }
-    g_engineBase = reinterpret_cast<uintptr_t>(hEng);
-    g_gameBase   = reinterpret_cast<uintptr_t>(hGame);
+    g_engineBase      = reinterpret_cast<uintptr_t>(hEng);
+    g_gameBase        = reinterpret_cast<uintptr_t>(hGame);
+    g_engineImageSize = ReadModuleSizeOfImage(g_engineBase);
+    g_gameImageSize   = ReadModuleSizeOfImage(g_gameBase);
+    if (g_engineImageSize == 0 || g_gameImageSize == 0) {
+        LogMsg("WARN: PE SizeOfImage fallback activated (eng=0x%llX game=0x%llX)",
+               static_cast<unsigned long long>(g_engineImageSize),
+               static_cast<unsigned long long>(g_gameImageSize));
+        if (g_engineImageSize == 0) g_engineImageSize = 0x01800000ULL;
+        if (g_gameImageSize   == 0) g_gameImageSize   = 0x02800000ULL;
+    }
 
     // Resolve exported engine procedures
+    g_fnGsGetLevel       = reinterpret_cast<FnGsGetLevel>(reinterpret_cast<void*>(GetProcAddress(hEng, "?GetLevel@IGSObject@@QEBAPEAVILevel@@XZ")));
     g_fnGetFXManager     = reinterpret_cast<FnLevelGetFXManager>(GetProcAddress(hEng, "?GetFXManager@IGSObject@@QEAAPEAVIFXManager@@XZ"));
     g_fnGetActiveCamera  = nullptr;
     g_fnGetCombinedMtx   = reinterpret_cast<FnGetCombinedMatrix>(GetProcAddress(hEng, "?GetCombinedMatrix@IBaseCamera@@QEAAAEBVmtx44@@XZ"));
@@ -5601,7 +5771,7 @@ bool Install() {
         g_installDoneTickMs.store(GetTickCount64(), std::memory_order_release);
     }
 
-    LogMsg("Hooks installed: wmcAct=%d wtcAct=%d throwAim=%d setAtk=%d execThrow=%d dur=%d(chain=%d) hit=%d(chain=%d) anim=%d(chain=%d) takeDmg=%d(chain=%d) fppCam=%d(chain=%d) vtbl=%d ragGuard=%d setDontApplyAnim=%d getPhysRag=%d hiltApi=%d menuProbe=CMenuLevel",
+    LogMsg("Hooks installed: wmcAct=%d wtcAct=%d throwAim=%d setAtk=%d execThrow=%d dur=%d(chain=%d) hit=%d(chain=%d) anim=%d(chain=%d) takeDmg=%d(chain=%d) fppCam=%d(chain=%d) vtbl=%d ragGuard=%d setDontApplyAnim=%d getPhysRag=%d hiltApi=%d engImg=0x%llX gameImg=0x%llX menuProbe=CMenuLevel",
            g_state.hookWmcActionOk ? 1 : 0, g_state.hookWtcActionOk ? 1 : 0,
            throwAimOk ? 1 : 0, setAtkOk ? 1 : 0, execThrowOk ? 1 : 0,
            durOk1 ? 1 : 0, g_detWmcAttackDur.IsChained() ? 1 : 0,
@@ -5612,7 +5782,9 @@ bool Install() {
            g_ctxVtblHooked ? 1 : 0,
            g_ragdollGuardInstalled ? 1 : 0,
            g_fnSetDontApplyAnim ? 1 : 0, g_fnGetPhysicsRagdoll ? 1 : 0,
-           g_fnModelGetElemID ? 1 : 0);
+           g_fnModelGetElemID ? 1 : 0,
+           static_cast<unsigned long long>(g_engineImageSize),
+           static_cast<unsigned long long>(g_gameImageSize));
 
     g_state.hooksReady = g_state.hookWmcActionOk && g_state.hookWtcActionOk;
     return g_state.hooksReady;
@@ -5622,9 +5794,22 @@ void Uninstall() {
     YamatoProgression::FlushPendingAsync();
     YamatoScabbard::Shutdown();
     YamatoShrine::Shutdown();
-    g_lastPurgedPlayer  = nullptr;
-    g_purgePassCount    = 0;
-    g_lastPurgeCheckSec = 0.0;
+    g_lastPurgedPlayer      = nullptr;
+    g_purgePassCount        = 0;
+    g_lastPurgeCheckSec     = 0.0;
+    g_lastTickPlayer        = nullptr;
+    g_lastTickLevel         = nullptr;
+    g_ymt.lastWmc           = nullptr;
+    g_lock.target           = nullptr;
+    g_lock.recentTarget     = nullptr;
+    g_mirage.rain.active    = false;
+    g_mirage.rain.primaryEnemy = nullptr;
+    g_mirage.blades.clear();
+    g_cachedWpnProbeModel   = nullptr;
+    g_cachedFppModel        = nullptr;
+    g_cachedFppHandElemId   = -1;
+    g_cachedFppHandBoneName = "none";
+    g_loggedFppProbe        = false;
     ClearAllPinnedEnemies();
     AcquireSRWLockExclusive(&g_maxHpCacheLock);
     g_enemyTrueMaxHp.clear();
@@ -5692,6 +5877,8 @@ void Uninstall() {
     g_detWmcThrowAim.Uninstall();
     g_detWtcOnAction.Uninstall();
     g_detWmcOnAction.Uninstall();
+    g_engineImageSize = 0;
+    g_gameImageSize   = 0;
 }
 
 } // namespace YamatoCombat
