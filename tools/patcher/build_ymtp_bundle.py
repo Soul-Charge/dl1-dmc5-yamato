@@ -447,10 +447,14 @@ def main() -> int:
         # Verify both MGRR and Yamato coexist inside patched containers!
         with rpack.Rpack(str(sb / r"DW\Data\common_meshes_PC.rpack")) as rp:
             assert rp.find_logical("mgr_hf_murasama") is not None, "MGRR Murasama lost!"
-            assert rp.find_logical("dmc5_yamato") is not None, "DMC5 Yamato missing!"
-            assert rp.find_logical("dmc5_yamato_scabbard") is not None, "DMC5 Native Scabbard missing!"
-            assert rp.find_logical("dmc5_plastic_chair") is not None, "DMC5 Plastic Chair missing!"
-            assert rp.find_logical("dmc5_yamato_sheathed") is not None, "DMC5 Sheathed Yamato missing!"
+            for mname in ("dmc5_yamato", "dmc5_yamato_scabbard", "dmc5_plastic_chair", "dmc5_yamato_sheathed"):
+                mli = rp.find_logical(mname)
+                assert mli is not None, f"Mesh {mname} missing!"
+                e3 = rp.entries[rp.logical_part_indices(mli)[3]]
+                assert (e3.data_offset % 160) == 0, (
+                    f"{mname} Part3 (0xF0) data_offset={e3.data_offset} is not 160-byte aligned "
+                    f"(%20={e3.data_offset % 20}, %32={e3.data_offset % 32})!"
+                )
         with rpack.Rpack(str(sb / r"DW\Data\common_anims_PC.rpack")) as rp:
             assert rp.find_logical("m_fpp_dmc5_yamato_idle") is not None, "Yamato idle ANM2 missing!"
             assert rp.find_logical("m_fpp_dmc5_yamato_jc_peek") is not None, "Yamato jc_peek ANM2 missing!"

@@ -1227,7 +1227,8 @@ TargetState inspect_rp6_state(const std::wstring& targetPath, const Rp6PatchSpec
                         if (si >= rp.types.size() ||
                             (rp.types[si].bitfields & 0xFFu) != add.parts[p].target_type_id ||
                             mid8 != add.parts[p].entry_mid8 ||
-                            e.data_byte_size != add.parts[p].raw_len) {
+                            e.data_byte_size != add.parts[p].raw_len ||
+                            (add.parts[p].target_type_id == 0xF0u && (e.data_offset % 160u) != 0u)) {
                             allMatch = false;
                             break;
                         }
@@ -1577,7 +1578,12 @@ bool apply_rp6_dynamic(FILE* fi, uint64_t fileSz, const Rp6PatchSpec& spec, OutW
             entryBlkIdx[ei] = offToBlkIdx[rp.entries[ei].data_offset];
         }
 
-        const uint32_t align = infer_section_align(blocks);
+        // DL1's shared GPU vertex-buffer section (0xF0) hosts both stride-20 static props
+        // (e.g. dmc5_plastic_chair) and stride-32 weapon meshes; all vanilla 0xF0 entries
+        // use LCM(20, 32) = 160-byte alignment so data_offset % stride == 0 holds even if
+        // preceding mods left the tail on a 32-byte-only boundary.
+        const uint8_t secTypeId = static_cast<uint8_t>(th.bitfields & 0xFFu);
+        const uint32_t align = (secTypeId == 0xF0u) ? 160u : infer_section_align(blocks);
 
         // Zero-RAM streaming append path for large uncompressed sections (>2GB/3GB safe)
         if (th.compressed_byte_size == 0 && !hasReplace && !newEis.empty()) {
