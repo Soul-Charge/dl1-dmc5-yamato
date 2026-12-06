@@ -4203,6 +4203,67 @@ void RenderFrame(IDXGISwapChain* sc) {
 
         // 3. ESC Pause Menu Entry ("阎魔刀强化") & Full-Screen DMC5 Upgrade UI
         YamatoUpgradeUI::UpdateAndRender(g_ui2D, yfxTex, snap, g_screenW, g_screenH, frameDtSec);
+
+        // 4. Anti-Save-Corruption VFS Mount Guard Banner (Scheme C)
+        //    Deliberately UNGATED by gameplayOk / upgradeOpen / anyGameMenu so it is immediately
+        //    visible on the Main Menu BEFORE loading any save (preventing AutosaveOnQuitGame weapon loss).
+        if (snap.vfsCheckDone && (snap.vfsYamatoMissing || snap.vfsMgrrMissing)) {
+            const float uiScale = g_screenH / 1080.0f;
+            const wchar_t* line1 = nullptr;
+            if (snap.vfsYamatoMissing && snap.vfsMgrrMissing) {
+                line1 = L"【防毁档警报】未检测到 阎魔刀 / 高频刀 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！";
+            } else if (snap.vfsYamatoMissing) {
+                line1 = L"【防毁档警报】未检测到 阎魔刀 (DMC5_Yamato) 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！";
+            } else {
+                line1 = L"【防毁档警报】未检测到 高频刀 (MGRR_HF_Blades) 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！";
+            }
+            const wchar_t* line2 =
+                L"切勿读取或保存存档！请直接按 Alt+F4 退出游戏，并重新运行同步脚本 sync_native_data3.py 修复！";
+
+            float pxH1 = 21.0f * uiScale;
+            float pxH2 = 17.5f * uiScale;
+            float w1   = g_ui2D.MeasureTextW(line1, pxH1, true, false);
+            float w2   = g_ui2D.MeasureTextW(line2, pxH2, false, false);
+            float maxTextW = std::max(w1, w2);
+            const float maxAllowedTextW = g_screenW * 0.88f;
+            if (maxTextW > maxAllowedTextW && maxTextW > 1.0f) {
+                const float shrink = maxAllowedTextW / maxTextW;
+                pxH1 *= shrink;
+                pxH2 *= shrink;
+                w1   = g_ui2D.MeasureTextW(line1, pxH1, true, false);
+                w2   = g_ui2D.MeasureTextW(line2, pxH2, false, false);
+                maxTextW = std::max(w1, w2);
+            }
+
+            const float padX  = 28.0f * uiScale;
+            const float padY  = 11.0f * uiScale;
+            const float gapY  = 6.0f * uiScale;
+            const float bw    = maxTextW + padX * 2.0f;
+            const float bh    = padY * 2.0f + pxH1 + gapY + pxH2;
+            const float bx    = (g_screenW - bw) * 0.5f;
+            const float by    = 22.0f * uiScale;
+            const float cx    = bx + bw * 0.5f;
+            const float pulse = 0.78f + 0.22f * std::sin(g_hudAnimTimeSec * 5.0f);
+
+            g_ui2D.DrawAngularPanel(
+                bx, by, bw, bh, 8.0f * uiScale,
+                YamatoHudDmc5::UiColor::FromHex(0x42070C, 0.94f),
+                YamatoHudDmc5::UiColor::FromHex(0x210306, 0.96f),
+                YamatoHudDmc5::UiColor::FromHex(0xFF3240, pulse),
+                YamatoHudDmc5::UiColor::FromHex(0xFF707A, 1.0f));
+            g_ui2D.DrawRectOutline(
+                bx + 2.0f * uiScale, by + 2.0f * uiScale,
+                bw - 4.0f * uiScale, bh - 4.0f * uiScale,
+                2.0f * uiScale,
+                YamatoHudDmc5::UiColor::FromHex(0xFF2A38, pulse));
+
+            g_ui2D.DrawTextCenterShadowW(
+                cx, by + padY - 1.0f * uiScale, pxH1, line1,
+                YamatoHudDmc5::UiColor::FromHex(0xFFE978, 1.0f), true, false);
+            g_ui2D.DrawTextCenterShadowW(
+                cx, by + padY + pxH1 + gapY - 1.0f * uiScale, pxH2, line2,
+                YamatoHudDmc5::UiColor::FromHex(0xFFF2F0, 1.0f), false, false);
+        }
     }
 
     bool has3DBlades   = gameplayOk && g_bladeGpuReady && !snap.blades.empty();

@@ -128,10 +128,22 @@ using FnItemGetColor        = int         (__fastcall*)(void*);
 using FnItemGetForce        = float       (__fastcall*)(void*);
 using FnItemGetDmgType      = int         (__fastcall*)(void*);
 using FnItemGetUpLift       = float       (__fastcall*)(void*);
+using FnFsExists            = bool        (__cdecl*)(const char* path); // filesystem_x64_rwdi.dll!fs::exists (RVA 0x14020)
 
 // Module bases & resolved exports
 uintptr_t g_engineBase = 0;
 uintptr_t g_gameBase   = 0;
+
+FnFsExists            g_fnFsExists         = nullptr;
+SRWLOCK               g_vfsProbeLock       = SRWLOCK_INIT;
+std::atomic<ULONGLONG> g_installDoneTickMs{0};
+bool                  g_vfsCheckDone       = false;
+bool                  g_vfsYamatoMissing   = false;
+bool                  g_vfsMgrrMissing     = false;
+bool                  g_vfsLocked          = false;
+bool                  g_vfsLogged          = false;
+int                   g_vfsProbeAttempts   = 0;
+ULONGLONG             g_vfsLastProbeMs     = 0;
 
 FnLevelGetFXManager   g_fnGetFXManager     = nullptr;
 FnGetActiveCamera     g_fnGetActiveCamera  = nullptr;
@@ -5284,6 +5296,64 @@ void CopyRenderSnapshot(RenderFrameSnapshot& outSnap) {
     outSnap.dtCurrentRunes      = std::max(0.0f, std::min(static_cast<float>(dtMax), g_state.dtCurrentRunes));
     outSnap.dtFlashTimer        = g_state.dtFlashTimer;
 
+    // Plan C Read-Only VFS Mount Self-Check (never runs in DllMain; waits >2.5s after Install()
+    // AND until CMenuLevel menuState >= 1 or LocalPlayer is valid so InitializeGameScript is done).
+    {
+        AcquireSRWLockExclusive(&g_vfsProbeLock);
+        if (!g_vfsLocked && g_state.hooksReady) {
+            ULONGLONG instMs = g_installDoneTickMs.load(std::memory_order_acquire);
+            if (instMs != 0 && nowMs >= instMs && (nowMs - instMs) >= 2500ULL && (st >= 1 || liveHasPlayer)) {
+                if (!g_fnFsExists) {
+                    HMODULE hFs = GetModuleHandleA("filesystem_x64_rwdi.dll");
+                    if (hFs) {
+                        g_fnFsExists = reinterpret_cast<FnFsExists>(
+                            reinterpret_cast<void*>(GetProcAddress(hFs, "?exists@fs@@YA_NPEBD@Z")));
+                    }
+                }
+                if (!g_fnFsExists) {
+                    g_vfsLocked = true;
+                    LogMsg("VfsMountCheck: skipped (filesystem_x64_rwdi.dll!fs::exists unavailable)");
+                } else if (g_vfsProbeAttempts == 0 ||
+                           (nowMs >= g_vfsLastProbeMs && (nowMs - g_vfsLastProbeMs) >= 2000ULL)) {
+                    ++g_vfsProbeAttempts;
+                    g_vfsLastProbeMs = nowMs;
+
+                    const bool yamatoMounted = g_fnFsExists("data/scripts/audio/dmc5_snd_groups.scr");
+                    const bool mgrrLoaded    = (GetModuleHandleA("avifil32.dll") != nullptr);
+                    const bool mgrrMounted   = mgrrLoaded
+                        ? g_fnFsExists("data/scripts/audio/mgrr_snd_groups.scr")
+                        : false;
+                    const bool yamatoMissing = !yamatoMounted;
+                    const bool mgrrMissing   = mgrrLoaded && !mgrrMounted;
+
+                    g_vfsCheckDone     = true;
+                    g_vfsYamatoMissing = yamatoMissing;
+                    g_vfsMgrrMissing   = mgrrMissing;
+
+                    if (!yamatoMissing && !mgrrMissing) {
+                        g_vfsLocked = true;
+                        LogMsg("VfsMountCheck: yamatoMounted=%d mgrrLoaded=%d mgrrMounted=%d",
+                               yamatoMounted ? 1 : 0, mgrrLoaded ? 1 : 0, mgrrMounted ? 1 : 0);
+                        g_vfsLogged = true;
+                    } else {
+                        if (!g_vfsLogged) {
+                            LogMsg("VfsMountCheck: yamatoMounted=%d mgrrLoaded=%d mgrrMounted=%d",
+                                   yamatoMounted ? 1 : 0, mgrrLoaded ? 1 : 0, mgrrMounted ? 1 : 0);
+                            g_vfsLogged = true;
+                        }
+                        if (g_vfsProbeAttempts >= 3) {
+                            g_vfsLocked = true;
+                        }
+                    }
+                }
+            }
+        }
+        outSnap.vfsCheckDone     = g_vfsCheckDone;
+        outSnap.vfsYamatoMissing = g_vfsYamatoMissing;
+        outSnap.vfsMgrrMissing   = g_vfsMgrrMissing;
+        ReleaseSRWLockExclusive(&g_vfsProbeLock);
+    }
+
     g_state.menuState           = st;
     g_state.activeMenuScreenId  = scr;
     g_state.overlayMenuScreenId = sub;
@@ -5514,6 +5584,23 @@ bool Install() {
     YamatoShrine::Init(g_engineBase, g_gameBase);
     YamatoScabbard::Init(g_engineBase, g_gameBase);
 
+    {
+        HMODULE hFs = GetModuleHandleA("filesystem_x64_rwdi.dll");
+        g_fnFsExists = hFs
+            ? reinterpret_cast<FnFsExists>(reinterpret_cast<void*>(GetProcAddress(hFs, "?exists@fs@@YA_NPEBD@Z")))
+            : nullptr;
+        AcquireSRWLockExclusive(&g_vfsProbeLock);
+        g_vfsCheckDone     = false;
+        g_vfsYamatoMissing = false;
+        g_vfsMgrrMissing   = false;
+        g_vfsLocked        = false;
+        g_vfsLogged        = false;
+        g_vfsProbeAttempts = 0;
+        g_vfsLastProbeMs   = 0;
+        ReleaseSRWLockExclusive(&g_vfsProbeLock);
+        g_installDoneTickMs.store(GetTickCount64(), std::memory_order_release);
+    }
+
     LogMsg("Hooks installed: wmcAct=%d wtcAct=%d throwAim=%d setAtk=%d execThrow=%d dur=%d(chain=%d) hit=%d(chain=%d) anim=%d(chain=%d) takeDmg=%d(chain=%d) fppCam=%d(chain=%d) vtbl=%d ragGuard=%d setDontApplyAnim=%d getPhysRag=%d hiltApi=%d menuProbe=CMenuLevel",
            g_state.hookWmcActionOk ? 1 : 0, g_state.hookWtcActionOk ? 1 : 0,
            throwAimOk ? 1 : 0, setAtkOk ? 1 : 0, execThrowOk ? 1 : 0,
@@ -5549,6 +5636,16 @@ void Uninstall() {
     g_lastOwnedCheckPlayer = nullptr;
     g_cachedYamatoOwned    = false;
     g_lastCombatTickMs.store(0, std::memory_order_release);
+    g_installDoneTickMs.store(0, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_vfsProbeLock);
+    g_vfsCheckDone     = false;
+    g_vfsYamatoMissing = false;
+    g_vfsMgrrMissing   = false;
+    g_vfsLocked        = false;
+    g_vfsLogged        = false;
+    g_vfsProbeAttempts = 0;
+    g_vfsLastProbeMs   = 0;
+    ReleaseSRWLockExclusive(&g_vfsProbeLock);
     g_audio.Shutdown();
 
     if (g_ragdollGuardInstalled && g_engineBase != 0) {

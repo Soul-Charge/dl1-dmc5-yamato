@@ -149,4 +149,8 @@ struct RenderFrameSnapshot {
     int32_t dtMaxRunes          = 3;     // Current DT max runes (3..10)
     float   dtCurrentRunes      = 3.0f;  // Current DT fill (0.0 .. dtMaxRunes)
     float   dtFlashTimer        = 0.0f;  // Flash pulse timer on Noto click / DT expansion
+
+    bool    vfsCheckDone        = false; // True once engine VFS is ready and probed
+    bool    vfsYamatoMissing    = false; // True if data/scripts/audio/dmc5_snd_groups.scr NOT found in VFS
+    bool    vfsMgrrMissing      = false; // True if avifil32.dll loaded AND data/scripts/audio/mgrr_snd_groups.scr NOT found
 };
