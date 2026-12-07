@@ -1,17 +1,125 @@
 #include "config.h"
+#include "yamato_progression.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <share.h>
+#include <string>
+#include <vector>
 
 YamatoConfig       g_cfg;
 YamatoRuntimeState g_state;
+std::atomic<bool>  g_upgradeUiOpen{false};
 char               g_gameDir[MAX_PATH] = {};
 char               g_modDir[MAX_PATH]  = {};
 char               g_iniPath[MAX_PATH] = {};
 
 namespace {
 
-CRITICAL_SECTION g_logCs{};
-bool g_logCsReady = false;
-char g_logPath[MAX_PATH] = {};
+SRWLOCK                  g_logLock      = SRWLOCK_INIT;
+CONDITION_VARIABLE       g_logCv        = CONDITION_VARIABLE_INIT;
+CONDITION_VARIABLE       g_logFlushedCv = CONDITION_VARIABLE_INIT;
+SRWLOCK                  g_logFileLock  = SRWLOCK_INIT;
+std::atomic<bool>        g_logReady{false};
+std::atomic<bool>        g_logDetaching{false};
+char                     g_logPath[MAX_PATH] = {};
+
+std::vector<std::string> g_logQueue;
+uint64_t                 g_logDropped     = 0;
+uint64_t                 g_logEnqueuedSeq = 0;
+uint64_t                 g_logFlushedSeq  = 0;
+uint32_t                 g_logPathEpoch   = 0;
+bool                     g_logFlushReq    = false;
+bool                     g_logStop        = false;
+bool                     g_logRunning     = false;
+HANDLE                   g_logThread      = nullptr;
+
+constexpr size_t kMaxLogQueueLines = 4096;
+constexpr size_t kLogWakeBatchSize = 32;
+constexpr DWORD  kLogFlushPeriodMs = 200;
+
+DWORD WINAPI LogWorkerThreadProc(LPVOID) {
+    FILE*    fp          = nullptr;
+    uint32_t openedEpoch = 0;
+    char     curPath[MAX_PATH] = {};
+    std::vector<std::string> batch;
+    batch.reserve(256);
+
+    for (;;) {
+        uint64_t dropped   = 0;
+        uint64_t targetSeq = 0;
+        uint32_t pathEpoch = 0;
+        bool     stopping  = false;
+
+        AcquireSRWLockExclusive(&g_logLock);
+        while (!g_logStop && g_logQueue.empty() && g_logDropped == 0 && !g_logFlushReq) {
+            SleepConditionVariableSRW(&g_logCv, &g_logLock, kLogFlushPeriodMs, 0);
+            if (!g_logQueue.empty() || g_logDropped != 0 || g_logFlushReq || g_logStop) {
+                break;
+            }
+        }
+        batch.swap(g_logQueue);
+        dropped       = g_logDropped;
+        g_logDropped  = 0;
+        targetSeq     = g_logEnqueuedSeq;
+        pathEpoch     = g_logPathEpoch;
+        if (pathEpoch != openedEpoch) {
+            std::snprintf(curPath, sizeof(curPath), "%s", g_logPath);
+        }
+        stopping      = g_logStop;
+        g_logFlushReq = false;
+        ReleaseSRWLockExclusive(&g_logLock);
+
+        if (!batch.empty() || dropped > 0 || pathEpoch != openedEpoch) {
+            AcquireSRWLockExclusive(&g_logFileLock);
+            if (pathEpoch != openedEpoch) {
+                if (fp) {
+                    std::fflush(fp);
+                    std::fclose(fp);
+                    fp = nullptr;
+                }
+                if (curPath[0]) {
+                    fp = _fsopen(curPath, "a", _SH_DENYNO);
+                }
+                openedEpoch = pathEpoch;
+            } else if (!fp && curPath[0]) {
+                fp = _fsopen(curPath, "a", _SH_DENYNO);
+            }
+
+            if (fp) {
+                for (const std::string& ln : batch) {
+                    std::fwrite(ln.data(), 1, ln.size(), fp);
+                }
+                if (dropped > 0) {
+                    std::fprintf(fp, "[WARN] LogMsg async queue dropped %llu lines under burst load\n",
+                                 static_cast<unsigned long long>(dropped));
+                }
+                std::fflush(fp);
+            }
+            ReleaseSRWLockExclusive(&g_logFileLock);
+            batch.clear();
+        }
+
+        AcquireSRWLockExclusive(&g_logLock);
+        if (targetSeq > g_logFlushedSeq) {
+            g_logFlushedSeq = targetSeq;
+        }
+        WakeAllConditionVariable(&g_logFlushedCv);
+        bool done = stopping && g_logQueue.empty() && g_logDropped == 0;
+        ReleaseSRWLockExclusive(&g_logLock);
+
+        if (done) break;
+    }
+
+    AcquireSRWLockExclusive(&g_logFileLock);
+    if (fp) {
+        std::fflush(fp);
+        std::fclose(fp);
+        fp = nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_logFileLock);
+    return 0;
+}
 
 float ReadIniFloat(const char* sec, const char* key, float defVal) {
     char defBuf[64] = {};
@@ -63,45 +171,223 @@ void WriteShrineSection() {
     WriteIniInt("Shrine", "InteractKeyVK", g_cfg.shrineInteractKeyVK);
 }
 
+void WriteOrbHudAndUiSections() {
+    WriteIniFloat("OrbHud", "OffsetX", g_cfg.orbHudOffsetX);
+    WriteIniFloat("OrbHud", "OffsetY", g_cfg.orbHudOffsetY);
+    WriteIniFloat("OrbHud", "Scale", g_cfg.orbHudScale);
+    WriteIniInt("UpgradeUI", "AllowWithoutYamato", g_cfg.upgradeUiAllowWithoutYamato ? 1 : 0);
+    WriteIniInt("UpgradeUI", "EscPauseMainScreenId", g_cfg.escPauseMainScreenIdOverride);
+    WriteIniInt("Progression", "PurpleOrbPreset", g_cfg.purpleOrbPreset);
+    WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
+}
+
 } // namespace
 
 void LogInit(const char* gameDir) {
-    if (!g_logCsReady) {
-        InitializeCriticalSection(&g_logCs);
-        g_logCsReady = true;
-    }
+    g_logDetaching.store(false, std::memory_order_release);
+
     std::snprintf(g_gameDir, sizeof(g_gameDir), "%s", gameDir ? gameDir : ".");
+    char modsParent[MAX_PATH] = {};
+    std::snprintf(modsParent, sizeof(modsParent), "%s\\mods", g_gameDir);
+    CreateDirectoryA(modsParent, nullptr);
     std::snprintf(g_modDir, sizeof(g_modDir), "%s\\mods\\DMC5_Yamato", g_gameDir);
     CreateDirectoryA(g_modDir, nullptr);
     std::snprintf(g_iniPath, sizeof(g_iniPath), "%s\\dmc5_yamato.ini", g_gameDir);
-    std::snprintf(g_logPath, sizeof(g_logPath), "%s\\dmc5_yamato.log", g_modDir);
 
-    FILE* fp = std::fopen(g_logPath, "w");
+    char desiredLogPath[MAX_PATH] = {};
+    std::snprintf(desiredLogPath, sizeof(desiredLogPath), "%s\\dmc5_yamato.log", g_modDir);
+
+    AcquireSRWLockExclusive(&g_logFileLock);
+    FILE* fp = _fsopen(desiredLogPath, "w", _SH_DENYNO);
     if (fp) {
         SYSTEMTIME st{};
         GetLocalTime(&st);
         std::fprintf(fp, "=== DL1 x DMC5 Yamato & Mirage Blades Native Log (%04d-%02d-%02d %02d:%02d:%02d) ===\n",
                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        std::fflush(fp);
         std::fclose(fp);
     }
+    ReleaseSRWLockExclusive(&g_logFileLock);
+
+    AcquireSRWLockExclusive(&g_logLock);
+    std::snprintf(g_logPath, sizeof(g_logPath), "%s", desiredLogPath);
+    g_logPathEpoch += 1;
+    g_logQueue.clear();
+    if (g_logQueue.capacity() < 256) {
+        g_logQueue.reserve(256);
+    }
+    g_logDropped  = 0;
+    g_logStop     = false;
+    g_logFlushReq = true;
+    if (!g_logRunning) {
+        g_logThread = CreateThread(nullptr, 0, &LogWorkerThreadProc, nullptr, 0, nullptr);
+        if (g_logThread) {
+            g_logRunning = true;
+        }
+    } else {
+        WakeConditionVariable(&g_logCv);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
+
+    g_logReady.store(true, std::memory_order_release);
 }
 
 void LogMsg(const char* fmt, ...) {
-    if (!g_logCsReady || !g_logPath[0]) return;
-    EnterCriticalSection(&g_logCs);
-    FILE* fp = std::fopen(g_logPath, "a");
-    if (fp) {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        std::fprintf(fp, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        va_list ap;
-        va_start(ap, fmt);
-        std::vfprintf(fp, fmt, ap);
-        va_end(ap);
-        std::fprintf(fp, "\n");
-        std::fclose(fp);
+    if (!fmt || !g_logReady.load(std::memory_order_acquire) ||
+        g_logDetaching.load(std::memory_order_acquire)) {
+        return;
     }
-    LeaveCriticalSection(&g_logCs);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char lineBuf[1024];
+    int prefixLen = std::snprintf(lineBuf, sizeof(lineBuf) - 2, "[%02d:%02d:%02d.%03d] ",
+                                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    if (prefixLen < 0) prefixLen = 0;
+    if (prefixLen > static_cast<int>(sizeof(lineBuf) - 4)) {
+        prefixLen = static_cast<int>(sizeof(lineBuf) - 4);
+    }
+
+    va_list ap;
+    va_start(ap, fmt);
+    int bodyLen = std::vsnprintf(lineBuf + prefixLen,
+                                 sizeof(lineBuf) - static_cast<size_t>(prefixLen) - 2,
+                                 fmt, ap);
+    va_end(ap);
+
+    size_t totalLen = static_cast<size_t>(prefixLen);
+    if (bodyLen > 0) {
+        size_t maxBody = sizeof(lineBuf) - static_cast<size_t>(prefixLen) - 2;
+        totalLen += std::min(static_cast<size_t>(bodyLen), maxBody);
+    }
+    lineBuf[totalLen++] = '\n';
+    lineBuf[totalLen]   = '\0';
+
+    std::string line(lineBuf, totalLen);
+
+    bool wakeNow      = false;
+    bool fallbackSync = false;
+    char fallbackPath[MAX_PATH] = {};
+
+    AcquireSRWLockExclusive(&g_logLock);
+    if (!g_logRunning) {
+        fallbackSync = true;
+        std::snprintf(fallbackPath, sizeof(fallbackPath), "%s", g_logPath);
+    } else {
+        if (g_logQueue.size() < kMaxLogQueueLines) {
+            g_logQueue.push_back(std::move(line));
+        } else {
+            g_logDropped += 1;
+        }
+        g_logEnqueuedSeq += 1;
+        wakeNow = (g_logQueue.size() >= kLogWakeBatchSize);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
+
+    if (wakeNow) {
+        WakeConditionVariable(&g_logCv);
+    } else if (fallbackSync && fallbackPath[0]) {
+        AcquireSRWLockExclusive(&g_logFileLock);
+        FILE* fp = _fsopen(fallbackPath, "a", _SH_DENYNO);
+        if (fp) {
+            std::fwrite(line.data(), 1, line.size(), fp);
+            std::fflush(fp);
+            std::fclose(fp);
+        }
+        ReleaseSRWLockExclusive(&g_logFileLock);
+    }
+}
+
+void LogFlushPending() {
+    if (!g_logReady.load(std::memory_order_acquire) ||
+        g_logDetaching.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_logLock);
+    if (!g_logRunning) {
+        ReleaseSRWLockExclusive(&g_logLock);
+        return;
+    }
+    uint64_t wantSeq = g_logEnqueuedSeq;
+    g_logFlushReq = true;
+    WakeConditionVariable(&g_logCv);
+
+    ULONGLONG startMs = GetTickCount64();
+    while (g_logRunning && g_logFlushedSeq < wantSeq) {
+        ULONGLONG elapsed = GetTickCount64() - startMs;
+        if (elapsed >= 1000ULL) break;
+        SleepConditionVariableSRW(&g_logFlushedCv, &g_logLock, static_cast<DWORD>(1000ULL - elapsed), 0);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
+}
+
+void LogFlushAndShutdown(bool isProcessDetach) {
+    if (!g_logReady.load(std::memory_order_acquire)) return;
+
+    if (isProcessDetach) {
+        // OS Loader Lock active (DLL_PROCESS_DETACH with lpvReserved != nullptr):
+        // NEVER join worker thread or block on locks potentially held by a kernel-terminated thread!
+        g_logDetaching.store(true, std::memory_order_release);
+        std::vector<std::string> rem;
+        char localPath[MAX_PATH] = {};
+        if (TryAcquireSRWLockExclusive(&g_logLock)) {
+            rem.swap(g_logQueue);
+            std::snprintf(localPath, sizeof(localPath), "%s", g_logPath);
+            ReleaseSRWLockExclusive(&g_logLock);
+        }
+        if (!rem.empty() && localPath[0]) {
+            if (TryAcquireSRWLockExclusive(&g_logFileLock)) {
+                FILE* fp = _fsopen(localPath, "a", _SH_DENYNO);
+                if (fp) {
+                    for (const std::string& ln : rem) {
+                        std::fwrite(ln.data(), 1, ln.size(), fp);
+                    }
+                    std::fflush(fp);
+                    std::fclose(fp);
+                }
+                ReleaseSRWLockExclusive(&g_logFileLock);
+            }
+        }
+        return;
+    }
+
+    HANDLE h = nullptr;
+    AcquireSRWLockExclusive(&g_logLock);
+    g_logStop     = true;
+    g_logFlushReq = true;
+    h             = g_logThread;
+    g_logThread   = nullptr;
+    g_logRunning  = false;
+    WakeAllConditionVariable(&g_logCv);
+    ReleaseSRWLockExclusive(&g_logLock);
+
+    if (h) {
+        WaitForSingleObject(h, 3000);
+        CloseHandle(h);
+    }
+
+    // Drain any residual lines if enqueued right as worker exited
+    std::vector<std::string> rem;
+    char localPath[MAX_PATH] = {};
+    AcquireSRWLockExclusive(&g_logLock);
+    rem.swap(g_logQueue);
+    std::snprintf(localPath, sizeof(localPath), "%s", g_logPath);
+    g_logFlushedSeq = g_logEnqueuedSeq;
+    ReleaseSRWLockExclusive(&g_logLock);
+
+    if (!rem.empty() && localPath[0]) {
+        AcquireSRWLockExclusive(&g_logFileLock);
+        FILE* fp = _fsopen(localPath, "a", _SH_DENYNO);
+        if (fp) {
+            for (const std::string& ln : rem) {
+                std::fwrite(ln.data(), 1, ln.size(), fp);
+            }
+            std::fflush(fp);
+            std::fclose(fp);
+        }
+        ReleaseSRWLockExclusive(&g_logFileLock);
+    }
 }
 
 void LoadConfig() {
@@ -120,13 +406,17 @@ void LoadConfig() {
     g_cfg.switchTargetAltKeyVK  = ReadIniInt("Controls", "SwitchTargetAltKeyVK", VK_MENU);
 
     g_cfg.masterSfxVolume       = ReadIniFloat("Audio", "MasterSfxVolume", 0.85f);
+    g_cfg.enableOrbDropSfx      = ReadIniInt("Audio", "EnableOrbDropSfx", 1) != 0;
 
-    g_cfg.dtMaxRunes            = ReadIniInt("DevilTrigger", "MaxRunes", 10);
-    if (g_cfg.dtMaxRunes < 3) g_cfg.dtMaxRunes = 3;
-    if (g_cfg.dtMaxRunes > 10) g_cfg.dtMaxRunes = 10;
+    bool hasOrbHudSec = (ReadIniFloat("OrbHud", "Scale", -1.0f) > 0.0f);
+
+    // dtMaxRunes is driven authoritatively by YamatoProgression::LoadProgression() below (3..10, default 3).
+    g_cfg.dtMaxRunes            = 3;
     g_cfg.dtInitialRunes        = ReadIniFloat("DevilTrigger", "InitialRunes", 3.0f);
     g_cfg.dtGainHitSlash        = ReadIniFloat("DevilTrigger", "GainHitSlash", 0.08f);
-    g_cfg.dtGainHitMirage       = ReadIniFloat("DevilTrigger", "GainHitMirage", 0.04f);
+    g_cfg.dtGainHitMirage       = hasOrbHudSec
+        ? ReadIniFloat("DevilTrigger", "GainHitMirage", 0.0f)
+        : 0.0f; // One-time migration from legacy v0.2.1 (0.04 -> 0.0 per locked spec)
     g_cfg.dtGainPerfectJjc      = ReadIniFloat("DevilTrigger", "GainPerfectJJC", 0.35f);
     g_cfg.dtGainNotoShort       = ReadIniFloat("DevilTrigger", "GainNotoShort", 0.50f);
     g_cfg.dtGainNotoFull        = ReadIniFloat("DevilTrigger", "GainNotoFull", 1.20f);
@@ -134,18 +424,19 @@ void LoadConfig() {
 
     g_cfg.jcChargeThresholdMs   = ReadIniFloat("JudgementCut", "ChargeThresholdMs", 500.0f);
     g_cfg.jjcMaxChain           = ReadIniInt("JudgementCut", "JjcMaxChain", 3);
-    g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 1.10f);
-    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 3.30f);
-    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 3.60f);
+    g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 2.00f);
+    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 5.00f);
+    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 5.60f);
     g_cfg.jcNormalRadius        = ReadIniFloat("JudgementCut", "NormalRadius", 2.5f);
     g_cfg.jjc12Radius           = ReadIniFloat("JudgementCut", "Jjc12Radius", 3.0f);
     g_cfg.jjc3Radius            = ReadIniFloat("JudgementCut", "Jjc3Radius", 3.3f);
     g_cfg.jjcFinisherForce      = ReadIniFloat("JudgementCut", "JjcFinisherForce", 195.0f);
 
-    g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.90f);
+    g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.65f);
+    // Legacy removed-move fields silently accepted for backwards INI compatibility
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
     g_cfg.comboA3DamageMul      = ReadIniFloat("YamatoMoves", "ComboA3DamageMul", 1.65f);
-    g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.35f);
+    g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.00f);
     g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 6.8f);
     g_cfg.upperSlashDamageMul   = ReadIniFloat("YamatoMoves", "UpperSlashDamageMul", 1.30f);
     g_cfg.voidSlashDamageMul    = ReadIniFloat("YamatoMoves", "VoidSlashDamageMul", 1.40f);
@@ -155,23 +446,35 @@ void LoadConfig() {
     g_cfg.lockOnMaxRange        = ReadIniFloat("LockOn", "MaxRange", 25.0f);
     g_cfg.lockOnBreakRange      = ReadIniFloat("LockOn", "BreakRange", 28.0f);
 
-    g_cfg.mirageFixedDamage     = ReadIniFloat("MirageBlades", "FixedDamage", 360.0f);
+    // Legacy fields silently accepted for backwards INI compatibility (no effect on combat damage)
+    g_cfg.mirageFixedDamage        = ReadIniFloat("MirageBlades", "FixedDamage", 360.0f);
     g_cfg.mirageScaleWithResonance = ReadIniInt("MirageBlades", "ScaleWithResonance", 0) != 0;
-    g_cfg.mirageWallStickSec    = ReadIniFloat("MirageBlades", "WallStickSec", 2.0f);
-    g_cfg.mirageEnemyStickSec   = ReadIniFloat("MirageBlades", "EnemyStickSec", 3.5f);
-    g_cfg.mirageProjectileSpeed = ReadIniFloat("MirageBlades", "ProjectileSpeed", 46.0f);
-    g_cfg.mirageHoldThresholdMs = ReadIniFloat("MirageBlades", "HoldThresholdMs", 320.0f);
-    g_cfg.spiralRadius          = ReadIniFloat("MirageBlades", "SpiralRadius", 1.42f);
-    g_cfg.spiralDurationSec     = ReadIniFloat("MirageBlades", "SpiralDurationSec", 9.0f);
-    g_cfg.spiralHitsPerBlade    = ReadIniInt("MirageBlades", "SpiralHitsPerBlade", 3);
-    g_cfg.stormRingRadius       = ReadIniFloat("MirageBlades", "StormRingRadius", 1.90f);
-    g_cfg.stormHoverSec         = ReadIniFloat("MirageBlades", "StormHoverSec", 0.52f);
-    g_cfg.stormLaunchForce      = ReadIniFloat("MirageBlades", "StormLaunchForce", 220.0f);
-    g_cfg.heavyRainHeight       = ReadIniFloat("MirageBlades", "HeavyRainHeight", 5.5f);
-    g_cfg.heavyRainRadius       = ReadIniFloat("MirageBlades", "HeavyRainRadius", 2.8f);
-    g_cfg.heavyRainPinSec       = ReadIniFloat("MirageBlades", "HeavyRainPinSec", 2.8f);
+    g_cfg.mirageNormalCooldownSec  = std::max(0.05f, std::min(1.0f, ReadIniFloat("MirageBlades", "NormalCooldownSec", 0.18f)));
+    g_cfg.mirageWallStickSec       = ReadIniFloat("MirageBlades", "WallStickSec", 2.0f);
+    g_cfg.mirageEnemyStickSec      = ReadIniFloat("MirageBlades", "EnemyStickSec", 3.5f);
+    g_cfg.mirageProjectileSpeed    = ReadIniFloat("MirageBlades", "ProjectileSpeed", 46.0f);
+    g_cfg.mirageHoldThresholdMs    = ReadIniFloat("MirageBlades", "HoldThresholdMs", 320.0f);
+    g_cfg.spiralRadius             = ReadIniFloat("MirageBlades", "SpiralRadius", 1.42f);
+    g_cfg.spiralDurationSec        = ReadIniFloat("MirageBlades", "SpiralDurationSec", 9.0f);
+    g_cfg.spiralHitsPerBlade       = ReadIniInt("MirageBlades", "SpiralHitsPerBlade", 3);
+    g_cfg.stormRingRadius          = ReadIniFloat("MirageBlades", "StormRingRadius", 1.90f);
+    g_cfg.stormHoverSec            = ReadIniFloat("MirageBlades", "StormHoverSec", 0.52f);
+    g_cfg.stormLaunchForce         = ReadIniFloat("MirageBlades", "StormLaunchForce", 220.0f);
+    g_cfg.heavyRainHeight          = ReadIniFloat("MirageBlades", "HeavyRainHeight", 5.5f);
+    g_cfg.heavyRainRadius          = ReadIniFloat("MirageBlades", "HeavyRainRadius", 2.8f);
+    g_cfg.heavyRainPinSec          = ReadIniFloat("MirageBlades", "HeavyRainPinSec", 2.8f);
 
-    g_cfg.yamatoResonanceDmg    = ReadIniFloat("Resonance", "YamatoResonanceDmg", 0.0f);
+    // Legacy deprecated field silently accepted (never applied to combat damage)
+    g_cfg.yamatoResonanceDmg       = ReadIniFloat("Resonance", "YamatoResonanceDmg", 0.0f);
+
+    g_cfg.orbHudOffsetX            = ReadIniFloat("OrbHud", "OffsetX", 0.0f);
+    g_cfg.orbHudOffsetY            = ReadIniFloat("OrbHud", "OffsetY", 0.0f);
+    g_cfg.orbHudScale              = std::max(0.4f, std::min(2.5f, ReadIniFloat("OrbHud", "Scale", 1.0f)));
+    g_cfg.upgradeUiAllowWithoutYamato  = ReadIniInt("UpgradeUI", "AllowWithoutYamato", 0) != 0;
+    g_cfg.escPauseMainScreenIdOverride = ReadIniInt("UpgradeUI", "EscPauseMainScreenId", -1);
+    g_cfg.purpleOrbPreset              = std::max(0, std::min(2, ReadIniInt("Progression", "PurpleOrbPreset", 1)));
+    const int fileBalanceRev           = ReadIniInt("Progression", "BalanceRevision", 1);
+    g_cfg.balanceRevision              = (exists && fileBalanceRev >= 2) ? fileBalanceRev : 2;
 
     ReloadShrineConfig();
 
@@ -179,16 +482,48 @@ void LoadConfig() {
     if (dbgPreset < 0) dbgPreset = ReadIniInt("UI", "EnableTestPresetPlayback", 0);
     g_cfg.enableTestPresetPlayback = (dbgPreset != 0);
 
-    g_state.dtCurrentRunes = g_cfg.dtInitialRunes;
-    if (g_state.dtCurrentRunes > static_cast<float>(g_cfg.dtMaxRunes)) {
-        g_state.dtCurrentRunes = static_cast<float>(g_cfg.dtMaxRunes);
-    }
+    g_state.dtCurrentRunes = std::max(0.0f, g_cfg.dtInitialRunes);
 
-    if (!exists) {
+    // Load independent progression file (authoritatively syncs dtMaxRunes, purpleOrbPreset & clamps dtCurrentRunes)
+    YamatoProgression::LoadProgression();
+
+    bool hasUiSec = (ReadIniInt("UI", "EnableOverlay", -1) >= 0);
+    if (!exists || !hasUiSec) {
         SaveConfig();
-    } else if (ReadIniInt("Shrine", "Enabled", -1) < 0) {
-        // Non-destructively populate [Shrine] defaults for users upgrading from older INI
-        WriteShrineSection();
+    } else {
+        if (fileBalanceRev < 2) {
+            int migrated = 0;
+            auto migrateIfOld = [&](float& field, const char* sec, const char* key,
+                                    float oldDef1, float oldDef2, float newDef) {
+                if (std::fabs(field - oldDef1) < 1e-3f || std::fabs(field - oldDef2) < 1e-3f) {
+                    field = newDef;
+                    WriteIniFloat(sec, key, field);
+                    ++migrated;
+                }
+            };
+            // Migrate only untouched legacy defaults (v0.2.1 0.90 & v0.2.2 1.00 for ComboA1), preserving user edits
+            migrateIfOld(g_cfg.comboA1DamageMul,      "YamatoMoves",  "ComboA1DamageMul",      1.00f, 0.90f, 0.65f);
+            migrateIfOld(g_cfg.rapidSlashDamageMul,   "YamatoMoves",  "RapidSlashDamageMul",   1.35f, 1.35f, 1.00f);
+            migrateIfOld(g_cfg.jcBaseDamageMul,       "JudgementCut", "NormalDamageMul",       1.10f, 1.10f, 2.00f);
+            migrateIfOld(g_cfg.jjc12DamageMul,        "JudgementCut", "Jjc12DamageMul",        3.30f, 3.30f, 5.00f);
+            migrateIfOld(g_cfg.jjc3FinisherDamageMul, "JudgementCut", "Jjc3FinisherDamageMul", 3.60f, 3.60f, 5.60f);
+            g_cfg.balanceRevision = 2;
+            WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
+            LogMsg("Config balance migration rev %d -> 2: migrated=%d/5 (A1=%.2f Rapid=%.2f JC=%.2f JJC12=%.2f JJC3=%.2f)",
+                   fileBalanceRev, migrated,
+                   g_cfg.comboA1DamageMul, g_cfg.rapidSlashDamageMul,
+                   g_cfg.jcBaseDamageMul, g_cfg.jjc12DamageMul, g_cfg.jjc3FinisherDamageMul);
+        }
+        if (ReadIniInt("Shrine", "Enabled", -1) < 0) {
+            WriteShrineSection();
+        }
+        if (!hasOrbHudSec) {
+            WriteIniInt("DevilTrigger", "MaxRunes", g_cfg.dtMaxRunes);
+            WriteIniFloat("DevilTrigger", "GainHitMirage", g_cfg.dtGainHitMirage);
+            WriteIniFloat("MirageBlades", "NormalCooldownSec", g_cfg.mirageNormalCooldownSec);
+            WriteIniInt("Audio", "EnableOrbDropSfx", g_cfg.enableOrbDropSfx ? 1 : 0);
+            WriteOrbHudAndUiSections();
+        }
     }
 }
 
@@ -227,6 +562,7 @@ void SaveConfig() {
     WriteIniInt("Controls", "SwitchTargetAltKeyVK", g_cfg.switchTargetAltKeyVK);
 
     WriteIniFloat("Audio", "MasterSfxVolume", g_cfg.masterSfxVolume);
+    WriteIniInt("Audio", "EnableOrbDropSfx", g_cfg.enableOrbDropSfx ? 1 : 0);
 
     WriteIniInt("DevilTrigger", "MaxRunes", g_cfg.dtMaxRunes);
     WriteIniFloat("DevilTrigger", "InitialRunes", g_cfg.dtInitialRunes);
@@ -248,20 +584,13 @@ void SaveConfig() {
     WriteIniFloat("JudgementCut", "JjcFinisherForce", g_cfg.jjcFinisherForce);
 
     WriteIniFloat("YamatoMoves", "ComboA1DamageMul", g_cfg.comboA1DamageMul);
-    WriteIniFloat("YamatoMoves", "ComboA2DamageMul", g_cfg.comboA2DamageMul);
-    WriteIniFloat("YamatoMoves", "ComboA3DamageMul", g_cfg.comboA3DamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDamageMul", g_cfg.rapidSlashDamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDashDist", g_cfg.rapidSlashDashDist);
-    WriteIniFloat("YamatoMoves", "UpperSlashDamageMul", g_cfg.upperSlashDamageMul);
-    WriteIniFloat("YamatoMoves", "VoidSlashDamageMul", g_cfg.voidSlashDamageMul);
-    WriteIniFloat("YamatoMoves", "VoidSlashSlowSec", g_cfg.voidSlashSlowSec);
-    WriteIniFloat("YamatoMoves", "AerialCleaveDamageMul", g_cfg.aerialCleaveDamageMul);
 
     WriteIniFloat("LockOn", "MaxRange", g_cfg.lockOnMaxRange);
     WriteIniFloat("LockOn", "BreakRange", g_cfg.lockOnBreakRange);
 
-    WriteIniFloat("MirageBlades", "FixedDamage", g_cfg.mirageFixedDamage);
-    WriteIniInt("MirageBlades", "ScaleWithResonance", g_cfg.mirageScaleWithResonance ? 1 : 0);
+    WriteIniFloat("MirageBlades", "NormalCooldownSec", g_cfg.mirageNormalCooldownSec);
     WriteIniFloat("MirageBlades", "WallStickSec", g_cfg.mirageWallStickSec);
     WriteIniFloat("MirageBlades", "EnemyStickSec", g_cfg.mirageEnemyStickSec);
     WriteIniFloat("MirageBlades", "ProjectileSpeed", g_cfg.mirageProjectileSpeed);
@@ -276,7 +605,7 @@ void SaveConfig() {
     WriteIniFloat("MirageBlades", "HeavyRainRadius", g_cfg.heavyRainRadius);
     WriteIniFloat("MirageBlades", "HeavyRainPinSec", g_cfg.heavyRainPinSec);
 
-    WriteIniFloat("Resonance", "YamatoResonanceDmg", g_cfg.yamatoResonanceDmg);
+    WriteOrbHudAndUiSections();
     WriteShrineSection();
     WriteIniInt("Debug", "EnableTestPresetPlayback", g_cfg.enableTestPresetPlayback ? 1 : 0);
 }

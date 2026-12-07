@@ -389,6 +389,8 @@ class Rpack:
 
     def section_align(self, section_index: int) -> int:
         """Alignment used by the parts of a section (derived from the file)."""
+        if self.types[section_index].type_id == T_VERTEX_DATA:
+            return 160
         return _infer_blocks_align(self.section_blocks(section_index))
 
     def read_part(self, entry_index: int) -> bytes:
@@ -605,7 +607,11 @@ def write_rpack(src_path: str, out_path: str,
                                      % (si, e.data_offset))
                 entry_block[ei] = blk
 
-            align = _infer_blocks_align(sorted(blocks, key=lambda b: b.offset))
+            align = (
+                160
+                if th.type_id == T_VERTEX_DATA
+                else _infer_blocks_align(sorted(blocks, key=lambda b: b.offset))
+            )
 
             # -- apply replacements ------------------------------------
             touched = False

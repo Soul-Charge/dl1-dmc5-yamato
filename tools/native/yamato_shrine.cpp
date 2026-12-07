@@ -24,6 +24,7 @@ using FnIsLoading          = bool  (__fastcall*)(void* iLevel);
 using FnCreateObject       = void* (__fastcall*)(void* parentGs, const void* rtti, bool replicated, const TtlString* name);
 using FnSetSerializable    = void  (__fastcall*)(void* iGsObj, bool serializable);
 using FnSetMeshName        = void  (__fastcall*)(void* iModel, const TtlString* meshName);
+using FnGetElementsNumber  = int   (__fastcall*)(const void* iModel);
 using FnFromUpForwardPos   = void  (__fastcall*)(void* iCtrl, const Vec3* up, const Vec3* fwd, const Vec3* pos);
 using FnInitObject         = void  (__fastcall*)(void* iGsObj, void* parentGs);
 using FnActivateOnModule   = void  (__fastcall*)(void* iGsObj);
@@ -31,6 +32,12 @@ using FnEnableRendering    = void  (__fastcall*)(void* iModel, bool enable);
 using FnEnableShadows      = void  (__fastcall*)(void* iModel, bool enable);
 using FnEnableCollElem     = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable);
 using FnEnableTraceColl    = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable);
+using FnEnableElemPhysics  = bool  (__fastcall*)(void* iModel, int elemIdx, bool enable, bool reset);
+using FnIsDestroyed        = bool  (__fastcall*)(const void* iGsObj);
+using FnGetWorldPosition   = Vec3* (__fastcall*)(const void* iCtrl, Vec3* outPos);
+using FnPhysicsBind        = void* (__fastcall*)(void* iCtrl);
+using FnStopPhysics        = void  (__fastcall*)(void* iPhysCfg);
+using FnGetPhysics         = void* (__fastcall*)(const void* iPhysCfg);
 
 using FnGiveItem           = void* (__fastcall*)(void* iPlayerCheat, const TtlString* itemName, int32_t count);
 using FnGameMalloc         = void* (__cdecl*)(size_t);
@@ -38,6 +45,7 @@ using FnGameFree           = void  (__cdecl*)(void*);
 
 struct ShrineApi {
     uintptr_t          engineBase         = 0;
+    size_t             engineImageSize    = 0;
     uintptr_t          gameBase           = 0;
     bool               ready              = false;
 
@@ -50,15 +58,22 @@ struct ShrineApi {
     FnGetLevelName     getLevelName       = nullptr;
     FnIsLoading        isLoading          = nullptr;
     FnCreateObject     createObject       = nullptr;
-    FnSetSerializable  setSerializable    = nullptr;
-    FnSetMeshName      setMeshName        = nullptr;
-    FnFromUpForwardPos fromUpForwardPos   = nullptr;
+    FnSetSerializable   setSerializable   = nullptr;
+    FnSetMeshName       setMeshName       = nullptr;
+    FnGetElementsNumber getElementsNumber = nullptr;
+    FnFromUpForwardPos  fromUpForwardPos  = nullptr;
     FnInitObject       initObject         = nullptr;
     FnActivateOnModule activateOnModule   = nullptr;
     FnEnableRendering  enableRendering    = nullptr;
     FnEnableShadows    enableShadows      = nullptr;
-    FnEnableCollElem   enableCollElem     = nullptr;
-    FnEnableTraceColl  enableTraceColl    = nullptr;
+    FnEnableCollElem    enableCollElem    = nullptr;
+    FnEnableTraceColl   enableTraceColl   = nullptr;
+    FnEnableElemPhysics enableElemPhysics = nullptr;
+    FnIsDestroyed       isDestroyed       = nullptr;
+    FnGetWorldPosition  getWorldPosition  = nullptr;
+    FnPhysicsBind       physicsBind       = nullptr;
+    FnStopPhysics       stopPhysics       = nullptr;
+    FnGetPhysics        getPhysics        = nullptr;
 };
 
 struct ShrineState {
@@ -66,7 +81,9 @@ struct ShrineState {
     void*     chairGs            = nullptr;
     void*     swordGs            = nullptr;
     double    levelReadySinceSec = 0.0;
+    double    spawnedAtSec       = 0.0;
     bool      spawnAttempted     = false;
+    bool      postSpawnLogged    = false;
     bool      ownsYamato         = false;
     bool      swordVisible       = false;
     double    lastInvCheckSec    = 0.0;
@@ -98,6 +115,26 @@ inline bool IsReadablePtr(const void* p, size_t bytes = sizeof(void*)) {
     uintptr_t endReq = reinterpret_cast<uintptr_t>(p) + bytes;
     uintptr_t endReg = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     return endReq <= endReg;
+}
+
+size_t ReadModuleSizeOfImage(uintptr_t base) {
+    if (!IsReadablePtr(reinterpret_cast<const void*>(base), sizeof(IMAGE_DOS_HEADER))) return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) return 0;
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsReadablePtr(reinterpret_cast<const void*>(ntAddr), sizeof(IMAGE_NT_HEADERS64))) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return 0;
+    }
+    return static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+}
+
+inline bool IsInEngineImage(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return g_api.engineBase != 0 && g_api.engineImageSize != 0 &&
+           a >= g_api.engineBase && (a - g_api.engineBase) < g_api.engineImageSize;
 }
 
 inline Vec3 VAdd(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -269,6 +306,73 @@ ShrinePose ComputeShrinePose() {
 inline void* GsToModel(void* gsObj) { return reinterpret_cast<uint8_t*>(gsObj) - 0x28; }
 inline void* GsToCtrl(void* gsObj)  { return reinterpret_cast<uint8_t*>(gsObj) - 0x10; }
 
+void ReadModelDiag(void* gsObj, int& outElems, void*& outMeshHier, uint32_t& outFlags40) {
+    outElems    = -1;
+    outMeshHier = nullptr;
+    outFlags40  = 0;
+    if (!IsValidPtr(gsObj)) return;
+
+    void* iModel = GsToModel(gsObj);
+    if (!IsReadablePtr(iModel, 0x10)) return;
+    if (g_api.getElementsNumber) {
+        outElems = g_api.getElementsNumber(iModel);
+    }
+
+    void* cModel = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(iModel) + 0x08);
+    if (!IsReadablePtr(cModel, 0x48)) return;
+    void* const* cVtbl = *reinterpret_cast<void* const* const*>(cModel);
+    if (!IsInEngineImage(cVtbl)) return;
+
+    outFlags40 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(cModel) + 0x40);
+    const void* hierSlot = reinterpret_cast<const uint8_t*>(cModel) + 0x388;
+    if (IsReadablePtr(hierSlot, sizeof(void*))) {
+        outMeshHier = *reinterpret_cast<void* const*>(hierSlot);
+    }
+}
+
+// Stops any whole-object ODE rigid-body simulation safely:
+//   IControlObject::PhysicsBind(iCtrl) returns IPhysicsBind* (CPhysicsBind at cCtrl+0x248, NOT IPhysicsConfig*!).
+//   CPhysicsBind::vtbl[+0xD0] (engine+0x334260) returns the true IPhysicsConfig* (cCtrl->m_pPhysicsConfig at +0x258).
+//   On stripped static shrine props (no m_CollTree1), physCfg is nullptr and we return false with zero dereferences.
+bool StopDynamicPhysicsOnCtrl(void* iCtrl, void** outPhysCfg = nullptr, void** outRemPhys = nullptr) {
+    if (outPhysCfg) *outPhysCfg = nullptr;
+    if (outRemPhys) *outRemPhys = nullptr;
+    if (!IsReadablePtr(iCtrl, 0x10) || !g_api.physicsBind || !g_api.stopPhysics) return false;
+
+    void* physBind = g_api.physicsBind(iCtrl);
+    if (!IsReadablePtr(physBind, 0x10)) return false;
+
+    void* const* vtblBind = *reinterpret_cast<void* const* const*>(physBind);
+    if (!IsInEngineImage(vtblBind) || !IsReadablePtr(vtblBind, 0xD8)) return false;
+    void* fnGetCfgRaw = vtblBind[0xD0 / sizeof(void*)];
+    if (!IsInEngineImage(fnGetCfgRaw)) return false;
+
+    using FnBindGetPhysicsCfg = void* (__fastcall*)(void*);
+    void* physCfg = reinterpret_cast<FnBindGetPhysicsCfg>(fnGetCfgRaw)(physBind);
+    if (outPhysCfg) *outPhysCfg = physCfg;
+    if (physCfg == nullptr) return false;
+
+    if (!IsReadablePtr(physCfg, 0x38)) return false;
+    void* const* vtblCfg = *reinterpret_cast<void* const* const*>(physCfg);
+    if (!IsInEngineImage(vtblCfg)) return false;
+
+    void* innerPhys = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(physCfg) + 0x28);
+    if (innerPhys != nullptr && !IsReadablePtr(innerPhys, 0x10)) return false;
+
+    bool stopped = false;
+    if (!g_api.getPhysics || g_api.getPhysics(physCfg) != nullptr) {
+        g_api.stopPhysics(physCfg);
+        stopped = true;
+    }
+    if (outRemPhys && g_api.getPhysics) {
+        void* postInner = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(physCfg) + 0x28);
+        if (postInner == nullptr || IsReadablePtr(postInner, 0x10)) {
+            *outRemPhys = g_api.getPhysics(physCfg);
+        }
+    }
+    return stopped;
+}
+
 void* SpawnStaticModelObject(void* level,
                              const char* meshName,
                              const Vec3& pos,
@@ -302,16 +406,39 @@ void* SpawnStaticModelObject(void* level,
     g_api.initObject(gsObj, levelGs);
     g_api.activateOnModule(gsObj);
 
-    g_api.enableRendering(iModel, visible);
-    g_api.enableShadows(iModel, visible);
+    // Disable per-element dynamic physics & stop any whole-object ODE IPhysicsConfig if present,
+    // then re-lock exact world transform so OnPhysicsSynchroMesh can NEVER drag the chair down!
+    if (g_api.enableElemPhysics) {
+        g_api.enableElemPhysics(iModel, 0, false, false);
+    }
+    StopDynamicPhysicsOnCtrl(iCtrl);
+    g_api.fromUpForwardPos(iCtrl, &up, &fwd, &pos);
+
     if (g_api.enableCollElem) {
         g_api.enableCollElem(iModel, 0, enableCollision);
     }
     if (g_api.enableTraceColl) {
         g_api.enableTraceColl(iModel, 0, enableCollision);
     }
+    if (visible) {
+        g_api.enableRendering(iModel, false);
+        g_api.enableRendering(iModel, true);
+    } else {
+        g_api.enableRendering(iModel, false);
+    }
+    g_api.enableShadows(iModel, visible);
 
     return gsObj;
+}
+
+bool IsGsObjectAlive(void* gsObj) {
+    if (!IsValidPtr(gsObj)) return false;
+    void* iModel = GsToModel(gsObj);
+    if (!IsReadablePtr(iModel, 0x38)) return false;
+    void* engGs = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(gsObj) + 0x08);
+    if (!IsReadablePtr(engGs, 0x20)) return false;
+    if (g_api.isDestroyed && g_api.isDestroyed(gsObj)) return false;
+    return true;
 }
 
 void ApplyPoseToSpawned(const ShrinePose& pose) {
@@ -337,7 +464,9 @@ void ResetLevelState(void* newLevel) {
     g_st.chairGs            = nullptr;
     g_st.swordGs            = nullptr;
     g_st.levelReadySinceSec = 0.0;
+    g_st.spawnedAtSec       = 0.0;
     g_st.spawnAttempted     = false;
+    g_st.postSpawnLogged    = false;
     g_st.swordVisible       = false;
     g_st.lastInvCheckSec    = 0.0;
 }
@@ -371,24 +500,38 @@ void PollIniHotReload(double nowSec) {
 void Init(uintptr_t engineBase, uintptr_t gameBase) {
     g_api = {};
     g_st  = {};
-    g_api.engineBase = engineBase;
-    g_api.gameBase   = gameBase;
+    g_api.engineBase      = engineBase;
+    g_api.engineImageSize = ReadModuleSizeOfImage(engineBase);
+    if (g_api.engineImageSize == 0) {
+        g_api.engineImageSize = 0x01800000ULL;
+    }
+    g_api.gameBase        = gameBase;
     if (!engineBase || !gameBase) return;
 
     HMODULE hEng = reinterpret_cast<HMODULE>(engineBase);
-    g_api.getLevel         = reinterpret_cast<FnGetLevel>(GetProcAddress(hEng, "?GetLevel@IGSObject@@QEBAPEAVILevel@@XZ"));
-    g_api.getLevelName     = reinterpret_cast<FnGetLevelName>(GetProcAddress(hEng, "?GetLevelName@ILevel@@QEAAPEBDXZ"));
-    g_api.isLoading        = reinterpret_cast<FnIsLoading>(GetProcAddress(hEng, "?IsLoading@ILevel@@QEBA_NXZ"));
-    g_api.createObject     = reinterpret_cast<FnCreateObject>(GetProcAddress(hEng, "?CreateObject@IGSObject@@QEAAPEAV1@AEBVCRTTI@@_NPEBV?$string_base@D@ttl@@@Z"));
-    g_api.setSerializable  = reinterpret_cast<FnSetSerializable>(GetProcAddress(hEng, "?SetSerializable@IGSObject@@UEAAX_N@Z"));
-    g_api.setMeshName      = reinterpret_cast<FnSetMeshName>(GetProcAddress(hEng, "?SetMeshName@IModelObject@@QEAAXAEBV?$string_base@D@ttl@@@Z"));
-    g_api.fromUpForwardPos = reinterpret_cast<FnFromUpForwardPos>(GetProcAddress(hEng, "?FromUpForwardPos@IControlObject@@QEAAXAEBVvec3@@00@Z"));
-    g_api.initObject       = reinterpret_cast<FnInitObject>(GetProcAddress(hEng, "?InitObject@IGSObject@@QEAAXPEAV1@@Z"));
-    g_api.activateOnModule = reinterpret_cast<FnActivateOnModule>(GetProcAddress(hEng, "?ActivateOnModule@IGSObject@@QEAAXXZ"));
-    g_api.enableRendering  = reinterpret_cast<FnEnableRendering>(GetProcAddress(hEng, "?EnableRendering@IModelObject@@QEAAX_N@Z"));
-    g_api.enableShadows    = reinterpret_cast<FnEnableShadows>(GetProcAddress(hEng, "?EnableRenderingShadows@IModelObject@@QEAAX_N@Z"));
-    g_api.enableCollElem   = reinterpret_cast<FnEnableCollElem>(GetProcAddress(hEng, "?EnableCollisionsElement@IModelObject@@QEAA_NH_N@Z"));
-    g_api.enableTraceColl  = reinterpret_cast<FnEnableTraceColl>(GetProcAddress(hEng, "?EnableElementTraceColl@IModelObject@@QEAA_NH_N@Z"));
+    auto bindEng = [hEng](const char* sym) -> void* {
+        return reinterpret_cast<void*>(GetProcAddress(hEng, sym));
+    };
+    g_api.getLevel         = reinterpret_cast<FnGetLevel>(bindEng("?GetLevel@IGSObject@@QEBAPEAVILevel@@XZ"));
+    g_api.getLevelName     = reinterpret_cast<FnGetLevelName>(bindEng("?GetLevelName@ILevel@@QEAAPEBDXZ"));
+    g_api.isLoading        = reinterpret_cast<FnIsLoading>(bindEng("?IsLoading@ILevel@@QEBA_NXZ"));
+    g_api.createObject     = reinterpret_cast<FnCreateObject>(bindEng("?CreateObject@IGSObject@@QEAAPEAV1@AEBVCRTTI@@_NPEBV?$string_base@D@ttl@@@Z"));
+    g_api.setSerializable   = reinterpret_cast<FnSetSerializable>(bindEng("?SetSerializable@IGSObject@@UEAAX_N@Z"));
+    g_api.setMeshName       = reinterpret_cast<FnSetMeshName>(bindEng("?SetMeshName@IModelObject@@QEAAXAEBV?$string_base@D@ttl@@@Z"));
+    g_api.getElementsNumber = reinterpret_cast<FnGetElementsNumber>(bindEng("?GetElementsNumber@IModelObject@@QEBAHXZ"));
+    g_api.fromUpForwardPos  = reinterpret_cast<FnFromUpForwardPos>(bindEng("?FromUpForwardPos@IControlObject@@QEAAXAEBVvec3@@00@Z"));
+    g_api.initObject       = reinterpret_cast<FnInitObject>(bindEng("?InitObject@IGSObject@@QEAAXPEAV1@@Z"));
+    g_api.activateOnModule = reinterpret_cast<FnActivateOnModule>(bindEng("?ActivateOnModule@IGSObject@@QEAAXXZ"));
+    g_api.enableRendering  = reinterpret_cast<FnEnableRendering>(bindEng("?EnableRendering@IModelObject@@QEAAX_N@Z"));
+    g_api.enableShadows    = reinterpret_cast<FnEnableShadows>(bindEng("?EnableRenderingShadows@IModelObject@@QEAAX_N@Z"));
+    g_api.enableCollElem    = reinterpret_cast<FnEnableCollElem>(bindEng("?EnableCollisionsElement@IModelObject@@QEAA_NH_N@Z"));
+    g_api.enableTraceColl   = reinterpret_cast<FnEnableTraceColl>(bindEng("?EnableElementTraceColl@IModelObject@@QEAA_NH_N@Z"));
+    g_api.enableElemPhysics = reinterpret_cast<FnEnableElemPhysics>(bindEng("?EnableElementPhysics@IModelObject@@QEAA_NH_N0@Z"));
+    g_api.isDestroyed       = reinterpret_cast<FnIsDestroyed>(bindEng("?IsDestroyed@IGSObject@@QEBA_NXZ"));
+    g_api.getWorldPosition  = reinterpret_cast<FnGetWorldPosition>(bindEng("?GetWorldPosition@IControlObject@@QEBA?AVvec3@@XZ"));
+    g_api.physicsBind       = reinterpret_cast<FnPhysicsBind>(bindEng("?PhysicsBind@IControlObject@@QEAAPEAVIPhysicsBind@@XZ"));
+    g_api.stopPhysics       = reinterpret_cast<FnStopPhysics>(bindEng("?StopPhysics@IPhysicsConfig@@QEAAXXZ"));
+    g_api.getPhysics        = reinterpret_cast<FnGetPhysics>(bindEng("?GetPhysics@IPhysicsConfig@@QEBAPEAVIPhysics@@XZ"));
 
     g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + kRvaModelObjectRtti);
     g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + kRvaGameIatMalloc);
@@ -467,10 +610,13 @@ void Tick(void* player,
         return;
     }
 
-    // Spawn chair + sheathed Yamato once the level has settled for 0.6s
+    // Spawn chair + sheathed Yamato once the level is settled and active world camera is ready.
     if (!g_st.spawnAttempted) {
         if ((nowSec - g_st.levelReadySinceSec) < 0.6) return;
-        g_st.spawnAttempted = true;
+        if (!hasCamera || g_state.inCutsceneOrFreeze) return;
+        g_st.spawnAttempted  = true;
+        g_st.spawnedAtSec    = nowSec;
+        g_st.postSpawnLogged = false;
 
         g_st.ownsYamato      = PlayerHasYamatoInInventory(player, holdingYamato);
         g_st.lastInvCheckSec = nowSec;
@@ -488,27 +634,101 @@ void Tick(void* player,
             /*visible=*/showSword, /*enableCollision=*/false);
         g_st.swordVisible = (g_st.swordGs != nullptr) && showSword;
 
-        LogMsg("[Shrine] Spawned on '%s': chair=%p sword=%p ownsYamato=%d swordVis=%d chairPos=(%.3f,%.3f,%.3f) swordPos=(%.3f,%.3f,%.3f)",
+        void* chairPhysCfg = nullptr;
+        void* remPhys      = nullptr;
+        bool  stoppedPhys  = IsValidPtr(g_st.chairGs)
+            ? StopDynamicPhysicsOnCtrl(GsToCtrl(g_st.chairGs), &chairPhysCfg, &remPhys)
+            : false;
+        int      chairElems = -1, swordElems = -1;
+        void*    chairHier  = nullptr;
+        void*    swordHier  = nullptr;
+        uint32_t chairFl40  = 0, swordFl40 = 0;
+        ReadModelDiag(g_st.chairGs, chairElems, chairHier, chairFl40);
+        ReadModelDiag(g_st.swordGs, swordElems, swordHier, swordFl40);
+
+        LogMsg("[Shrine] Spawned on '%s': chair=%p sword=%p physCfg=%p stopped=%d chairPhys=%p elemPhysApi=%d ownsYamato=%d swordVis=%d cam=(%.1f,%.1f,%.1f) chairPos=(%.3f,%.3f,%.3f) swordPos=(%.3f,%.3f,%.3f) chairDiag=(elems=%d hier=%p fl=0x%x) swordDiag=(elems=%d hier=%p fl=0x%x)",
                lvlName, g_st.chairGs, g_st.swordGs,
+               chairPhysCfg, stoppedPhys ? 1 : 0, remPhys,
+               g_api.enableElemPhysics ? 1 : 0,
                g_st.ownsYamato ? 1 : 0, g_st.swordVisible ? 1 : 0,
+               camPos.x, camPos.y, camPos.z,
                pose.chairPos.x, pose.chairPos.y, pose.chairPos.z,
-               pose.swordPos.x, pose.swordPos.y, pose.swordPos.z);
+               pose.swordPos.x, pose.swordPos.y, pose.swordPos.z,
+               chairElems, chairHier, static_cast<unsigned int>(chairFl40),
+               swordElems, swordHier, static_cast<unsigned int>(swordFl40));
         return;
     }
 
     // Hot-reload [Shrine] from dmc5_yamato.ini for live pose adjustment
     PollIniHotReload(nowSec);
 
-    // Refresh ownership periodically (~0.8s) so dropping/stashing/picking up keeps sword visibility synced
+    // Refresh ownership & verify immovable chair integrity periodically (~0.8s)
     if ((nowSec - g_st.lastInvCheckSec) >= 0.8) {
         g_st.lastInvCheckSec = nowSec;
+        ShrinePose pose = ComputeShrinePose();
+        if (!IsGsObjectAlive(g_st.chairGs)) {
+            if (hasCamera && !g_state.inCutsceneOrFreeze) {
+                float pdx = camPos.x - pose.chairPos.x;
+                float pdz = camPos.z - pose.chairPos.z;
+                float pdy = std::fabs(camPos.y - pose.chairPos.y);
+                if ((pdx * pdx + pdz * pdz) <= (32.0f * 32.0f) && pdy <= 7.5f) {
+                    g_st.chairGs = SpawnStaticModelObject(
+                        level, "dmc5_plastic_chair.msh",
+                        pose.chairPos, pose.chairUp, pose.chairFwd,
+                        /*visible=*/true, /*enableCollision=*/true);
+                    LogMsg("[Shrine] Respawned missing chairGs -> %p", g_st.chairGs);
+                }
+            }
+        } else {
+            void* chairModel   = GsToModel(g_st.chairGs);
+            void* chairCtrl    = GsToCtrl(g_st.chairGs);
+            void* chairPhysCfg = nullptr;
+            void* remPhys      = nullptr;
+            bool  stoppedPhys  = StopDynamicPhysicsOnCtrl(chairCtrl, &chairPhysCfg, &remPhys);
+            g_api.enableRendering(chairModel, true);
+            g_api.enableShadows(chairModel, true);
+            Vec3 curPos = pose.chairPos;
+            float drift = 0.0f;
+            if (g_api.getWorldPosition) {
+                g_api.getWorldPosition(chairCtrl, &curPos);
+                drift = VLen(VSub(curPos, pose.chairPos));
+                if (drift > 0.02f) {
+                    g_api.fromUpForwardPos(chairCtrl, &pose.chairUp, &pose.chairFwd, &pose.chairPos);
+                    LogMsg("[Shrine] Re-pinned drifted chairGs (drift=%.3fm from (%.2f,%.2f,%.2f))",
+                           drift, curPos.x, curPos.y, curPos.z);
+                }
+            }
+            if (!g_st.postSpawnLogged && (nowSec - g_st.spawnedAtSec) >= 1.0) {
+                g_st.postSpawnLogged = true;
+                int      chairElems = -1, swordElems = -1;
+                void*    chairHier  = nullptr;
+                void*    swordHier  = nullptr;
+                uint32_t chairFl40  = 0, swordFl40 = 0;
+                ReadModelDiag(g_st.chairGs, chairElems, chairHier, chairFl40);
+                if (IsGsObjectAlive(g_st.swordGs)) {
+                    ReadModelDiag(g_st.swordGs, swordElems, swordHier, swordFl40);
+                }
+                LogMsg("[Shrine] PostSpawnCheck @+1.0s: chairAlive=1 chairPos=(%.3f,%.3f,%.3f) drift=%.4fm physCfg=%p stopped=%d phys=%p swordAlive=%d chairDiag=(elems=%d hier=%p fl=0x%x) swordDiag=(elems=%d hier=%p fl=0x%x)",
+                       curPos.x, curPos.y, curPos.z, drift, chairPhysCfg, stoppedPhys ? 1 : 0, remPhys,
+                       IsGsObjectAlive(g_st.swordGs) ? 1 : 0,
+                       chairElems, chairHier, static_cast<unsigned int>(chairFl40),
+                       swordElems, swordHier, static_cast<unsigned int>(swordFl40));
+            }
+        }
         bool nowOwns = PlayerHasYamatoInInventory(player, holdingYamato);
-        if (nowOwns != g_st.ownsYamato) {
-            g_st.ownsYamato = nowOwns;
+        if (!IsGsObjectAlive(g_st.swordGs)) {
+            bool showSword = !nowOwns;
+            g_st.swordGs = SpawnStaticModelObject(
+                level, "dmc5_yamato_sheathed.msh",
+                pose.swordPos, pose.swordUp, pose.swordFwd,
+                /*visible=*/showSword, /*enableCollision=*/false);
+            g_st.swordVisible = (g_st.swordGs != nullptr) && showSword;
+        } else if (nowOwns != g_st.ownsYamato) {
             SetSwordVisible(!nowOwns);
             LogMsg("[Shrine] Ownership changed -> ownsYamato=%d swordVis=%d",
                    nowOwns ? 1 : 0, g_st.swordVisible ? 1 : 0);
         }
+        g_st.ownsYamato = nowOwns;
     }
 
     // Interact prompt & [F] pickup when player does not own Yamato

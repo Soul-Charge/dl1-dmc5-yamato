@@ -1,96 +1,108 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "fps": 60.0,
-  "description": "DL1 x DMC5 Yamato Judgement Cut & Neutral Slash Feel Verification Suite (14 deterministic presets from research/20261204-dmc5-yamato-complete-framedata.md Part 3.8)",
-  "source_spec": "research/20261204-dmc5-yamato-complete-framedata.md",
+  "description": "DL1 x DMC5 Yamato Streamlined Iaido, RapidSlash & No-Hover JC/JJC Verification Suite (15 deterministic presets aligned to research/20261206-yamato-iaido-scabbard-streamline-spec.md)",
+  "source_spec": "research/20261206-yamato-iaido-scabbard-streamline-spec.md",
   "presets": {
-    "T01_neutral_single_tap": {
-      "category": "neutral_slash",
-      "description": "单次短按平 A（60ms），绝不误触发 JC/JJC",
+    "T01_iai_single_tap": {
+      "category": "iai_slash",
+      "description": "单次短按左键触发单发居合拔刀 IaiSlash（60ms），绝不误触发 JC/JJC，且触发收刀 Noto 回魔",
       "recommended_post_wait_ms": 1400.0,
       "expected": {
-        "moves": ["ComboA_1"],
+        "moves": ["IaiSlash"],
+        "attack_on_gnd": [1],
+        "expected_wmc_slot": 1,
         "verdicts": ["NONE_SUB500"],
         "jc_fire_count": 0,
-        "noto_expected": true
+        "noto_expected": true,
+        "no_aerial_hover_or_lift": true
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 press" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash press" },
         { "t_ms": 60.0, "action": "lmb_up", "note": "Short release (<500ms -> NONE_SUB500)" }
       ]
     },
-    "T02_neutral_rapid_spam_no_stutter": {
-      "category": "neutral_slash",
-      "description": "高频连点左键防前摇抽搐 + 缓冲衔接完整 ComboA 1->2->3",
+    "T02_iai_rapid_spam_no_combo_chain": {
+      "category": "iai_slash",
+      "description": "高频连点左键受 380ms AR / 560ms AS 居合节拍锁防超模扇风 + AR 窗内缓冲衔接下一次单发 IaiSlash（彻底无 ComboA_2/3 多段递进）",
       "recommended_post_wait_ms": 1500.0,
       "expected": {
-        "moves": ["ComboA_1", "ComboA_2", "ComboA_3"],
-        "ignored_in_startup_min": 1,
-        "buffered_transitions": ["ComboA_2", "ComboA_3"],
-        "jc_fire_count": 0
+        "moves": ["IaiSlash", "IaiSlash"],
+        "attack_on_gnd": [1, 1],
+        "ignored_in_startup_min": 2,
+        "buffered_transitions": ["IaiSlash"],
+        "min_buffered_elapsed_ms": 540.0,
+        "jc_fire_count": 0,
+        "no_aerial_hover_or_lift": true
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "Tap #1: ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "Tap #1: IaiSlash #1 start" },
         { "t_ms": 50.0, "action": "lmb_up", "note": "Tap #1 release" },
-        { "t_ms": 90.0, "action": "lmb_down", "note": "Tap #2 (<133.3ms A1 AR -> IGNORED_IN_STARTUP)" },
-        { "t_ms": 140.0, "action": "lmb_up", "note": "Tap #2 release" },
-        { "t_ms": 180.0, "action": "lmb_down", "note": "Tap #3 (in A1 AR[133.3,250) -> buffer ComboA_2 @250ms)" },
-        { "t_ms": 230.0, "action": "lmb_up", "note": "Tap #3 release" },
-        { "t_ms": 550.0, "action": "lmb_down", "note": "Tap #4 (A2+300ms in A2 AR[266.7,416.7) -> buffer ComboA_3 @666.7ms)" },
-        { "t_ms": 600.0, "action": "lmb_up", "note": "Tap #4 release" }
+        { "t_ms": 120.0, "action": "lmb_down", "note": "Tap #2 (+120ms <380.0ms IaiSlash AR -> IGNORED_IN_STARTUP)" },
+        { "t_ms": 170.0, "action": "lmb_up", "note": "Tap #2 release" },
+        { "t_ms": 260.0, "action": "lmb_down", "note": "Tap #3 (+260ms <380.0ms IaiSlash AR -> IGNORED_IN_STARTUP, blocks old 250ms spam)" },
+        { "t_ms": 310.0, "action": "lmb_up", "note": "Tap #3 release" },
+        { "t_ms": 440.0, "action": "lmb_down", "note": "Tap #4 (+440ms in IaiSlash AR[380.0,560.0) -> buffer next IaiSlash @560ms, never ComboA_2)" },
+        { "t_ms": 490.0, "action": "lmb_up", "note": "Tap #4 release" }
       ]
     },
     "T03_hold_sub500_no_jc": {
       "category": "charge_boundary",
-      "description": "长按 460ms（低于 500ms ChargeFrame=30f 硬门槛），绝不触发 JC/JJC",
+      "description": "长按 460ms（低于 500ms ChargeFrame=30f 硬门槛），仅出 IaiSlash，绝不触发 JC/JJC",
       "recommended_post_wait_ms": 1200.0,
       "expected": {
-        "moves": ["ComboA_1"],
+        "moves": ["IaiSlash"],
+        "attack_on_gnd": [1],
         "verdicts": ["NONE_SUB500"],
         "jc_fire_count": 0
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 + bg charge start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash + bg charge start" },
         { "t_ms": 460.0, "action": "lmb_up", "note": "Release at 460ms (<500ms hard threshold -> NONE_SUB500)" }
       ]
     },
-    "T04_ground_comboa1_jjc1": {
+    "T04_iai_golden_window_jjc1": {
       "category": "ground_jc",
-      "description": "地面平 A1 完美窗 [533.3, 583.3)ms 正中松手出完美 JJC #1（9 段）",
+      "description": "单发居合拔刀 IaiSlash 黄金窗 [533.3, 583.3)ms 正中松手接完美 JJC #1（9 段）",
       "recommended_post_wait_ms": 1400.0,
       "expected": {
+        "moves": ["IaiSlash"],
+        "attack_on_gnd": [1],
         "verdicts": ["JJC_PERFECT"],
         "jc_fires": [
-          { "kind": "JJC_Ground", "chain": 1, "draw_ms": 100.0, "shell_ms": 109.5, "pulses": 9 }
+          { "kind": "JJC_Ground", "on_gnd": 1, "chain": 1, "draw_ms": 100.0, "shell_ms": 109.5, "pulses": 9 }
         ],
         "jc_fire_count": 1
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 + bg charge start" },
-        { "t_ms": 558.0, "action": "lmb_up", "note": "Release at 558ms (center of A1 JR [533.3,583.3)ms -> JJC #1)" }
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash + bg charge start" },
+        { "t_ms": 558.0, "action": "lmb_up", "note": "Release at 558ms (center of IaiSlash JR [533.3,583.3)ms -> JJC #1)" }
       ]
     },
-    "T05_ground_clip1_normal_jc": {
-      "category": "clip_passthrough",
-      "description": "用户 Clip 1 通过性校验（41f = 683.3ms 地面普通 JC，后撤 796.7ms 拔刀 + 3 段）",
+    "T05_iai_normal_jc": {
+      "category": "ground_jc",
+      "description": "单发居合拔刀后 683.3ms（IaiSlash JC 窗 [583.3,1383.3]ms）松手出地面普通 JC（3 段）",
       "recommended_post_wait_ms": 2000.0,
       "expected": {
+        "moves": ["IaiSlash"],
+        "attack_on_gnd": [1],
         "verdicts": ["JC_NORMAL"],
         "jc_fires": [
-          { "kind": "JC_Normal_Ground", "chain": 0, "draw_ms": 796.7, "shell_ms": 830.0, "pulses": 3 }
+          { "kind": "JC_Normal_Ground", "on_gnd": 1, "chain": 0, "draw_ms": 796.7, "shell_ms": 830.0, "pulses": 3 }
         ],
         "jc_fire_count": 1
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start + bg charge" },
-        { "t_ms": 683.3, "action": "lmb_up", "note": "Clip 1 F042 (41f in A1 JC [583.3,1383.3]ms): Ground Normal JC" }
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start + bg charge" },
+        { "t_ms": 683.3, "action": "lmb_up", "note": "Release at 683.3ms (in IaiSlash JC [583.3,1383.3]ms): Ground Normal JC" }
       ]
     },
     "T06_ground_1normal_3jjc_4chain": {
       "category": "ground_jc_chain",
-      "description": "地面「1 普 + 3 完 = 4 连」+ 第 5 发 Filter=64 截断",
+      "description": "地面 IaiSlash 起手「1 普 + 3 完 = 4 连」+ 第 5 发 Filter=64 截断",
       "recommended_post_wait_ms": 1400.0,
       "expected": {
+        "moves": ["IaiSlash"],
         "verdicts": ["JC_NORMAL", "JJC_PERFECT", "JJC_PERFECT", "JJC_PERFECT", "CHAIN_MAX_CAP"],
         "jc_fires": [
           { "kind": "JC_Normal_Ground", "chain": 0, "pulses": 3 },
@@ -101,7 +113,7 @@
         "jc_fire_count": 4
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start" },
         { "t_ms": 683.3, "action": "lmb_up", "note": "Cut #1 Ground Normal JC" },
         { "t_ms": 720.0, "action": "lmb_down", "note": "Re-hold (gap 36.7ms)" },
         { "t_ms": 2013.3, "action": "lmb_up", "note": "Cut #2 Ground JJC #1 (+1330ms in [1280,1380)ms)" },
@@ -115,9 +127,10 @@
     },
     "T07_ground_3jjc_perfect_start": {
       "category": "ground_jc_chain",
-      "description": "地面完美起手「3 完 = 3 连」+ 第 4 发 Filter=64 截断",
+      "description": "地面 IaiSlash 完美起手「3 完 = 3 连」+ 第 4 发 Filter=64 截断",
       "recommended_post_wait_ms": 1400.0,
       "expected": {
+        "moves": ["IaiSlash"],
         "verdicts": ["JJC_PERFECT", "JJC_PERFECT", "JJC_PERFECT", "CHAIN_MAX_CAP"],
         "jc_fires": [
           { "kind": "JJC_Ground", "chain": 1, "pulses": 9 },
@@ -127,7 +140,7 @@
         "jc_fire_count": 3
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start" },
         { "t_ms": 558.0, "action": "lmb_up", "note": "Cut #1 Ground JJC #1" },
         { "t_ms": 595.0, "action": "lmb_down", "note": "Re-hold (gap 37ms)" },
         { "t_ms": 1140.0, "action": "lmb_up", "note": "Cut #2 Ground JJC #2 (+582ms)" },
@@ -142,11 +155,12 @@
       "description": "地面连斩重按空窗过大（150ms > 126.2ms），虽在 JR 内松手但蓄力 432ms < 500ms 必断",
       "recommended_post_wait_ms": 1200.0,
       "expected": {
+        "moves": ["IaiSlash"],
         "verdicts": ["JJC_PERFECT", "CHAIN_CHARGE_SHORT"],
         "jc_fire_count": 1
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start" },
         { "t_ms": 558.0, "action": "lmb_up", "note": "Cut #1 Ground JJC #1" },
         { "t_ms": 708.0, "action": "lmb_down", "note": "Late re-hold (gap 150ms > 126.2ms budget)" },
         { "t_ms": 1140.0, "action": "lmb_up", "note": "Release at +582ms in JR center, but charge=432ms < 500ms -> CHAIN_CHARGE_SHORT" }
@@ -157,11 +171,12 @@
       "description": "连斩过早松手（+490ms < 526.2ms）必干净断连且绝不降级为普通 JC",
       "recommended_post_wait_ms": 1200.0,
       "expected": {
+        "moves": ["IaiSlash"],
         "verdicts": ["JJC_PERFECT", "CHAIN_TOO_EARLY"],
         "jc_fire_count": 1
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start" },
         { "t_ms": 558.0, "action": "lmb_up", "note": "Cut #1 Ground JJC #1" },
         { "t_ms": 590.0, "action": "lmb_down", "note": "Re-hold (gap 32ms)" },
         { "t_ms": 1048.0, "action": "lmb_up", "note": "Early release at +490ms (<526.2ms) -> CHAIN_TOO_EARLY, no fallback JC" }
@@ -172,104 +187,123 @@
       "description": "连斩过晚松手（+690ms > 626.2ms，虽蓄满 653ms）必断连且绝不降级为普通 JC",
       "recommended_post_wait_ms": 1200.0,
       "expected": {
+        "moves": ["IaiSlash"],
         "verdicts": ["JJC_PERFECT", "CHAIN_TOO_LATE"],
         "jc_fire_count": 1
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start" },
         { "t_ms": 558.0, "action": "lmb_up", "note": "Cut #1 Ground JJC #1" },
         { "t_ms": 595.0, "action": "lmb_down", "note": "Re-hold (gap 37ms)" },
         { "t_ms": 1248.0, "action": "lmb_up", "note": "Late release at +690ms (>626.2ms, charge=653ms) -> CHAIN_TOO_LATE, no Normal JC" }
       ]
     },
-    "T11_air_clip2_1normal_3jjc_4chain": {
-      "category": "clip_passthrough",
-      "description": "用户 Clip 2 通过性校验（空 1 普 + 3 完 = 4 连 + 第 5 发截断，全程滞空不早坠）",
-      "recommended_post_wait_ms": 1400.0,
+    "T11_ground_rapid_slash": {
+      "category": "rapid_slash",
+      "description": "地面 Shift + W + LMB 触发 5x+ 长距疾走居合 RapidSlash（targetDist>=10m 闭环水平冲刺 + 复用 IaiSlash slot=1 正手拔刀 + Noto 回魔）",
+      "recommended_post_wait_ms": 1500.0,
       "expected": {
-        "verdicts": ["JC_NORMAL", "JJC_PERFECT", "JJC_PERFECT", "JJC_PERFECT", "CHAIN_MAX_CAP"],
-        "jc_fires": [
-          { "kind": "JC_Normal_Air", "chain": 0, "draw_ms": 83.3, "shell_ms": 116.7, "pulses": 3 },
-          { "kind": "JJC_Air", "chain": 1, "draw_ms": 83.3, "shell_ms": 95.0, "pulses": 9 },
-          { "kind": "JJC_Air", "chain": 2, "draw_ms": 83.3, "shell_ms": 95.0, "pulses": 9 },
-          { "kind": "JJC_Air_Max", "chain": 3, "draw_ms": 83.3, "shell_ms": 95.0, "pulses": 9 }
-        ],
-        "jc_fire_count": 4
+        "moves": ["RapidSlash"],
+        "attack_on_gnd": [1],
+        "expected_wmc_slot": 1,
+        "min_rapid_target_dist_m": 10.0,
+        "verdicts": ["NONE_SUB500"],
+        "jc_fire_count": 0,
+        "noto_expected": true,
+        "rapid_slash_shares_iai_slot": true,
+        "no_aerial_hover_or_lift": true
       },
       "events": [
-        { "t_ms": 0.0, "action": "key_down", "key": "space", "note": "Jump" },
-        { "t_ms": 60.0, "action": "key_up", "key": "space", "note": "Jump release" },
-        { "t_ms": 100.0, "action": "lmb_down", "note": "AerialRave_1 + bg charge" },
-        { "t_ms": 750.0, "action": "lmb_up", "note": "Clip 2 #1 (39f): Air Normal JC" },
-        { "t_ms": 833.3, "action": "lmb_down", "note": "Re-hold (gap 83.3ms = 5f)" },
-        { "t_ms": 1416.7, "action": "lmb_up", "note": "Clip 2 #2 (+666.7ms = 40f): Air JJC #1" },
-        { "t_ms": 1483.3, "action": "lmb_down", "note": "Re-hold (gap 66.7ms = 4f)" },
-        { "t_ms": 2083.3, "action": "lmb_up", "note": "Clip 2 #3 (+666.6ms = 40f): Air JJC #2" },
-        { "t_ms": 2150.0, "action": "lmb_down", "note": "Re-hold (gap 66.7ms = 4f)" },
-        { "t_ms": 2750.0, "action": "lmb_up", "note": "Clip 2 #4 (+666.7ms = 40f): Air JJC #3 MAX" },
-        { "t_ms": 2833.3, "action": "lmb_down", "note": "Clip 2 5th hold (gap 83.3ms = 5f, blocked by Filter=64)" },
-        { "t_ms": 3416.7, "action": "lmb_up", "note": "Clip 2 5th release -> CHAIN_MAX_CAP" }
+        { "t_ms": 0.0, "action": "key_down", "key": "shift", "note": "Lock-on / Shift hold" },
+        { "t_ms": 10.0, "action": "key_down", "key": "w", "note": "Forward hold" },
+        { "t_ms": 40.0, "action": "lmb_down", "note": "Ground Shift+W+LMB -> RapidSlash" },
+        { "t_ms": 100.0, "action": "lmb_up", "note": "Short release (<500ms)" },
+        { "t_ms": 180.0, "action": "key_up", "key": "w", "note": "Release W" },
+        { "t_ms": 200.0, "action": "key_up", "key": "shift", "note": "Release Shift" }
       ]
     },
-    "T12_air_jump_precharge_direct_jc": {
-      "category": "air_jc",
-      "description": "起跳 <=100ms 静默预蓄跳过空 A1，满 500ms 松手直出空中次元斩",
-      "recommended_post_wait_ms": 1400.0,
-      "expected": {
-        "aerial_rave_skipped": true,
-        "verdicts": ["JC_NORMAL"],
-        "jc_fire_count": 1
-      },
-      "events": [
-        { "t_ms": 0.0, "action": "key_down", "key": "space", "note": "Jump start" },
-        { "t_ms": 40.0, "action": "lmb_down", "note": "Pre-hold within 100ms Jump_Startup (silent bg charge, no AerialRave_1)" },
-        { "t_ms": 60.0, "action": "key_up", "key": "space", "note": "Jump release" },
-        { "t_ms": 600.0, "action": "lmb_up", "note": "Release (charge=560ms >= 500ms) -> direct Air JC" }
-      ]
-    },
-    "T13_air_rapid_spam_no_fly": {
-      "category": "air_slash",
-      "description": "空中高频连点防前摇抽搐 + aerialLiftMaxCount=3 防无限滞空飞升",
+    "T12_air_no_hover_iai_slash": {
+      "category": "air_no_hover",
+      "description": "空中按左键直接复用无悬浮 IaiSlash（onGnd=0、防前摇抽搐、零 AerialRave/AerialCleave 与零升力自然下落）",
       "recommended_post_wait_ms": 1200.0,
       "expected": {
+        "moves": ["IaiSlash"],
+        "attack_on_gnd": [0],
         "ignored_in_startup_min": 1,
-        "aerial_lift_capped_at": 3,
+        "no_aerial_hover_or_lift": true,
         "jc_fire_count": 0
       },
       "events": [
         { "t_ms": 0.0, "action": "key_down", "key": "space", "note": "Jump" },
         { "t_ms": 60.0, "action": "key_up", "key": "space", "note": "Jump release" },
-        { "t_ms": 120.0, "action": "lmb_down", "note": "Air tap #1: AerialRave_1" },
+        { "t_ms": 120.0, "action": "lmb_down", "note": "Air tap #1: IaiSlash (onGnd=0, no hover/lift)" },
         { "t_ms": 170.0, "action": "lmb_up", "note": "Air tap #1 release" },
-        { "t_ms": 210.0, "action": "lmb_down", "note": "Air tap #2 (+90ms <100ms AR -> IGNORED_IN_STARTUP)" },
-        { "t_ms": 260.0, "action": "lmb_up", "note": "Air tap #2 release" },
-        { "t_ms": 300.0, "action": "lmb_down", "note": "Air tap #3 (+180ms in Air1 AR[100,233.3) -> buffer AerialRave_2)" },
-        { "t_ms": 350.0, "action": "lmb_up", "note": "Air tap #3 release" },
-        { "t_ms": 420.0, "action": "lmb_down", "note": "Air tap #4 (Air2 startup -> IGNORED_IN_STARTUP)" },
-        { "t_ms": 470.0, "action": "lmb_up", "note": "Air tap #4 release" },
-        { "t_ms": 560.0, "action": "lmb_down", "note": "Air tap #5 (in Air2 AR[133.3,300) -> smooth buffer)" },
-        { "t_ms": 610.0, "action": "lmb_up", "note": "Air tap #5 release" }
+        { "t_ms": 210.0, "action": "lmb_down", "note": "Air tap #2 (+90ms <380.0ms IaiSlash AR -> IGNORED_IN_STARTUP)" },
+        { "t_ms": 260.0, "action": "lmb_up", "note": "Air tap #2 release" }
       ]
     },
-    "T14_post_jc_tap_no_swallow": {
+    "T13_air_shift_w_no_rapid_slash": {
+      "category": "air_no_hover",
+      "description": "空中 Shift + W + LMB 严禁触发地面 RapidSlash，回退普通无悬浮 IaiSlash（onGnd=0）",
+      "recommended_post_wait_ms": 1200.0,
+      "expected": {
+        "moves": ["IaiSlash"],
+        "attack_on_gnd": [0],
+        "forbidden_moves": ["RapidSlash"],
+        "no_aerial_hover_or_lift": true,
+        "jc_fire_count": 0
+      },
+      "events": [
+        { "t_ms": 0.0, "action": "key_down", "key": "space", "note": "Jump" },
+        { "t_ms": 60.0, "action": "key_up", "key": "space", "note": "Jump release" },
+        { "t_ms": 100.0, "action": "key_down", "key": "shift", "note": "Hold Shift mid-air" },
+        { "t_ms": 110.0, "action": "key_down", "key": "w", "note": "Hold W mid-air" },
+        { "t_ms": 140.0, "action": "lmb_down", "note": "Air Shift+W+LMB -> must fallback to IaiSlash (onGnd=0), NOT RapidSlash" },
+        { "t_ms": 200.0, "action": "lmb_up", "note": "Release LMB" },
+        { "t_ms": 240.0, "action": "key_up", "key": "w", "note": "Release W" },
+        { "t_ms": 250.0, "action": "key_up", "key": "shift", "note": "Release Shift" }
+      ]
+    },
+    "T14_air_no_hover_jc": {
+      "category": "air_no_hover_jc",
+      "description": "空中无悬浮次元斩：起跳预蓄满 500ms 松手直出空中 JC（无 AerialRave、无缓降/抬升冲量、按原版重力自然下落）",
+      "recommended_post_wait_ms": 1400.0,
+      "expected": {
+        "moves": [],
+        "jump_precharge_expected": true,
+        "verdicts": ["JC_NORMAL"],
+        "jc_fires": [
+          { "kind": "JC_Normal_Air", "on_gnd": 0, "chain": 0, "pulses": 3 }
+        ],
+        "jc_fire_count": 1,
+        "no_aerial_hover_or_lift": true
+      },
+      "events": [
+        { "t_ms": 0.0, "action": "key_down", "key": "space", "note": "Jump start" },
+        { "t_ms": 40.0, "action": "lmb_down", "note": "Pre-hold within Jump_Startup grace (no IaiSlash, no slow-fall lift)" },
+        { "t_ms": 60.0, "action": "key_up", "key": "space", "note": "Jump release" },
+        { "t_ms": 580.0, "action": "lmb_up", "note": "Release at 580ms (charge=540ms >= 500ms while airborne -> No-Hover Air JC)" }
+      ]
+    },
+    "T15_post_jc_tap_no_swallow": {
       "category": "post_jc_buffer",
-      "description": "JJC #3 MAX 收招 AR 窗内短点左键，于 Finish F04 (T_max+509.5ms) 准时挥出 ComboA_1 零吞键",
+      "description": "JJC #3 MAX 收招 AR 窗内短点左键，于 Finish F04 (T_max+509.5ms) 准时挥出 IaiSlash 零吞键",
       "recommended_post_wait_ms": 1200.0,
       "expected": {
         "verdicts": ["JJC_PERFECT", "JJC_PERFECT", "JJC_PERFECT", "NONE_SUB500"],
         "jc_fire_count": 3,
-        "post_max_attack_move": "ComboA_1",
+        "post_max_attack_move": "IaiSlash",
         "post_max_attack_buffered": true
       },
       "events": [
-        { "t_ms": 0.0, "action": "lmb_down", "note": "ComboA_1 start" },
+        { "t_ms": 0.0, "action": "lmb_down", "note": "IaiSlash start" },
         { "t_ms": 558.0, "action": "lmb_up", "note": "Cut #1 Ground JJC #1" },
         { "t_ms": 595.0, "action": "lmb_down", "note": "Re-hold (gap 37ms)" },
         { "t_ms": 1140.0, "action": "lmb_up", "note": "Cut #2 Ground JJC #2" },
         { "t_ms": 1177.0, "action": "lmb_down", "note": "Re-hold (gap 37ms)" },
         { "t_ms": 1722.0, "action": "lmb_up", "note": "Cut #3 Ground JJC #3 MAX" },
-        { "t_ms": 2190.0, "action": "lmb_down", "note": "Tap at T_max+468ms (in MAX AR[442.9,509.5) -> buffer ComboA_1 @2231.5ms)" },
-        { "t_ms": 2250.0, "action": "lmb_up", "note": "Short release -> must NOT swallow ComboA_1" }
+        { "t_ms": 2190.0, "action": "lmb_down", "note": "Tap at T_max+468ms (in MAX AR[442.9,509.5) -> buffer IaiSlash @2231.5ms)" },
+        { "t_ms": 2250.0, "action": "lmb_up", "note": "Short release -> must NOT swallow IaiSlash" }
       ]
     }
   }

@@ -13,6 +13,17 @@ dist/sfx/
 dist/*.dll
 dist/*.exe
 dist/*.ymtp
+*.rpack
+*.mp
+*.msh
+*.anm2
+*.dds
+*.pak
+*.ymtp
+*.csb
+*.wav
+*.dmp
+*.log
 
 # ---- 临时 / 隔离 / 备份 / 本地参考录屏 ----
 temp/

@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "yamato_combat.h"
+#include "yamato_progression.h"
 #include "yamato_renderer.h"
 
 extern "C" {
@@ -15,7 +16,8 @@ FARPROC g_acmProcs[42] = {};
 
 namespace {
 
-HMODULE g_realMsacm = nullptr;
+HMODULE g_realMsacm     = nullptr;
+bool    g_isGameProcess = false;
 
 const char* const kAcmExportNames[42] = {
     "acmDriverAddA",           "acmDriverAddW",           "acmDriverClose",
@@ -48,7 +50,7 @@ void InitMsacmProxy() {
     }
     for (int i = 0; i < 42; ++i) {
         FARPROC fn = g_realMsacm ? GetProcAddress(g_realMsacm, kAcmExportNames[i]) : nullptr;
-        g_acmProcs[i] = fn ? fn : reinterpret_cast<FARPROC>(&FallbackAcmStub);
+        g_acmProcs[i] = fn ? fn : reinterpret_cast<FARPROC>(reinterpret_cast<void*>(&FallbackAcmStub));
     }
 }
 
@@ -149,18 +151,26 @@ DEFINE_ACM_THUNK(39, acmStreamReset)
 DEFINE_ACM_THUNK(40, acmStreamSize)
 DEFINE_ACM_THUNK(41, acmStreamUnprepareHeader)
 
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
         InitMsacmProxy();
         if (IsDyingLightExe()) {
+            g_isGameProcess = true;
             HANDLE h = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
             if (h) CloseHandle(h);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
-        YamatoRenderer::Uninstall();
-        YamatoCombat::Uninstall();
-        if (g_realMsacm) {
+        const bool isProcessTerm = (lpvReserved != nullptr);
+        if (g_isGameProcess) {
+            if (!isProcessTerm) {
+                YamatoRenderer::Uninstall();
+                YamatoCombat::Uninstall();
+            }
+            YamatoProgression::FlushAndShutdown(isProcessTerm);
+            LogFlushAndShutdown(isProcessTerm);
+        }
+        if (!isProcessTerm && g_realMsacm) {
             FreeLibrary(g_realMsacm);
             g_realMsacm = nullptr;
         }

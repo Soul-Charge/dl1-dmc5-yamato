@@ -1,11 +1,13 @@
 ========================================================================
-  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.2.1)
+  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.3.0)
 ========================================================================
 
 [1. One-Click Installation & Lossless Coexistence]
 1. Extract ALL files from the ZIP archive into a folder first.
 2. (Recommended) Run Backup_Saves.bat to back up your Steam 239140 save files.
 3. Close Dying Light completely and run Install_Mod.bat.
+   - Choose your in-game text language and Purple Orb DT expansion preset
+     (0=Steady 55 / 1=Standard 80 [default] / 2=Hardcore 125).
    - 100% Coexistence-Safe: yamato_patcher.exe creates *.backup-pre-yamato snapshots
      and dynamically merges prior DLMM paks in mods\mods.ini (including MGRR HF Blades,
      HP Damage Numbers, Safezone Weapons, etc.). Running Uninstall_Mod.bat removes ONLY
@@ -17,30 +19,41 @@
   white plastic chair with the sheathed Yamato leaning on its left side. Walk up, look at the sword, and press [F]
   to claim Yamato (chair/sword placement can be live-tuned anytime via [Shrine] in dmc5_yamato.ini).
 - Legacy Yamato crafting/resonance blueprints have been retired and converted to hidden save-compatibility stubs.
-- Existing saves with Yamato or old blueprint records load cleanly, and the plugin automatically purges legacy blueprint items on entry while preserving any Yamato blade you already own.
+- Existing saves with Yamato or old blueprint records load cleanly, and the plugin automatically purges legacy
+  blueprint items on entry while preserving any Yamato blade you already own.
 
-[3. Authentic DMC5 PC Controls]
-- LMB (Melee / Judgement Cut):
-  * Tap LMB               : Yamato Iai 3-hit combo (pause briefly for Combo C follow-up)
-  * Complete Noto Sheath  : Wait after any slash without canceling until the crisp sheath "click" to restore Purple DT!
-  * Hold & Release LMB    : Charges in background during any slash; release on the blue-white cross sheath flash
-                            (68ms ground / 85ms air) for up to 3x Consecutive Just Judgement Cuts!
-  * Shift + W + LMB       : Rapid Slash (high-speed dash through enemies)
-  * Shift + S + LMB       : Upper Slash (launches zombie straight up; hold LMB to rise with them!)
-  * Shift + S -> W + LMB  : Void Slash (spatial shatter + time-slow gather)
+[3. Streamlined Iaido & Authentic DMC5 PC Controls (Native 1P PBR Scabbard)]
+- LMB (Iaido Melee / Judgement Cut - zero vanilla swing/throw, true vanilla air gravity):
+  * Tap LMB                  : IaiSlash (0.65x) - crisp single-draw iaido slash with native 1P PBR scabbard
+                               sync; usable mid-air without artificial hover or lift.
+  * Complete Noto Sheath     : Wait after any slash without canceling until the crisp sheath "click" to restore Purple DT!
+  * Hold & Release LMB       : Charges in background during any slash (500ms threshold; <=70ms jump-start silent
+                               pre-charge); release on the blue-white cross sheath flash for Normal JC (2.00x),
+                               or within the golden window (68ms ground / 85ms air) for up to 3x Consecutive
+                               Just Judgement Cuts (JJC #1/#2 5.00x, JJC #3 Finisher 5.60x -> 15.60x total)!
+  * Shift + W + LMB (Ground) : Rapid Slash (1.00x) - high-speed dash with normalized multi-hit wakes; chainable into JC.
 
 - Hold Left Shift (Hard Lock-On):
   * Projects DMC5's authentic ui1008 procedural ice-cyan Lock-On & Enemy HP ring on target chest
     (sharp outer rim + misty inner glow, dual-layer animated noise, clockwise double-needle crescent depletion,
     condense fade-in & vaporize fade-out; hides vanilla rectangular HP bar; Middle Mouse / Left Alt to switch targets).
 
-- RMB (Mirage Blades - 5 Formations, Fixed Damage, Zero Action Interruption):
-  * Tap RMB (0 DT)                     : Single Mirage Blade (sticks into zombie until death/timeout, or 2.0s on walls)
-  * Un-locked Hold RMB (1 DT Rune)     : Spiral Blades (6 orbiting blades stagger & slice nearby zombies)
-  * Shift + W + Hold RMB (1 DT Rune)   : Blistering Blades (7-blade over-shoulder rapid-fire volley)
-  * Shift + S + Hold RMB (1 DT Rune)   : Storm Blades (6-blade ring around target -> launches zombie skyward in ragdoll!)
-  * Shift + S->W + Hold RMB (1 DT Rune): Heavy Rain Blades (17 blades rain from above, pinning enemies in place for 2.8s!)
+- RMB (Mirage Blades - 5 Formations, 12-Tier Red Orb Scaling, Zero Action Interruption):
+  * Tap RMB (0 DT, unlocked by default) : Single Mirage Blade (sticks into zombie until death/timeout, or 2.0s on walls)
+  * Un-locked Hold RMB (1 DT, unlock)   : Spiral Blades (6 orbiting blades stagger & slice nearby zombies)
+  * Shift + W + Hold RMB (1 DT, unlock) : Blistering Blades (8-blade symmetric over-shoulder rapid-fire volley)
+  * Shift + S + Hold RMB (1 DT, unlock) : Storm Blades (6-blade ring around target -> launches zombie skyward in ragdoll!)
+  * Shift + S->W + Hold RMB (1 DT)      : Heavy Rain Blades (17 blades rain from above, pinning enemies in place for 2.8s!)
 
-[4. Configuration]
-Run Configure_Mod.bat (or edit dmc5_yamato.ini in your Dying Light folder) to customize Lock-On ring colors,
-Mirage Blade fixed damage, Just Judgement Cut window tolerance, initial DT runes, and SFX volume.
+[4. Independent Red/Purple Orb Progression & ESC Upgrade Menu]
+- Independent Damage Sovereignty: Cancels vanilla Legend melee multipliers; defeating enemies awards Red Orbs
+  (scaled 1.00x..12.00x by Survivor Level) and Demolishers drop Purple Orbs (saved in mods\DMC5_Yamato\yamato_progression.ini).
+- Open the ESC pause menu and select [Yamato Upgrade] to:
+  * Upgrade Yamato Body Damage across 12 tiers (35 .. 9,000) with live move-multiplier previews;
+  * Upgrade Mirage Blade base damage across 12 tiers (4 .. 750) and unlock the 4 advanced 1-DT formations;
+  * Spend Purple Orbs to expand the Vergil DT Gauge from 3 up to 10 runes (preset chosen at install/config, read-only in-game).
+
+[5. Configuration]
+Run Configure_Mod.bat (or edit dmc5_yamato.ini in your Dying Light folder) to customize the Purple Orb preset,
+Lock-On ring theme, Iaido/JC damage multipliers (defaults 0.65 / 1.00 / 2.00 / 5.00 / 5.60; legacy INIs auto-migrate
+untouched defaults while preserving user edits), JC charge threshold, initial DT runes, F9 menu, and SFX volume.

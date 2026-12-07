@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """make_release_bundle.py -- Assemble the standalone zero-dependency release folder
-and ZIP archive for DL1 x DMC5 Vergil [Yamato & Mirage Blades] (v0.2.1).
+and ZIP archive for DL1 x DMC5 Vergil [Yamato & Mirage Blades] (v0.3.0).
 
 Strictly zero physical deletions (reuses or moves stale outputs to workspace Trash/).
 Verifies UTF-8 BOM (EF BB BF) on all .ps1 scripts and pure ASCII (no BOM) on all .bat files.
@@ -29,7 +29,6 @@ REQUIRED_DIST_FILES = [
     "dmc5_yamato.csb",
     "mirage_blade_gpu.bin",
     "yamato_vfx_gpu.bin",
-    "scabbard_gpu.bin",
     "DMC5_Yamato.pak",
     "DMC5_Yamato_text_cn.pak",
     "DMC5_Yamato_text_en.pak",
@@ -56,7 +55,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dist-dir", default=str(REPO_ROOT / "dist"))
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "release"))
-    ap.add_argument("--version", default="0.2.1")
+    ap.add_argument("--version", default="0.3.0")
     args = ap.parse_args()
 
     dist_dir = Path(args.dist_dir)
@@ -97,7 +96,6 @@ def main() -> int:
         "dmc5_yamato.csb",
         "mirage_blade_gpu.bin",
         "yamato_vfx_gpu.bin",
-        "scabbard_gpu.bin",
         "DMC5_Yamato.pak",
         "DMC5_Yamato_text_cn.pak",
         "DMC5_Yamato_text_en.pak",

@@ -211,7 +211,7 @@ def build_vertex_stream_20(P: np.ndarray, N: np.ndarray, UV: np.ndarray, T: np.n
         v += struct.pack("<B", sign)
         assert len(v) == 20
         out += v
-    pad = hq.align_up(len(out), 32) - len(out)
+    pad = hq.align_up(len(out), 160) - len(out)
     out += b"\x00" * pad
     return bytes(out)
 
@@ -291,7 +291,7 @@ def build_plastic_chair_mesh(cm_rpack: Path, chair_mesh_path: Path, out_dir: Pat
     fx = msh_io.parse_part(msh_io.PART_FIXUPS, p2_o)
     ptr_ok = all(p0_n[po : po + 8] == p0_o[po : po + 8] for po in fx.pointer_resolve_offsets)
     rt_ok = all(msh_io.parse_part(i, d, 20).to_bytes() == d for i, d in enumerate(parts_n))
-    assert len(p0_n) == len(p0_o) and ptr_ok and rt_ok and (len(p3_n) % 32 == 0) and (len(p4_n) % 4 == 0)
+    assert len(p0_n) == len(p0_o) and ptr_ok and rt_ok and (len(p3_n) % 160 == 0) and (len(p4_n) % 4 == 0)
 
     # Measure key landmarks in final DL1 chair local space (+Z forward, +X left, +Y up)
     arm_mask = (new_P[:, 1] >= 0.50) & (new_P[:, 1] <= 0.75) & (new_P[:, 0] > 0.22)
@@ -371,8 +371,9 @@ def build_sheathed_yamato_mesh(cm_rpack: Path, full_npz_path: Path, out_dir: Pat
     new_UV = ymsh.remap_yamato_atlas_uv(uv_dx, new_subs)
     flat_I = tris.reshape(-1)
     new_N, new_T, new_B, fixed_n, fixed_t = ymsh.sanitize_normals_and_tangents(new_P, n_rot, flat_I, new_UV)
-    p3_n = tr.build_vertex_stream(new_P, new_N, new_UV, new_T, new_B, weights_mode="carrier")
-    assert len(p3_n) == new_P.shape[0] * 32
+    p3_raw = tr.build_vertex_stream(new_P, new_N, new_UV, new_T, new_B, weights_mode="carrier")
+    assert len(p3_raw) == new_P.shape[0] * 32
+    p3_n = p3_raw + b"\x00" * (hq.align_up(len(p3_raw), 160) - len(p3_raw))
 
     idx_bytes = struct.pack("<%dH" % flat_I.size, *[int(x) for x in flat_I])
     p4_raw = idx_bytes + idx_bytes
@@ -406,7 +407,7 @@ def build_sheathed_yamato_mesh(cm_rpack: Path, full_npz_path: Path, out_dir: Pat
     fx = msh_io.parse_part(msh_io.PART_FIXUPS, p2_o)
     ptr_ok = all(p0_n[po : po + 8] == p0_o[po : po + 8] for po in fx.pointer_resolve_offsets)
     rt_ok = all(msh_io.parse_part(i, d, 32).to_bytes() == d for i, d in enumerate(parts_n))
-    assert len(p0_n) == len(p0_o) and ptr_ok and rt_ok and (len(p3_n) % 32 == 0) and (len(p4_n) % 4 == 0)
+    assert len(p0_n) == len(p0_o) and ptr_ok and rt_ok and (len(p3_n) % 160 == 0) and (len(p4_n) % 4 == 0)
 
     print(
         f"  [MSH] dmc5_yamato_sheathed OK: {new_P.shape[0]}v / {tris.shape[0]}t | "
