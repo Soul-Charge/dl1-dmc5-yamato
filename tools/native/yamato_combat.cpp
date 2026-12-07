@@ -132,11 +132,15 @@ using FnItemGetDmgType      = int         (__fastcall*)(void*);
 using FnItemGetUpLift       = float       (__fastcall*)(void*);
 using FnFsExists            = bool        (__cdecl*)(const char* path); // filesystem_x64_rwdi.dll!fs::exists (RVA 0x14020)
 
-// Module bases, PE image bounds & resolved exports
-uintptr_t g_engineBase      = 0;
-uintptr_t g_gameBase        = 0;
-size_t    g_engineImageSize = 0;
-size_t    g_gameImageSize   = 0;
+// Module bases, PE image bounds, _purecall sentinel & cached concrete engine physics vtables
+uintptr_t   g_engineBase         = 0;
+uintptr_t   g_gameBase           = 0;
+size_t      g_engineImageSize    = 0;
+size_t      g_gameImageSize      = 0;
+void*       g_fnPurecall         = nullptr;
+const void* g_vtblCPhysicsBind   = nullptr;
+const void* g_vtblPhysicsRagdoll = nullptr;
+const void* g_vtblPhysicsWalkFly = nullptr;
 
 FnGsGetLevel          g_fnGsGetLevel       = nullptr;
 
@@ -319,16 +323,78 @@ inline bool IsInEngineOrGameImage(const void* p) {
     return IsInGameImage(p) || IsInEngineImage(p);
 }
 
+inline bool IsPurecallTarget(const void* fn) {
+    if (!fn) return true;
+    if (g_fnPurecall && fn == g_fnPurecall) return true;
+    if (g_fnPurecall && IsInEngineOrGameImage(fn) && IsReadablePtr(fn, 6)) {
+        const auto* b = reinterpret_cast<const uint8_t*>(fn);
+        // Reject MSVC import thunks: jmp QWORD PTR [rip + disp32] (FF 25 xx xx xx xx) -> VCRUNTIME140!_purecall
+        if (b[0] == 0xFF && b[1] == 0x25) {
+            const int32_t disp = *reinterpret_cast<const int32_t*>(b + 2);
+            const uintptr_t iatSlot = static_cast<uintptr_t>(
+                static_cast<intptr_t>(reinterpret_cast<uintptr_t>(fn) + 6) + static_cast<intptr_t>(disp));
+            if (IsReadablePtr(reinterpret_cast<const void*>(iatSlot), sizeof(void*)) &&
+                *reinterpret_cast<void* const*>(iatSlot) == g_fnPurecall) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Validates that an object's vtable and target virtual function pointer reside inside
-// engine_x64_rwdi.dll or gamedll_x64_rwdi.dll PE image bounds (prevents UAF jumps into driver/heap memory).
+// engine_x64_rwdi.dll or gamedll_x64_rwdi.dll PE image bounds and are NOT _purecall thunks
+// (prevents UAF jumps into driver/heap memory and __fastfail abort on abstract vtable slots).
 inline bool ReadValidEngineOrGameVfn(const void* obj, size_t minObjBytes, size_t slotByteOffset, void*& outFn) {
     outFn = nullptr;
     if (!IsReadablePtr(obj, minObjBytes)) return false;
     void* const* vtbl = *reinterpret_cast<void* const* const*>(obj);
     if (!IsInEngineOrGameImage(vtbl) || !IsReadablePtr(vtbl, slotByteOffset + sizeof(void*))) return false;
     void* fn = vtbl[slotByteOffset / sizeof(void*)];
-    if (!IsInEngineOrGameImage(fn)) return false;
+    if (!IsInEngineOrGameImage(fn) || IsPurecallTarget(fn)) return false;
     outFn = fn;
+    return true;
+}
+
+// Fast cached MSVC x64 RTTI CompleteObjectLocator check for concrete engine physics interfaces.
+// Verified in engine_x64_rwdi.dll (Steam 1.55):
+//   - CPhysicsBind primary interface:            voff == 0x0   (COL 0x8E0D90, vtbl 0x831BB8)
+//   - CODEPhysicsRagdoll IPhysicsRagdoll subobj: voff == 0x700 (COL 0x8EF908, vtbl 0x86B090; +0x0 is CODEPhysics base)
+//   - CODEPhysicsWalkFly IPhysicsWalk subobj:    voff == 0x700 (COL 0x8EFE10, vtbl 0x86D618; +0x0 is CODEPhysics base)
+// Rejects ABA-reallocated unrelated engine objects such as CThreadContextData<SCOFrameData>.
+bool HasConcreteEngineRtti(const void* obj, size_t minObjBytes,
+                           const char* expectedMangled, uint32_t expectedVoff,
+                           const void*& cachedVtbl) {
+    if (!IsReadablePtr(obj, minObjBytes)) return false;
+    const void* vtbl = *reinterpret_cast<const void* const*>(obj);
+    if (cachedVtbl != nullptr) {
+        return vtbl == cachedVtbl;
+    }
+    if (!IsInEngineImage(vtbl) ||
+        reinterpret_cast<uintptr_t>(vtbl) < g_engineBase + sizeof(void*)) {
+        return false;
+    }
+    const void* const* colSlot = reinterpret_cast<const void* const*>(vtbl) - 1;
+    if (!IsReadablePtr(colSlot, sizeof(void*))) return false;
+    const void* colPtr = *colSlot;
+    struct MsvcRttiCol64 {
+        uint32_t signature;
+        uint32_t offset;
+        uint32_t cdOffset;
+        uint32_t typeDescRva;
+        uint32_t classHierRva;
+        uint32_t selfRva;
+    };
+    if (!IsInEngineImage(colPtr) || !IsReadablePtr(colPtr, sizeof(MsvcRttiCol64))) return false;
+    const auto* col = reinterpret_cast<const MsvcRttiCol64*>(colPtr);
+    if (col->signature != 1 || col->offset != expectedVoff || col->cdOffset != 0) return false;
+    if (static_cast<uintptr_t>(col->selfRva) != (reinterpret_cast<uintptr_t>(colPtr) - g_engineBase)) {
+        return false;
+    }
+    if (static_cast<size_t>(col->typeDescRva) + 24 >= g_engineImageSize) return false;
+    const char* mangled = reinterpret_cast<const char*>(g_engineBase + col->typeDescRva + 16);
+    if (!IsReadablePtr(mangled, 48) || std::strcmp(mangled, expectedMangled) != 0) return false;
+    cachedVtbl = vtbl;
     return true;
 }
 
@@ -343,6 +409,9 @@ inline bool IsLiveGameControlActor(const void* actor) {
            IsInEngineOrGameImage(ctrlVtbl) &&
            IsInEngineOrGameImage(lifeVtbl);
 }
+
+void* GetSpatialMgr();
+void* ResolveLiveRegisteredHumanAi(uintptr_t actorId, uintptr_t expectedHealthMod = 0);
 
 inline Vec3 VAdd(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vec3 VSub(const Vec3& a, const Vec3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -758,16 +827,18 @@ bool IsHostileToPlayer(void* player, void* cand) {
 
 bool IsTargetRagdollActive(void* target) {
     // Verified in gamedll 0x002CC6FD..0x002CC748 + engine 0x00334450 / 0x00308950 / 0x003C32D0:
-    //   target+0x18 -> PhysicsBind() -> vcall[+0xD8]() (IPhysicsRagdollConfig*)
-    //   -> GetPhysicsRagdoll() (IPhysicsRagdoll*) -> vcall[+0x2A8](false) (any active ragdoll bone!)
+    //   target+0x18 -> PhysicsBind() (CPhysicsBind voff==0) -> vcall[+0xD8]() (IPhysicsRagdollConfig*)
+    //   -> GetPhysicsRagdoll() (CODEPhysicsRagdoll IPhysicsRagdoll subobj voff==0x700) -> vcall[+0x2A8](false)
     if (!IsLiveGameControlActor(target) || !g_fnCtrlPhysicsBind || !g_fnGetPhysicsRagdoll) return false;
     void* pb = g_fnCtrlPhysicsBind(reinterpret_cast<uint8_t*>(target) + 0x18);
+    if (!HasConcreteEngineRtti(pb, 0x10, ".?AVCPhysicsBind@@", 0x0u, g_vtblCPhysicsBind)) return false;
     void* fnRagCfg = nullptr;
     if (!ReadValidEngineOrGameVfn(pb, 0x10, 0xD8, fnRagCfg)) return false;
     using FnGetRagCfg = void* (__fastcall*)(void*);
     void* ragCfg = reinterpret_cast<FnGetRagCfg>(fnRagCfg)(pb);
     if (!IsReadablePtr(ragCfg, 0x30)) return false;
     void* rag = g_fnGetPhysicsRagdoll(ragCfg);
+    if (!HasConcreteEngineRtti(rag, 0xD8, ".?AVCODEPhysicsRagdoll@@", 0x700u, g_vtblPhysicsRagdoll)) return false;
     void* fnRagAct = nullptr;
     if (!ReadValidEngineOrGameVfn(rag, 0xD8, 0x2A8, fnRagAct)) return false;
     using FnRagActive = bool (__fastcall*)(void*, bool);
@@ -782,11 +853,12 @@ void* GetActorPhysicsWalk(void* actor) {
         return nullptr;
     }
     void* pb = g_fnCtrlPhysicsBind(ctrl);
+    if (!HasConcreteEngineRtti(pb, 0x10, ".?AVCPhysicsBind@@", 0x0u, g_vtblCPhysicsBind)) return nullptr;
     void* fnGetWalk = nullptr;
     if (!ReadValidEngineOrGameVfn(pb, 0x10, 0xB0, fnGetWalk)) return nullptr;
     using FnGetWalk = void* (__fastcall*)(void*);
     void* pw = reinterpret_cast<FnGetWalk>(fnGetWalk)(pb);
-    return (IsReadablePtr(pw, 0x3E0) && IsInEngineOrGameImage(*reinterpret_cast<const void* const*>(pw)))
+    return HasConcreteEngineRtti(pw, 0x3E0, ".?AVCODEPhysicsWalkFly@@", 0x700u, g_vtblPhysicsWalkFly)
         ? pw
         : nullptr;
 }
@@ -1236,6 +1308,42 @@ void* GetSpatialMgr() {
     return IsValidPtr(sm) ? sm : nullptr;
 }
 
+// Zero-UAF authoritative lookup against AIManager's registered CAI* vectors
+// (gamedll AIManager::RegisterAI 0x1B30C0 / UnregisterAI 0x1B3670: +0x178 master, +0x1A8/+0x190 active).
+// Never dereferences actorId's memory unless AIManager confirms it is still currently registered!
+void* ResolveLiveRegisteredHumanAi(uintptr_t actorId, uintptr_t expectedHealthMod) {
+    if (actorId < 0x10000ULL || actorId >= 0x00007FFFFFFFFFFFULL) return nullptr;
+    void* aiMgr = GetSpatialMgr();
+    if (!IsReadablePtr(aiMgr, 0x1C0)) return nullptr;
+
+    auto inAiVec = [&](size_t dataOff, size_t cntOff) -> bool {
+        const uint32_t cnt = *reinterpret_cast<const uint32_t*>(
+            reinterpret_cast<const uint8_t*>(aiMgr) + cntOff);
+        if (cnt == 0 || cnt > 4096) return false;
+        const uintptr_t* arr = *reinterpret_cast<const uintptr_t* const*>(
+            reinterpret_cast<const uint8_t*>(aiMgr) + dataOff);
+        if (!IsReadablePtr(arr, static_cast<size_t>(cnt) * sizeof(uintptr_t))) return false;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (arr[i] == actorId) return true;
+        }
+        return false;
+    };
+
+    if (!inAiVec(0x178, 0x180) && !inAiVec(0x1A8, 0x1B0) && !inAiVec(0x190, 0x198)) {
+        return nullptr;
+    }
+
+    void* e = reinterpret_cast<void*>(actorId);
+    if (!IsReadablePtr(e, 0x15E0) || !IsLiveGameControlActor(e)) return nullptr;
+    if (*reinterpret_cast<const uint8_t*>(actorId + 0xBF9) == 0) return nullptr;
+
+    const uintptr_t hm = *reinterpret_cast<const uintptr_t*>(actorId + 0xCE8);
+    if (!IsReadablePtr(reinterpret_cast<const void*>(hm), 0x80)) return nullptr;
+    if (*reinterpret_cast<const uintptr_t*>(hm + 0x40) != actorId) return nullptr;
+    if (expectedHealthMod != 0 && hm != expectedHealthMod) return nullptr;
+    return e;
+}
+
 void FreeTtlVec(TtlPtrVec& v) {
     if (!v.data || !g_gameBase) return;
     auto fnFree = *reinterpret_cast<void(__cdecl**)(void*)>(g_gameBase + RVA_GAME_IAT_FREE);
@@ -1496,6 +1604,7 @@ uintptr_t SafeReadHealthModPtr(void* enemy) {
 
 struct YamatoHitAttribRecord {
     double                              lastYamatoHitSec = 0.0;
+    uintptr_t                           healthMod        = 0;
     YamatoProgression::EnemyOrbCategory category         = YamatoProgression::EnemyOrbCategory::BiterLow;
     int32_t                             baseRedOrbs      = 25;
     int32_t                             basePurpleOrbs   = 0;
@@ -1540,6 +1649,7 @@ void CopyTruncStr(char* dst, size_t cap, const char* src, uint32_t len = 0) {
 YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, double nowSec) {
     YamatoHitAttribRecord rec{};
     rec.lastYamatoHitSec = nowSec;
+    rec.healthMod        = SafeReadHealthModPtr(enemy);
     rec.cachedMaxHp      = maxHP;
     rec.hudType          = SafeReadEAIHudType(enemy);
     rec.logicRva         = SafeReadAIModuleVtblRva(enemy, 0x0D58);
@@ -1818,8 +1928,8 @@ void UpdateYamatoKillAttributionWindow(double nowSec) {
             it = g_yamatoAttrib.erase(it);
             continue;
         }
-        void* ePtr = reinterpret_cast<void*>(ek);
-        if (!IsLiveGameControlActor(ePtr) || !IsReadablePtr(ePtr, 0xD68)) {
+        void* ePtr = ResolveLiveRegisteredHumanAi(ek, it->second.healthMod);
+        if (!ePtr || !IsReadablePtr(ePtr, 0xD68)) {
             it = g_yamatoAttrib.erase(it);
             continue;
         }
@@ -1932,7 +2042,10 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                            bool triggerRagdoll, float ragdollForce, float ragdollUpLift,
                            const Vec3& impulseOrigin, float dtRewardRunes) {
     if (!g_fnApplyShockwave || !IsValidPtr(wmc) || !IsValidPtr(player) || !IsValidPtr(enemy)) return;
-    if (IsEnemyDead(enemy)) return;
+    const uintptr_t enemyId = reinterpret_cast<uintptr_t>(enemy);
+    enemy = ResolveLiveRegisteredHumanAi(enemyId);
+    if (!enemy || enemy == player || IsEnemyDead(enemy)) return;
+    const uintptr_t enemyHm = SafeReadHealthModPtr(enemy);
 
     void* weaponDesc = GetEquippedWeapon(player);
     if (!IsValidPtr(weaponDesc)) return;
@@ -1981,12 +2094,16 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                 g_fnApplyShockwave(wmc, enemy, weaponDesc, 0.0f, &impulseOrigin);
             }
 
-            // Pass 2: DamageType_Cut (1) with real damage & dismemberment (0 extra force if already ragdolled)
-            bool inRag = IsTargetRagdollActive(enemy);
-            g_hitCtx.pass      = 2;
-            g_hitCtx.forceVal  = inRag ? 0.0f : ragdollForce;
-            g_hitCtx.upLiftVal = 0.0f;
-            g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            // Re-validate against AIManager in case Pass 1 synchronously destroyed the enemy!
+            enemy = ResolveLiveRegisteredHumanAi(enemyId, enemyHm);
+            if (enemy) {
+                // Pass 2: DamageType_Cut (1) with real damage & dismemberment (0 extra force if already ragdolled)
+                bool inRag = IsTargetRagdollActive(enemy);
+                g_hitCtx.pass      = 2;
+                g_hitCtx.forceVal  = inRag ? 0.0f : ragdollForce;
+                g_hitCtx.upLiftVal = 0.0f;
+                g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            }
         } else {
             // Pure stagger / pin cut without blasting enemy out of JJC sphere!
             g_hitCtx.pass      = 2;
@@ -1997,12 +2114,14 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
         g_hitCtx.pass = 0;
     }
 
-    // Immediate sync kill fallback (idempotent if Hook_TakeDamage already awarded)
+    // Immediate sync kill fallback (idempotent if Hook_TakeDamage already awarded; zero dangling deref if destroyed)
     if (!wasDeadBefore) {
+        void* liveAfter = ResolveLiveRegisteredHumanAi(enemyId, enemyHm);
         float hpAfter = 1.0f, maxHpAfter = maxHp;
-        bool deadNow = IsEnemyDead(enemy) || (ReadEnemyHealth(enemy, hpAfter, maxHpAfter) && hpAfter <= 0.01f);
+        bool deadNow = (liveAfter == nullptr) || IsEnemyDead(liveAfter) ||
+                       (ReadEnemyHealth(liveAfter, hpAfter, maxHpAfter) && hpAfter <= 0.01f);
         if (deadNow) {
-            TryAwardYamatoKill(reinterpret_cast<uintptr_t>(enemy), nowSec, "sync_cut", true);
+            TryAwardYamatoKill(enemyId, nowSec, "sync_cut", true);
         }
     }
 
@@ -2013,24 +2132,28 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
 // Enemy Crowd Control (Heavy Rain Pinning & Void Slash Time-Slow + Gather)
 // =========================================================================
 struct PinnedEnemyState {
-    void*  enemy        = nullptr;
-    double pinUntilSec  = 0.0;
-    bool   animFrozen   = false;
-    bool   hasPinnedPos = false;
-    Vec3   pinnedPos    = {};
-    bool   pullActive   = false;
-    Vec3   pullTarget   = {};
-    double pullUntilSec = 0.0;
+    void*     enemy        = nullptr;
+    uintptr_t healthMod    = 0;
+    double    pinUntilSec  = 0.0;
+    bool      animFrozen   = false;
+    bool      hasPinnedPos = false;
+    Vec3      pinnedPos    = {};
+    bool      pullActive   = false;
+    Vec3      pullTarget   = {};
+    double    pullUntilSec = 0.0;
 };
 
 std::unordered_map<uintptr_t, PinnedEnemyState> g_pinnedEnemies;
 
 void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, const Vec3& pullDest) {
-    if (!IsReadablePtr(enemy, 0x360) || IsEnemyDead(enemy)) return;
     uintptr_t key = reinterpret_cast<uintptr_t>(enemy);
+    enemy = ResolveLiveRegisteredHumanAi(key);
+    if (!enemy || IsEnemyDead(enemy)) return;
+    const uintptr_t hm = SafeReadHealthModPtr(enemy);
     bool wasFrozen = (g_pinnedEnemies.find(key) != g_pinnedEnemies.end()) && g_pinnedEnemies[key].animFrozen;
     auto& st = g_pinnedEnemies[key];
-    st.enemy = enemy;
+    st.enemy     = enemy;
+    st.healthMod = hm;
     if (pinDuration > 0.0f) {
         st.pinUntilSec = std::max(st.pinUntilSec, nowSec + double(pinDuration));
         if (!pull && !st.hasPinnedPos) {
@@ -2059,17 +2182,28 @@ void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, co
 }
 
 void UpdatePinnedEnemies(double nowSec, float dt) {
+    (void)dt;
     for (auto it = g_pinnedEnemies.begin(); it != g_pinnedEnemies.end();) {
         PinnedEnemyState& st = it->second;
-        const bool liveActor = IsLiveGameControlActor(st.enemy);
-        bool deadOrInvalid = !liveActor || IsEnemyDead(st.enemy) || IsTargetRagdollActive(st.enemy);
+        void* liveEnemy = ResolveLiveRegisteredHumanAi(it->first, st.healthMod);
+        if (!liveEnemy) {
+            // Evicted/destroyed by AIManager: drop entry immediately WITHOUT dereferencing freed heap pointer!
+            if (st.animFrozen) {
+                LogMsg("Pin RELEASED: e=%p reason=unregistered_evicted (no_deref)",
+                       reinterpret_cast<void*>(it->first));
+            }
+            it = g_pinnedEnemies.erase(it);
+            continue;
+        }
+        st.enemy = liveEnemy;
+        bool deadOrInvalid = IsEnemyDead(liveEnemy) || IsTargetRagdollActive(liveEnemy);
         bool expired = (nowSec >= st.pinUntilSec) && (nowSec >= st.pullUntilSec);
 
         if (deadOrInvalid || expired) {
-            if (st.animFrozen && liveActor && g_fnSetDontApplyAnim) {
-                g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(st.enemy) + 0x18, false);
+            if (st.animFrozen && g_fnSetDontApplyAnim) {
+                g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, false);
                 LogMsg("Pin RELEASED: e=%p reason=%s (SetDontApplyAnim=0)",
-                       st.enemy, deadOrInvalid ? "dead_or_ragdoll" : "expired");
+                       liveEnemy, deadOrInvalid ? "dead_or_ragdoll" : "expired");
             }
             it = g_pinnedEnemies.erase(it);
             continue;
@@ -2078,21 +2212,21 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
         // Pull toward gather point during Void Slash
         if (st.pullActive && nowSec < st.pullUntilSec) {
             Vec3 cur{};
-            if (GetActorPos(st.enemy, cur)) {
+            if (GetActorPos(liveEnemy, cur)) {
                 Vec3 diff = VSub(st.pullTarget, cur);
                 diff.y = 0.0f;
                 float dist = VLen(diff);
                 if (dist > 0.35f) {
                     Vec3 vel = VMul(VNorm(diff), std::min(16.0f, dist * 7.5f));
-                    ApplyActorImpulse(st.enemy, vel);
+                    ApplyActorImpulse(liveEnemy, vel);
                 }
             }
         } else if (nowSec < st.pinUntilSec) {
             // Re-assert anim freeze & zero horizontal velocity during Heavy Rain / Void Slash stasis!
             if (st.animFrozen && g_fnSetDontApplyAnim) {
-                g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(st.enemy) + 0x18, true);
+                g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, true);
             }
-            void* pw = GetActorPhysicsWalk(st.enemy);
+            void* pw = GetActorPhysicsWalk(liveEnemy);
             if (IsReadablePtr(pw, 0x3A8)) {
                 auto* desired = reinterpret_cast<Vec3*>(reinterpret_cast<uint8_t*>(pw) + 0x370);
                 auto* impulse = reinterpret_cast<Vec3*>(reinterpret_cast<uint8_t*>(pw) + 0x394);
@@ -2102,8 +2236,8 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
             }
             if (st.hasPinnedPos && g_fnCtrlSetWorldPos) {
                 Vec3 cur{};
-                if (GetActorPos(st.enemy, cur) && std::hypot(cur.x - st.pinnedPos.x, cur.z - st.pinnedPos.z) > 0.04f) {
-                    g_fnCtrlSetWorldPos(reinterpret_cast<uint8_t*>(st.enemy) + 0x18, &st.pinnedPos);
+                if (GetActorPos(liveEnemy, cur) && std::hypot(cur.x - st.pinnedPos.x, cur.z - st.pinnedPos.z) > 0.04f) {
+                    g_fnCtrlSetWorldPos(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, &st.pinnedPos);
                 }
             }
         }
@@ -2113,19 +2247,35 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
 
 void ClearAllPinnedEnemies() {
     for (auto& kv : g_pinnedEnemies) {
-        if (kv.second.animFrozen && IsLiveGameControlActor(kv.second.enemy) && g_fnSetDontApplyAnim) {
-            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(kv.second.enemy) + 0x18, false);
+        void* liveEnemy = ResolveLiveRegisteredHumanAi(kv.first, kv.second.healthMod);
+        if (kv.second.animFrozen && liveEnemy && g_fnSetDontApplyAnim) {
+            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, false);
         }
     }
     g_pinnedEnemies.clear();
 }
 
 // =========================================================================
-// Judgement Cut End (JCE, v0.4.0) — 6-Phase Spatial Freeze & Shatter System
+// Judgement Cut End (JCE, v0.4.0+) — 6-Phase Spatial Freeze & Micro-Batch Shatter
 // =========================================================================
-constexpr int kTagJceCharge = 801;
-constexpr int kTagJceVoice  = 802;
-constexpr int kTagJceStorm  = 803;
+constexpr int    kTagJceCharge            = 801;
+constexpr int    kTagJceVoice             = 802;
+constexpr int    kTagJceStorm             = 803;
+constexpr size_t kJceShatterBatchPerFrame = 6; // Micro-batch live ragdoll+cut wave (~50ms for 21+ enemies)
+
+struct JceCapturedEntry {
+    uintptr_t actorId   = 0;
+    uintptr_t healthMod = 0;
+    float     distSq    = 0.0f;
+    uint8_t   origVip   = 0;
+    bool      vipLocked = false;
+    bool      shattered = false;
+};
+
+struct JcePinnedRef {
+    uintptr_t actorId   = 0;
+    uintptr_t healthMod = 0;
+};
 
 struct JceController {
     JcePhase phase             = JcePhase::Idle;
@@ -2139,14 +2289,18 @@ struct JceController {
     int      stormHitsDone     = 0;
     bool     landingPlayed     = false;
     bool     silenceTriggered  = false;
+    bool     shatterStarted    = false;
     bool     shatterExecuted   = false;
+    size_t   shatterCursor     = 0;
+    int      shatterTargetsHit = 0;
+    int      shatterBatchesRun = 0;
     bool     prevHoldKeyDown   = false;
     float    pressHoldSec      = 0.0f;  // Anti-tap hold accumulator before entering ChargeDomain
     bool     requireRelease    = false; // Must release Z once after cancel/completion before next trigger
     float    flashAlpha        = 0.0f;
     float    clickFlash        = 0.0f;
-    std::vector<void*> capturedEnemies;
-    std::vector<void*> chargeShieldPinned;
+    std::vector<JceCapturedEntry> capturedEnemies;
+    std::vector<JcePinnedRef>     chargeShieldPinned;
 } g_jce;
 
 inline bool IsJceActionLocked() {
@@ -2162,12 +2316,12 @@ inline bool IsJcePlayerInvulnerable() {
 }
 
 inline bool IsJcePlayerMoveLocked() {
-    // Lock horizontal movement & jumping from official ChargeDomain start until Phase 5 shatter execution settles (+60ms)
+    // Lock horizontal movement & jumping from official ChargeDomain start until Phase 5 shatter execution starts (+60ms)
     return g_jce.phase == JcePhase::ChargeDomain ||
            g_jce.phase == JcePhase::BurstVoid ||
            g_jce.phase == JcePhase::SlashStorm ||
            g_jce.phase == JcePhase::FreezeSheath ||
-           (g_jce.phase == JcePhase::ShatterFin && !g_jce.shatterExecuted);
+           (g_jce.phase == JcePhase::ShatterFin && !g_jce.shatterStarted);
 }
 
 // Safe, stateless per-frame movement anchor for player during JCE (zero input hooks, zero animation/FSM flag mutation):
@@ -2243,24 +2397,72 @@ static void JceEnforcePlayerMoveLock(void* player) {
     }
 }
 
-void ResetJceStateForLevelChange() {
+static void JceReleaseCapturedEntryVip(JceCapturedEntry& ent, bool forceClearIfDead) {
+    if (!ent.vipLocked) return;
+    ent.vipLocked = false;
+    void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+    if (!e || !IsReadablePtr(e, 0x15E0)) return;
+    uint8_t restoreVal = ent.origVip;
+    if (forceClearIfDead && IsEnemyDead(e)) {
+        restoreVal = 0;
+    }
+    *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(e) + 0x15DD) = restoreVal;
+}
+
+static void JceUnfreezeEnemyById(uintptr_t actorId, uintptr_t expectedHm = 0) {
+    void* liveEnemy = ResolveLiveRegisteredHumanAi(actorId, expectedHm);
+    auto it = g_pinnedEnemies.find(actorId);
+    if (it != g_pinnedEnemies.end()) {
+        if (it->second.animFrozen && liveEnemy && g_fnSetDontApplyAnim) {
+            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, false);
+        }
+        g_pinnedEnemies.erase(it);
+    } else if (liveEnemy && g_fnSetDontApplyAnim) {
+        g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, false);
+    }
+}
+
+static void JceClearCapturedEnemies(bool restoreLiveActors) {
+    if (restoreLiveActors) {
+        for (JceCapturedEntry& ent : g_jce.capturedEnemies) {
+            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+            JceReleaseCapturedEntryVip(ent, true);
+        }
+    }
+    g_jce.capturedEnemies.clear();
+}
+
+static void JceReleaseChargeShieldPins(bool restoreLiveActors = true) {
+    if (restoreLiveActors) {
+        for (const JcePinnedRef& ref : g_jce.chargeShieldPinned) {
+            JceUnfreezeEnemyById(ref.actorId, ref.healthMod);
+        }
+    }
+    g_jce.chargeShieldPinned.clear();
+}
+
+void ResetJceStateForLevelChange(bool restoreLiveActors = false) {
     g_audio.StopByTag(kTagJceCharge);
     g_audio.StopByTag(kTagJceVoice);
     g_audio.StopByTag(kTagJceStorm);
-    g_jce.phase            = JcePhase::Idle;
-    g_jce.hasMoveAnchor    = false;
-    g_jce.lockedPlayer     = nullptr;
-    g_jce.stormHitsDone    = 0;
-    g_jce.landingPlayed    = false;
-    g_jce.silenceTriggered = false;
-    g_jce.shatterExecuted  = false;
-    g_jce.prevHoldKeyDown  = false;
-    g_jce.pressHoldSec     = 0.0f;
-    g_jce.requireRelease   = false;
-    g_jce.flashAlpha       = 0.0f;
-    g_jce.clickFlash       = 0.0f;
-    g_jce.capturedEnemies.clear();
-    g_jce.chargeShieldPinned.clear();
+    JceClearCapturedEnemies(restoreLiveActors);
+    JceReleaseChargeShieldPins(restoreLiveActors);
+    g_jce.phase             = JcePhase::Idle;
+    g_jce.hasMoveAnchor     = false;
+    g_jce.lockedPlayer      = nullptr;
+    g_jce.stormHitsDone     = 0;
+    g_jce.landingPlayed     = false;
+    g_jce.silenceTriggered  = false;
+    g_jce.shatterStarted    = false;
+    g_jce.shatterExecuted   = false;
+    g_jce.shatterCursor     = 0;
+    g_jce.shatterTargetsHit = 0;
+    g_jce.shatterBatchesRun = 0;
+    g_jce.prevHoldKeyDown   = false;
+    g_jce.pressHoldSec      = 0.0f;
+    g_jce.requireRelease    = false;
+    g_jce.flashAlpha        = 0.0f;
+    g_jce.clickFlash        = 0.0f;
 }
 
 static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDurSec) {
@@ -2274,8 +2476,9 @@ static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDu
 
     if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 2048) {
         for (uint32_t i = 0; i < hits.count; ++i) {
-            void* e = hits.data[i];
-            if (!IsLiveGameControlActor(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
+            const uintptr_t eid = reinterpret_cast<uintptr_t>(hits.data[i]);
+            void* e = ResolveLiveRegisteredHumanAi(eid);
+            if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
                 continue;
             }
             Vec3 ep{};
@@ -2283,40 +2486,35 @@ static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDu
             float dx = ep.x - g_jce.originWorld.x;
             float dy = ep.y - g_jce.originWorld.y;
             float dz = ep.z - g_jce.originWorld.z;
-            if ((dx * dx + dz * dz) > (r * r) || std::fabs(dy) > 8.0f) continue;
+            float distSq = dx * dx + dz * dz;
+            if (distSq > (r * r) || std::fabs(dy) > 8.0f) continue;
 
+            const uintptr_t hm = SafeReadHealthModPtr(e);
             bool already = false;
-            for (void* prev : g_jce.capturedEnemies) {
-                if (prev == e) { already = true; break; }
+            for (JceCapturedEntry& prev : g_jce.capturedEnemies) {
+                if (prev.actorId == eid && prev.healthMod == hm) {
+                    prev.distSq = distSq;
+                    already = true;
+                    break;
+                }
             }
             if (!already) {
-                g_jce.capturedEnemies.push_back(e);
+                // Layer 2: lock native HumanAI::m_IsVIP (+0x15DD = 1) during JCE domain so AIManager's
+                // 28-AI pool cap & relevance decay cannot evict frozen targets mid-sheath!
+                uint8_t origVip = 0;
+                bool vipApplied = false;
+                if (IsReadablePtr(e, 0x15E0)) {
+                    auto* vipByte = reinterpret_cast<uint8_t*>(e) + 0x15DD;
+                    origVip = *vipByte;
+                    *vipByte = 1;
+                    vipApplied = true;
+                }
+                g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false});
             }
             ApplyPinOrPull(e, nowSec, pinDurSec, false, {});
         }
     }
     FreeTtlVec(hits);
-}
-
-static void JceUnfreezeEnemy(void* e) {
-    if (!IsLiveGameControlActor(e)) return;
-    uintptr_t key = reinterpret_cast<uintptr_t>(e);
-    auto it = g_pinnedEnemies.find(key);
-    if (it != g_pinnedEnemies.end()) {
-        if (it->second.animFrozen && g_fnSetDontApplyAnim) {
-            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
-        }
-        g_pinnedEnemies.erase(it);
-    } else if (g_fnSetDontApplyAnim) {
-        g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
-    }
-}
-
-static void JceReleaseChargeShieldPins() {
-    for (void* e : g_jce.chargeShieldPinned) {
-        JceUnfreezeEnemy(e);
-    }
-    g_jce.chargeShieldPinned.clear();
 }
 
 // Initial shockwave push on entering ChargeDomain: shoves close-range zombies out of grab/interrupt range
@@ -2331,8 +2529,8 @@ static void JceChargeKnockbackPulse(void* player) {
 
     if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 1024) {
         for (uint32_t i = 0; i < hits.count; ++i) {
-            void* e = hits.data[i];
-            if (!IsLiveGameControlActor(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
+            void* e = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(hits.data[i]));
+            if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
                 continue;
             }
             Vec3 ep{};
@@ -2360,8 +2558,9 @@ static void JceChargeProximityGuard(void* player, double nowSec) {
 
     if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 1024) {
         for (uint32_t i = 0; i < hits.count; ++i) {
-            void* e = hits.data[i];
-            if (!IsLiveGameControlActor(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
+            const uintptr_t eid = reinterpret_cast<uintptr_t>(hits.data[i]);
+            void* e = ResolveLiveRegisteredHumanAi(eid);
+            if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
                 continue;
             }
             Vec3 ep{};
@@ -2371,12 +2570,13 @@ static void JceChargeProximityGuard(void* player, double nowSec) {
             float dz = ep.z - g_jce.originWorld.z;
             if ((dx * dx + dz * dz) > (kGuardR * kGuardR) || std::fabs(dy) > 3.0f) continue;
 
+            const uintptr_t hm = SafeReadHealthModPtr(e);
             bool already = false;
-            for (void* prev : g_jce.chargeShieldPinned) {
-                if (prev == e) { already = true; break; }
+            for (const JcePinnedRef& prev : g_jce.chargeShieldPinned) {
+                if (prev.actorId == eid && prev.healthMod == hm) { already = true; break; }
             }
             if (!already) {
-                g_jce.chargeShieldPinned.push_back(e);
+                g_jce.chargeShieldPinned.push_back({eid, hm});
             }
             // Brief 0.30s stasis barrier prevents zombie Grab QTE & melee interruption without permanently freezing
             ApplyPinOrPull(e, nowSec, 0.30f, false, {});
@@ -2393,8 +2593,9 @@ static void JceApplyStormTick1HpLock(void* wmc, void* player, double nowSec) {
     int   nHits   = std::max(1, g_cfg.jceStormHits);
     float stepDmg = std::max(1.0f, bodyDmg * (g_cfg.jceStormTotalDmgMul / static_cast<float>(nHits)));
 
-    for (void* e : g_jce.capturedEnemies) {
-        if (!IsLiveGameControlActor(e) || IsEnemyDead(e)) continue;
+    for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
+        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+        if (!e || IsEnemyDead(e)) continue;
         float curHp = 0.0f, maxHp = 0.0f;
         if (!ReadEnemyHealth(e, curHp, maxHp)) continue;
         if (curHp <= 2.0f) {
@@ -2408,21 +2609,43 @@ static void JceApplyStormTick1HpLock(void* wmc, void* player, double nowSec) {
     }
 }
 
-static void JceExecutePhase5Shatter(void* wmc, void* player) {
-    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
-    int executed = 0;
-    for (void* e : g_jce.capturedEnemies) {
-        if (!IsLiveGameControlActor(e)) continue;
-        JceUnfreezeEnemy(e);
-        if (IsEnemyDead(e)) continue;
-        ApplyCustomCutToEnemy(wmc, player, e, g_cfg.jceFinisherDmgMul, false, 0.0f,
-                              true, g_cfg.jceFinisherForce, 115.0f, g_jce.originWorld, 0.0f);
-        ++executed;
+// Layer 3: Micro-batched inner-to-outer shatter wave (at most kJceShatterBatchPerFrame live ragdoll+cut
+// executions per frame, re-validating AIManager live registration right before EVERY single enemy so
+// Bomber/GasTank chain explosions or mid-batch evictions can never cause UAF or ODE bone-pool spikes).
+static void JceExecutePhase5ShatterBatch(void* wmc, void* player, size_t maxLiveTargets) {
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) {
+        JceClearCapturedEnemies(true);
+        g_jce.shatterExecuted = true;
+        return;
     }
-    LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu origin=(%.1f,%.1f,%.1f) r=%.1fm finMul=%.1fx",
-           executed, g_jce.capturedEnemies.size(),
-           g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
-           g_cfg.jceAttackRadius, g_cfg.jceFinisherDmgMul);
+
+    size_t processedLive = 0;
+    while (g_jce.shatterCursor < g_jce.capturedEnemies.size() && processedLive < maxLiveTargets) {
+        JceCapturedEntry& ent = g_jce.capturedEnemies[g_jce.shatterCursor++];
+        if (ent.shattered) continue;
+        ent.shattered = true;
+
+        JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+        if (e && !IsEnemyDead(e)) {
+            ApplyCustomCutToEnemy(wmc, player, e, g_cfg.jceFinisherDmgMul, false, 0.0f,
+                                  true, g_cfg.jceFinisherForce, 115.0f, g_jce.originWorld, 0.0f);
+            ++g_jce.shatterTargetsHit;
+            ++processedLive;
+        }
+        JceReleaseCapturedEntryVip(ent, true);
+    }
+
+    if (processedLive > 0 || g_jce.shatterCursor >= g_jce.capturedEnemies.size()) {
+        ++g_jce.shatterBatchesRun;
+    }
+    if (g_jce.shatterCursor >= g_jce.capturedEnemies.size() && !g_jce.shatterExecuted) {
+        g_jce.shatterExecuted = true;
+        LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm finMul=%.1fx",
+               g_jce.shatterTargetsHit, g_jce.capturedEnemies.size(), g_jce.shatterBatchesRun,
+               g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
+               g_cfg.jceAttackRadius, g_cfg.jceFinisherDmgMul);
+    }
 }
 
 void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
@@ -2431,7 +2654,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
     g_jce.clickFlash = std::max(0.0f, g_jce.clickFlash - dt * 3.6f);
 
     if (!IsValidPtr(player)) {
-        if (g_jce.phase != JcePhase::Idle) ResetJceStateForLevelChange();
+        if (g_jce.phase != JcePhase::Idle) ResetJceStateForLevelChange(true);
         return;
     }
 
@@ -2444,7 +2667,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         if (!holdDown) {
             g_audio.StopByTag(kTagJceCharge);
             g_audio.StopByTag(kTagJceVoice);
-            JceReleaseChargeShieldPins();
+            JceReleaseChargeShieldPins(true);
             g_jce.phase         = JcePhase::Idle;
             g_jce.hasMoveAnchor = false;
             g_jce.lockedPlayer  = nullptr;
@@ -2473,21 +2696,25 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_state.dtFlashTimer   = 1.0f;
             g_audio.StopByTag(kTagJceCharge);
 
-            g_jce.phase            = JcePhase::BurstVoid;
-            g_jce.phaseStartSec    = nowSec;
-            g_jce.stormHitsDone    = 0;
-            g_jce.landingPlayed    = false;
-            g_jce.silenceTriggered = false;
-            g_jce.shatterExecuted  = false;
-            g_jce.flashAlpha       = 1.0f;
-            g_jce.capturedEnemies.clear();
+            JceClearCapturedEnemies(true);
             g_jce.chargeShieldPinned.clear();
+            g_jce.phase             = JcePhase::BurstVoid;
+            g_jce.phaseStartSec     = nowSec;
+            g_jce.stormHitsDone     = 0;
+            g_jce.landingPlayed     = false;
+            g_jce.silenceTriggered  = false;
+            g_jce.shatterStarted    = false;
+            g_jce.shatterExecuted   = false;
+            g_jce.shatterCursor     = 0;
+            g_jce.shatterTargetsHit = 0;
+            g_jce.shatterBatchesRun = 0;
+            g_jce.flashAlpha        = 1.0f;
 
             PlaySfx(g_sfx.jceBurstStart, 1.0f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDashVanish, 0.92f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDarkVoid,   0.95f, 1.0f, kTagJceStorm);
             JceCaptureAndFreezeInSphere(player, nowSec, 4.5f);
-            LogMsg("JCE Phase 2 BURST LOCKED: consumed 10 DT, captured=%zu origin=(%.1f,%.1f,%.1f)",
+            LogMsg("JCE Phase 2 BURST LOCKED: consumed 10 DT, captured=%zu (VIP-locked) origin=(%.1f,%.1f,%.1f)",
                    g_jce.capturedEnemies.size(), g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z);
         }
         return;
@@ -2519,20 +2746,25 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         Vec3 pPos{};
         if (!GetActorPos(player, pPos)) return;
 
-        g_jce.phase            = JcePhase::ChargeDomain;
-        g_jce.startSec         = nowSec;
-        g_jce.phaseStartSec    = nowSec;
-        g_jce.originWorld      = pPos;
-        g_jce.moveAnchorPos    = pPos;
-        g_jce.hasMoveAnchor    = true;
-        g_jce.lockedPlayer     = player;
-        g_jce.seed             = static_cast<uint32_t>(GetTickCount64() ^ 0xA53C9E17ULL);
-        g_jce.pressHoldSec     = 0.0f;
-        g_jce.requireRelease   = true;
-        g_jce.flashAlpha       = 0.85f;
-        g_jce.clickFlash       = 0.0f;
-        g_jce.capturedEnemies.clear();
-        g_jce.chargeShieldPinned.clear();
+        JceClearCapturedEnemies(true);
+        JceReleaseChargeShieldPins(true);
+        g_jce.phase             = JcePhase::ChargeDomain;
+        g_jce.startSec          = nowSec;
+        g_jce.phaseStartSec     = nowSec;
+        g_jce.originWorld       = pPos;
+        g_jce.moveAnchorPos     = pPos;
+        g_jce.hasMoveAnchor     = true;
+        g_jce.lockedPlayer      = player;
+        g_jce.seed              = static_cast<uint32_t>(GetTickCount64() ^ 0xA53C9E17ULL);
+        g_jce.pressHoldSec      = 0.0f;
+        g_jce.requireRelease    = true;
+        g_jce.shatterStarted    = false;
+        g_jce.shatterExecuted   = false;
+        g_jce.shatterCursor     = 0;
+        g_jce.shatterTargetsHit = 0;
+        g_jce.shatterBatchesRun = 0;
+        g_jce.flashAlpha        = 0.85f;
+        g_jce.clickFlash        = 0.0f;
 
         // Anchor player movement immediately and repel nearby zombies upon starting voice/charge!
         JceEnforcePlayerMoveLock(player);
@@ -2589,31 +2821,46 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_audio.StopByTag(kTagJceCharge);
         }
         if (el >= kDurP4) {
-            g_jce.phase           = JcePhase::ShatterFin;
-            g_jce.phaseStartSec   = nowSec;
-            g_jce.shatterExecuted = false;
-            g_jce.clickFlash      = 1.0f;
+            g_jce.phase             = JcePhase::ShatterFin;
+            g_jce.phaseStartSec     = nowSec;
+            g_jce.shatterStarted    = false;
+            g_jce.shatterExecuted   = false;
+            g_jce.shatterCursor     = 0;
+            g_jce.shatterTargetsHit = 0;
+            g_jce.shatterBatchesRun = 0;
+            g_jce.clickFlash        = 1.0f;
             g_state.jcClickFlashAlpha = 1.0f;
             PlaySfx(g_sfx.jceSheathClick, 1.0f);
         }
     } else if (g_jce.phase == JcePhase::ShatterFin) {
-        if (!g_jce.shatterExecuted && el >= 0.060) {
-            g_jce.shatterExecuted = true;
-            g_jce.hasMoveAnchor   = false; // Release player movement lock immediately upon shatter attack settlement!
-            g_jce.lockedPlayer    = nullptr;
-            g_jce.flashAlpha      = 0.92f;
+        if (!g_jce.shatterStarted && el >= 0.060) {
+            g_jce.shatterStarted    = true;
+            g_jce.shatterCursor     = 0;
+            g_jce.shatterTargetsHit = 0;
+            g_jce.shatterBatchesRun = 0;
+            g_jce.hasMoveAnchor     = false; // Release player movement lock immediately upon shatter onset!
+            g_jce.lockedPlayer      = nullptr;
+            g_jce.flashAlpha        = 0.92f;
             PlaySfx(g_sfx.jceGlassCrack, 0.95f);
             PlaySfx(g_sfx.jceShatterFin, 1.0f);
-            JceExecutePhase5Shatter(wmc, player);
+            // Sort inner-to-outer so the micro-batch wave shatters radially from Vergil's position
+            std::sort(g_jce.capturedEnemies.begin(), g_jce.capturedEnemies.end(),
+                      [](const JceCapturedEntry& a, const JceCapturedEntry& b) {
+                          return a.distSq < b.distSq;
+                      });
         }
-        if (el >= kDurP5) {
+        if (g_jce.shatterStarted && !g_jce.shatterExecuted) {
+            const size_t budget = (el >= kDurP5) ? static_cast<size_t>(-1) : kJceShatterBatchPerFrame;
+            JceExecutePhase5ShatterBatch(wmc, player, budget);
+        }
+        if (el >= kDurP5 && g_jce.shatterExecuted) {
             g_jce.phase         = JcePhase::Recover;
             g_jce.phaseStartSec = nowSec;
         }
     } else if (g_jce.phase == JcePhase::Recover) {
         if (el >= kDurP6) {
             g_jce.phase = JcePhase::Idle;
-            g_jce.capturedEnemies.clear();
+            JceClearCapturedEnemies(true);
         }
     }
 }
@@ -2650,36 +2897,63 @@ JceRenderState BuildJceRenderState(double nowSec) {
 // Hard Lock-On & DMC5 ui1008 Enemy_HP_Target_V2 Tracker
 // =========================================================================
 struct LockOnTracker {
-    void*  target            = nullptr;
-    void*  recentTarget      = nullptr;
-    double recentTargetSec   = 0.0;
-    double lockedAtSec       = 0.0;
-    double lastLosOkSec      = 0.0;
-    float  lastRatio         = 1.0f;
-    float  displayRatio      = 1.0f;
-    float  trailRatio        = 1.0f;
-    double lastDamagedSec    = 0.0;
-    double whiteFlashUntil   = 0.0;
-    bool   shiftHeld         = false;
-    bool   prevSwitchKeyDown = false;
-    bool   inputGateActive   = false;
-    bool   pendingCycle      = false;
-    double prevPostCamSec    = 0.0;
-    bool   wasRingActive     = false;
-    bool   hasFadeOut        = false;
-    bool   fadeOutFromDeath  = false;
-    double fadeOutStartSec   = 0.0;
-    Vec3   lastChestPos      = {0.0f, 0.0f, 0.0f};
-    float  fadeOutHpRatio    = 1.0f;
+    void*     target            = nullptr;
+    uintptr_t targetHm          = 0;
+    void*     recentTarget      = nullptr;
+    uintptr_t recentTargetHm    = 0;
+    double    recentTargetSec   = 0.0;
+    double    lockedAtSec       = 0.0;
+    double    lastLosOkSec      = 0.0;
+    float     lastRatio         = 1.0f;
+    float     displayRatio      = 1.0f;
+    float     trailRatio        = 1.0f;
+    double    lastDamagedSec    = 0.0;
+    double    whiteFlashUntil   = 0.0;
+    bool      shiftHeld         = false;
+    bool      prevSwitchKeyDown = false;
+    bool      inputGateActive   = false;
+    bool      pendingCycle      = false;
+    double    prevPostCamSec    = 0.0;
+    bool      wasRingActive     = false;
+    bool      hasFadeOut        = false;
+    bool      fadeOutFromDeath  = false;
+    double    fadeOutStartSec   = 0.0;
+    Vec3      lastChestPos      = {0.0f, 0.0f, 0.0f};
+    float     fadeOutHpRatio    = 1.0f;
 } g_lock;
 
-void* GetActiveOrRecentLockTarget(double nowSec) {
-    if (g_lock.shiftHeld && IsLiveGameControlActor(g_lock.target) && !IsEnemyDead(g_lock.target)) {
-        return g_lock.target;
+inline void* ResolveLiveLockTarget() {
+    if (!g_lock.target) return nullptr;
+    void* live = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(g_lock.target), g_lock.targetHm);
+    if (!live) {
+        g_lock.target   = nullptr;
+        g_lock.targetHm = 0;
     }
-    if ((nowSec - g_lock.recentTargetSec) <= 0.14 &&
-        IsLiveGameControlActor(g_lock.recentTarget) && !IsEnemyDead(g_lock.recentTarget)) {
-        return g_lock.recentTarget;
+    return live;
+}
+
+inline void* ResolveLiveRecentLockTarget() {
+    if (!g_lock.recentTarget) return nullptr;
+    void* live = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(g_lock.recentTarget), g_lock.recentTargetHm);
+    if (!live) {
+        g_lock.recentTarget   = nullptr;
+        g_lock.recentTargetHm = 0;
+    }
+    return live;
+}
+
+void* GetActiveOrRecentLockTarget(double nowSec) {
+    if (g_lock.shiftHeld) {
+        void* liveTgt = ResolveLiveLockTarget();
+        if (liveTgt && !IsEnemyDead(liveTgt)) {
+            return liveTgt;
+        }
+    }
+    if ((nowSec - g_lock.recentTargetSec) <= 0.14) {
+        void* liveRec = ResolveLiveRecentLockTarget();
+        if (liveRec && !IsEnemyDead(liveRec)) {
+            return liveRec;
+        }
     }
     return nullptr;
 }
@@ -2687,23 +2961,29 @@ void* GetActiveOrRecentLockTarget(double nowSec) {
 void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& camFwd, double nowSec, bool forceCycle) {
     if (!IsValidPtr(player)) {
         g_lock.target          = nullptr;
+        g_lock.targetHm        = 0;
         g_lock.recentTarget    = nullptr;
+        g_lock.recentTargetHm  = 0;
         g_lock.recentTargetSec = 0.0;
         return;
     }
     if (!g_lock.shiftHeld) {
-        if (IsLiveGameControlActor(g_lock.target) && !IsEnemyDead(g_lock.target)) {
-            g_lock.recentTarget    = g_lock.target;
+        void* liveTgt = ResolveLiveLockTarget();
+        if (liveTgt && !IsEnemyDead(liveTgt)) {
+            g_lock.recentTarget    = liveTgt;
+            g_lock.recentTargetHm  = g_lock.targetHm;
             g_lock.recentTargetSec = nowSec;
         }
-        g_lock.target = nullptr;
+        g_lock.target   = nullptr;
+        g_lock.targetHm = 0;
         return;
     }
 
     // Validate existing target first unless cycling
-    if (!forceCycle && IsValidPtr(g_lock.target) && !IsEnemyDead(g_lock.target)) {
+    void* curLiveTarget = ResolveLiveLockTarget();
+    if (!forceCycle && curLiveTarget && !IsEnemyDead(curLiveTarget)) {
         Vec3 head{};
-        if (GetEnemyHeadPos(g_lock.target, head)) {
+        if (GetEnemyHeadPos(curLiveTarget, head)) {
             Vec3 toE = VSub(head, camPos);
             float dist = VLen(toE);
             if (dist <= g_cfg.lockOnBreakRange) {
@@ -2712,13 +2992,15 @@ void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& c
                     g_lock.lastLosOkSec = nowSec;
                 }
                 if (nowSec - g_lock.lastLosOkSec <= 1.05) {
-                    g_lock.recentTarget    = g_lock.target;
+                    g_lock.recentTarget    = curLiveTarget;
+                    g_lock.recentTargetHm  = g_lock.targetHm;
                     g_lock.recentTargetSec = nowSec;
                     return; // Still valid!
                 }
             }
         }
-        g_lock.target = nullptr;
+        g_lock.target   = nullptr;
+        g_lock.targetHm = 0;
     }
 
     void* sm = GetSpatialMgr();
@@ -2741,8 +3023,8 @@ void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& c
 
     if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 2048) {
         for (uint32_t i = 0; i < hits.count; ++i) {
-            void* e = hits.data[i];
-            if (!IsValidPtr(e) || e == player || IsEnemyDead(e)) continue;
+            void* e = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(hits.data[i]));
+            if (!e || e == player || IsEnemyDead(e)) continue;
             if (!IsHostileToPlayer(player, e)) continue;
             float chp = 0, mhp = 0;
             if (!ReadEnemyHealth(e, chp, mhp) || chp <= 0.0f) continue;
@@ -2768,16 +3050,17 @@ void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& c
     FreeTtlVec(hits);
 
     if (cands.empty()) {
-        g_lock.target = nullptr;
+        g_lock.target   = nullptr;
+        g_lock.targetHm = 0;
         return;
     }
 
     void* chosen = nullptr;
-    if (forceCycle && IsValidPtr(g_lock.target) && cands.size() > 1) {
+    if (forceCycle && curLiveTarget && cands.size() > 1) {
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.angleX < b.angleX; });
         size_t curIdx = cands.size();
         for (size_t i = 0; i < cands.size(); ++i) {
-            if (cands[i].enemy == g_lock.target) { curIdx = i; break; }
+            if (cands[i].enemy == curLiveTarget) { curIdx = i; break; }
         }
         chosen = cands[(curIdx + 1) % cands.size()].enemy;
     } else {
@@ -2785,8 +3068,10 @@ void AcquireOrValidateLockTarget(void* player, const Vec3& camPos, const Vec3& c
         chosen = cands[0].enemy;
     }
 
-    if (chosen != g_lock.target) {
-        g_lock.target = chosen;
+    const uintptr_t chosenHm = SafeReadHealthModPtr(chosen);
+    if (chosen != g_lock.target || chosenHm != g_lock.targetHm) {
+        g_lock.target      = chosen;
+        g_lock.targetHm    = chosenHm;
         g_lock.lockedAtSec = nowSec;
         g_lock.lastLosOkSec = nowSec;
         float c = 1.0f, m = 1.0f;
@@ -2839,18 +3124,20 @@ void UpdateLockOnHudState(double nowSec, float dt, LockOnHudSnapshot& outHud) {
         }
     };
 
-    if (!g_lock.shiftHeld || !IsValidPtr(g_lock.target)) {
+    void* liveTarget = g_lock.shiftHeld ? ResolveLiveLockTarget() : nullptr;
+    if (!g_lock.shiftHeld || !liveTarget) {
         emitFadeOut(false);
         return;
     }
-    if (IsEnemyDead(g_lock.target)) {
-        g_lock.target = nullptr;
+    if (IsEnemyDead(liveTarget)) {
+        g_lock.target   = nullptr;
+        g_lock.targetHm = 0;
         emitFadeOut(true);
         return;
     }
 
     float curHP = 0.0f, maxHP = 0.0f;
-    if (!ReadEnemyHealth(g_lock.target, curHP, maxHP) || maxHP <= 0.0f) {
+    if (!ReadEnemyHealth(liveTarget, curHP, maxHP) || maxHP <= 0.0f) {
         emitFadeOut(false);
         return;
     }
@@ -2886,11 +3173,11 @@ void UpdateLockOnHudState(double nowSec, float dt, LockOnHudSnapshot& outHud) {
     }
 
     Vec3 head{}, foot{};
-    if (!GetEnemyHeadPos(g_lock.target, head)) {
+    if (!GetEnemyHeadPos(liveTarget, head)) {
         emitFadeOut(false);
         return;
     }
-    if (!GetActorPos(g_lock.target, foot)) foot = {head.x, head.y - 1.6f, head.z};
+    if (!GetActorPos(liveTarget, foot)) foot = {head.x, head.y - 1.6f, head.z};
 
     // Project onto torso/chest center of mass just like DMC5 EnemyGaugeGUI (ui1008)!
     Vec3 chest = {head.x * 0.65f + foot.x * 0.35f, head.y - 0.42f, head.z * 0.65f + foot.z * 0.35f};
@@ -3009,10 +3296,12 @@ struct YamatoSm {
     Vec3       rapidDashDir          = {0.0f, 0.0f, 1.0f};
     Vec3       rapidDashStartPos          = {0.0f, 0.0f, 0.0f};
     Vec3       rapidDashPrevPos           = {0.0f, 0.0f, 0.0f};
-    float      rapidDashTargetDist        = 24.48f;
+    float      rapidDashTargetDist        = 15.0f;
     float      rapidDashStuckSec          = 0.0f;
+    int        rapidDashAirFrames         = 0;
     int        rapidWakeStage             = 0;
     double     rapidSlashCooldownUntilSec = 0.0;
+    double     lastOnGroundSec            = -10.0;
 
     // 1P coaxial scabbard drive timestamps
     double     meleeSwingStartedAtSec = -10.0;
@@ -3138,9 +3427,10 @@ bool CanAccumulateCharge(double nowSec) {
 }
 
 Vec3 ResolveJudgementCutCenter(void* player, const Vec3& camPos, const Vec3& camFwd) {
-    if (g_lock.shiftHeld && IsValidPtr(g_lock.target) && !IsEnemyDead(g_lock.target)) {
+    void* liveLockTgt = g_lock.shiftHeld ? ResolveLiveLockTarget() : nullptr;
+    if (liveLockTgt && !IsEnemyDead(liveLockTgt)) {
         Vec3 head{}, foot{};
-        if (GetEnemyHeadPos(g_lock.target, head) && GetActorPos(g_lock.target, foot)) {
+        if (GetEnemyHeadPos(liveLockTgt, head) && GetActorPos(liveLockTgt, foot)) {
             return {foot.x, foot.y * 0.45f + head.y * 0.55f, foot.z};
         }
     }
@@ -3470,6 +3760,57 @@ void ExecuteArcSlashDamage(void* wmc, void* player, float range, float cosHalfCo
     FreeTtlVec(hits);
 }
 
+// Slope-aware true wall/barrier check for Rapid Slash:
+// - Near waist ray (+0.78m, 0.85m): atan(0.78/0.85) = 42.5 deg -> clears all walkable hills, stairs & curbs <= 42 deg
+//   while stopping cleanly on cars, concrete barriers, fences & railings.
+// - Full wall ray (+1.40m, 0.95..1.45m): stops ahead of full-height walls/pillars at high dash speed without clipping.
+bool IsRapidDashPathClear(void* player, const Vec3& pPos, const Vec3& dir, float fullWallProbeLen) {
+    const float nearLen = std::min(0.85f, fullWallProbeLen);
+    Vec3 waist = {pPos.x, pPos.y + 0.78f, pPos.z};
+    if (!HasLineOfSight(player, waist, VAdd(waist, VMul(dir, nearLen)))) {
+        return false;
+    }
+    Vec3 chest = {pPos.x, pPos.y + 1.40f, pPos.z};
+    if (!HasLineOfSight(player, chest, VAdd(chest, VMul(dir, fullWallProbeLen)))) {
+        return false;
+    }
+    return true;
+}
+
+// Nudges live hostile enemies directly blocking the narrow center corridor when player speed drops mid-dash,
+// keeping them well inside Rapid Slash's 3.8m arc & 2.4m delayed wakes while preventing capsule dead-stops.
+void PartBlockingEnemiesInRapidDash(void* player, const Vec3& pPos, const Vec3& dashDir) {
+    void* sm = GetSpatialMgr();
+    if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
+    Vec3 rightDir = VNorm({dashDir.z, 0.0f, -dashDir.x}, {1.0f, 0.0f, 0.0f});
+    Vec3 probeCenter = VAdd(pPos, VMul(dashDir, 1.05f));
+    float sph[4] = {probeCenter.x, pPos.y + 0.8f, probeCenter.z, 1.95f * 1.95f};
+    TtlPtrVec hits{};
+    g_fnSpatialSphere(sm, 0, sph, &hits);
+    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 512) {
+        for (uint32_t i = 0; i < hits.count; ++i) {
+            void* e = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(hits.data[i]));
+            if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) continue;
+            Vec3 ep{};
+            if (!GetActorPos(e, ep)) continue;
+            if (std::fabs(ep.y - pPos.y) > 1.6f) continue;
+            float rx = ep.x - pPos.x;
+            float rz = ep.z - pPos.z;
+            float fwdDist  = rx * dashDir.x + rz * dashDir.z;
+            float sideDist = rx * rightDir.x + rz * rightDir.z;
+            if (fwdDist >= -0.25f && fwdDist <= 1.85f && std::fabs(sideDist) <= 0.90f) {
+                float sideSign = (sideDist >= 0.0f) ? 1.0f : -1.0f;
+                ApplyActorImpulse(e, {
+                    rightDir.x * sideSign * 10.5f + dashDir.x * 3.0f,
+                    0.8f,
+                    rightDir.z * sideSign * 10.5f + dashDir.z * 3.0f
+                });
+            }
+        }
+    }
+    FreeTtlVec(hits);
+}
+
 void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
                     bool shiftDown, bool fromBuffer, double prevElapsedMs) {
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
@@ -3507,12 +3848,14 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     flatFwd.y = 0.0f;
 
     bool onGround = IsPlayerOnGround(player);
+    const bool recentJump = (nowSec - g_ymt.spacePressedAtSec) < 0.25;
+    const bool onGroundCoyote = onGround || (!recentJump && (nowSec - g_ymt.lastOnGroundSec) <= 0.10);
 
-    // 1. Ground Rapid Slash (Shift + W + LMB on ground ONLY, gated by cooldown):
-    //    ~24.5m closed-loop horizontal dash (2x v0.4.2) + velocity-scaled dual-height stop-on-wall raycast +
-    //    path-dropped delayed multi-hit wakes + 1.0s post-dash cooldown; falls back to IaiSlash while on CD.
+    // 1. Ground Rapid Slash (Shift + W + LMB on ground or <=100ms uneven-terrain coyote window, gated by cooldown):
+    //    15.0m default closed-loop all-terrain terrain-hugging surge + slope-aware wall detection +
+    //    natural ledge carry-off + path-dropped delayed multi-hit wakes + 1.0s post-dash cooldown.
     const bool rapidReady = (nowSec >= g_ymt.rapidSlashCooldownUntilSec);
-    if (onGround && shiftDown && wDown && rapidReady) {
+    if (onGroundCoyote && shiftDown && wDown && rapidReady) {
         const MoveSpec& sp = GetMoveSpec(YamatoMove::RapidSlash);
         g_ymt.move         = YamatoMove::RapidSlash;
         g_ymt.moveStartSec = nowSec;
@@ -3520,43 +3863,42 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
         TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
         PlaySfx(g_sfx.rapidSlash, 1.0f);
 
-        constexpr double kMaxRapidDashSec = 0.62;
-        float targetDist = std::min(32.0f, std::max(8.0f, g_cfg.rapidSlashDashDist * 1.80f));
+        constexpr double kMaxRapidDashSec = 0.58;
+        float targetDist = std::min(32.0f, std::max(6.0f, g_cfg.rapidSlashDashDist));
         g_ymt.rapidDashDir          = flatFwd;
         g_ymt.rapidDashTargetDist   = targetDist;
         g_ymt.rapidDashStartedAtSec = nowSec;
         g_ymt.rapidDashUntilSec     = nowSec + kMaxRapidDashSec;
         g_ymt.rapidDashStuckSec     = 0.0f;
+        g_ymt.rapidDashAirFrames    = 0;
         g_ymt.rapidWakeStage        = 0;
         g_ymt.rapidSlashCooldownUntilSec = (g_cfg.rapidSlashCooldownSec > 0.0f)
             ? (nowSec + kMaxRapidDashSec + double(g_cfg.rapidSlashCooldownSec))
             : 0.0;
 
-        LogMsg("YamatoAttack: move=%s step=0 onGnd=1 buffered=%d elapsed=%.1fms",
-               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
+        LogMsg("YamatoAttack: move=%s step=0 onGnd=%d coyote=%d buffered=%d elapsed=%.1fms",
+               sp.name, onGround ? 1 : 0, onGroundCoyote ? 1 : 0, fromBuffer ? 1 : 0, prevElapsedMs);
         Vec3 pPos{};
         if (GetActorPos(player, pPos)) {
             g_ymt.rapidDashStartPos = pPos;
             g_ymt.rapidDashPrevPos  = pPos;
-            Vec3 knee  = {pPos.x, pPos.y + 0.45f, pPos.z};
-            Vec3 chest = {pPos.x, pPos.y + 1.10f, pPos.z};
-            if (HasLineOfSight(player, knee, VAdd(knee, VMul(flatFwd, 1.45f))) &&
-                HasLineOfSight(player, chest, VAdd(chest, VMul(flatFwd, 1.45f)))) {
-                ApplyActorImpulse(player, VMul(flatFwd, 44.0f));
+            if (IsRapidDashPathClear(player, pPos, flatFwd, 1.10f)) {
+                ApplyActorImpulse(player, VMul(flatFwd, 40.0f));
             } else {
                 g_ymt.rapidDashUntilSec = 0.0;
                 if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                     g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
                 }
             }
-            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1 targetDist=%.1fm cd=%.2fs pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
-                   targetDist, g_cfg.rapidSlashCooldownSec, pPos.x, pPos.y, pPos.z, flatFwd.x, flatFwd.z);
+            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=%d targetDist=%.1fm cd=%.2fs pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
+                   onGround ? 1 : 0, targetDist, g_cfg.rapidSlashCooldownSec,
+                   pPos.x, pPos.y, pPos.z, flatFwd.x, flatFwd.z);
         } else {
             g_ymt.rapidDashUntilSec = 0.0;
             if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                 g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
             }
-            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1 cd=%.2fs)", g_cfg.rapidSlashCooldownSec);
+            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=%d cd=%.2fs)", onGround ? 1 : 0, g_cfg.rapidSlashCooldownSec);
         }
 
         g_ymt.hit1Pending        = true;
@@ -3763,7 +4105,9 @@ struct ActiveMirageBlade {
     Vec3       localOffset   = {};
     float      stuckSpineT   = 0.68f;
     void*      targetEnemy   = nullptr;
+    uintptr_t  targetEnemyHm = 0;
     void*      stuckEnemy    = nullptr;
+    uintptr_t  stuckEnemyHm  = 0;
     double     spawnSec      = 0.0;
     double     launchAtSec   = 0.0;
     double     expireAtSec   = 0.0;
@@ -3778,12 +4122,13 @@ struct ActiveMirageBlade {
 };
 
 struct HeavyRainEmitter {
-    bool   active       = false;
-    Vec3   centerGround = {};
-    void*  primaryEnemy = nullptr;
-    int    spawned      = 0;
-    int    totalToSpawn = 17;
-    double nextSpawnSec = 0.0;
+    bool      active         = false;
+    Vec3      centerGround   = {};
+    void*     primaryEnemy   = nullptr;
+    uintptr_t primaryEnemyHm = 0;
+    int       spawned        = 0;
+    int       totalToSpawn   = 17;
+    double    nextSpawnSec   = 0.0;
 };
 
 struct MirageCtrl {
@@ -3822,10 +4167,11 @@ void SpawnSingleMirageBlade(void* player, double nowSec) {
     b.state       = BladeState::Condensing;
     b.pos         = spawnPos;
     b.prevPos     = spawnPos;
-    b.dir         = VNorm(VSub(aimPt, spawnPos), camFwd);
-    b.up          = {0.0f, 1.0f, 0.0f};
-    b.targetEnemy = tgt;
-    b.spawnSec    = nowSec;
+    b.dir           = VNorm(VSub(aimPt, spawnPos), camFwd);
+    b.up            = {0.0f, 1.0f, 0.0f};
+    b.targetEnemy   = tgt;
+    b.targetEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
+    b.spawnSec      = nowSec;
     b.launchAtSec = nowSec + 0.050; // 50ms crisp condense then fire!
     b.expireAtSec = nowSec + 1.80;
     b.speed       = g_cfg.mirageProjectileSpeed;
@@ -3929,10 +4275,11 @@ void CastBlisteringBlades(void* player, double nowSec) {
         b.localOffset = off;
         b.pos         = VAdd(camPos, off);
         b.prevPos     = b.pos;
-        b.dir         = VNorm(VSub(aimPt, b.pos), camFwd);
-        b.up          = {0.0f, 1.0f, 0.0f};
-        b.targetEnemy = tgt;
-        b.spawnSec    = nowSec;
+        b.dir           = VNorm(VSub(aimPt, b.pos), camFwd);
+        b.up            = {0.0f, 1.0f, 0.0f};
+        b.targetEnemy   = tgt;
+        b.targetEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
+        b.spawnSec      = nowSec;
         b.launchAtSec = nowSec + 0.22 + double(i) * 0.050;
         b.expireAtSec = b.launchAtSec + 1.80;
         b.speed       = g_cfg.mirageProjectileSpeed * 1.12f;
@@ -3970,10 +4317,11 @@ void CastStormBlades(void* player, double nowSec) {
         Vec3 radial = {std::cos(ang) * g_cfg.stormRingRadius, 0.0f, std::sin(ang) * g_cfg.stormRingRadius};
         ActiveMirageBlade b{};
         b.state        = BladeState::Condensing;
-        b.isStormBlade = true;
-        b.orbitAngle   = ang;
-        b.targetEnemy  = tgt;
-        b.localOffset  = ringCenter; // fallback world anchor if unlocked
+        b.isStormBlade  = true;
+        b.orbitAngle    = ang;
+        b.targetEnemy   = tgt;
+        b.targetEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
+        b.localOffset   = ringCenter; // fallback world anchor if unlocked
         b.pos          = VAdd(ringCenter, radial);
         b.prevPos      = b.pos;
         b.dir          = VNorm(VMul(radial, -1.0f)); // pointing inward at zombie waist!
@@ -4010,10 +4358,11 @@ void CastHeavyRainBlades(void* player, double nowSec) {
         if (GetActorPos(tgt, ep)) groundPt = ep;
     }
 
-    g_mirage.rain.active       = true;
-    g_mirage.rain.centerGround = groundPt;
-    g_mirage.rain.primaryEnemy = tgt;
-    g_mirage.rain.spawned      = 0;
+    g_mirage.rain.active         = true;
+    g_mirage.rain.centerGround   = groundPt;
+    g_mirage.rain.primaryEnemy   = tgt;
+    g_mirage.rain.primaryEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
+    g_mirage.rain.spawned        = 0;
     g_mirage.rain.totalToSpawn = 17;
     g_mirage.rain.nextSpawnSec = nowSec + 0.24;
     PlaySfx(g_sfx.rainAppear, 1.0f);
@@ -4075,9 +4424,14 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
 
     // 1. Update Heavy Rain overhead spawner
     if (g_mirage.rain.active && nowSec >= g_mirage.rain.nextSpawnSec) {
-        if (IsValidPtr(g_mirage.rain.primaryEnemy) && !IsEnemyDead(g_mirage.rain.primaryEnemy)) {
+        void* liveRainEnemy = ResolveLiveRegisteredHumanAi(
+            reinterpret_cast<uintptr_t>(g_mirage.rain.primaryEnemy), g_mirage.rain.primaryEnemyHm);
+        if (!liveRainEnemy) {
+            g_mirage.rain.primaryEnemy   = nullptr;
+            g_mirage.rain.primaryEnemyHm = 0;
+        } else if (!IsEnemyDead(liveRainEnemy)) {
             Vec3 ep{};
-            if (GetActorPos(g_mirage.rain.primaryEnemy, ep)) g_mirage.rain.centerGround = ep;
+            if (GetActorPos(liveRainEnemy, ep)) g_mirage.rain.centerGround = ep;
         }
         if (g_mirage.rain.spawned == 0) {
             PlaySfx(g_sfx.rainVolley, 1.0f);
@@ -4148,16 +4502,19 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
         }
 
         if (b.state == BladeState::StuckEnemy) {
-            // Immediately vanish if zombie dies (IsDead())! Otherwise follow zombie chest/torso!
-            if (!IsValidPtr(b.stuckEnemy) || IsEnemyDead(b.stuckEnemy)) {
+            // Immediately vanish if zombie dies or AIManager evicts it! Otherwise follow zombie chest/torso!
+            void* liveStuck = ResolveLiveRegisteredHumanAi(
+                reinterpret_cast<uintptr_t>(b.stuckEnemy), b.stuckEnemyHm);
+            if (!liveStuck || IsEnemyDead(liveStuck)) {
                 LogMsg("Mirage vanished: state=StuckEnemy (enemyDead=1) e=%p pos=(%.1f,%.1f,%.1f)",
                        b.stuckEnemy, b.pos.x, b.pos.y, b.pos.z);
                 g_mirage.blades.erase(g_mirage.blades.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
+            b.stuckEnemy = liveStuck;
             Vec3 ep{}, eh{};
-            if (GetActorPos(b.stuckEnemy, ep)) {
-                if (!GetEnemyHeadPos(b.stuckEnemy, eh)) eh = {ep.x, ep.y + 1.65f, ep.z};
+            if (GetActorPos(liveStuck, ep)) {
+                if (!GetEnemyHeadPos(liveStuck, eh)) eh = {ep.x, ep.y + 1.65f, ep.z};
                 Vec3 spinePt = {
                     ep.x + (eh.x - ep.x) * b.stuckSpineT,
                     ep.y + (eh.y - ep.y) * b.stuckSpineT,
@@ -4202,11 +4559,13 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         float spiralDmg = YamatoProgression::GetCurrentMirageBaseDamage() * b.dmgMul;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, spiralDmg,
                                               false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
-                        ReadEnemyHealth(e, hpAfter, hpMax);
+                        void* liveAfter = ResolveLiveRegisteredHumanAi(ek);
+                        if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         PlaySfx(g_sfx.miragePierce, 0.75f, RandRange(0.95f, 1.06f));
                         b.hitsLeft -= 1;
                         LogMsg("Spiral hit ENEMY: e=%p dmg=%.1f hp=%.0f->%.0f dead=%d hitsLeft=%d",
-                               e, spiralDmg, hpBefore, hpAfter, IsEnemyDead(e) ? 1 : 0, b.hitsLeft);
+                               e, spiralDmg, hpBefore, hpAfter,
+                               (!liveAfter || IsEnemyDead(liveAfter)) ? 1 : 0, b.hitsLeft);
                         if (b.hitsLeft <= 0) {
                             PlaySfx(g_sfx.spiralShatter, 0.85f);
                             LogMsg("Spiral blade SHATTERED (3/3 hits exhausted)");
@@ -4220,11 +4579,17 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
         }
 
         if (b.state == BladeState::Condensing) {
+            void* liveTgt = ResolveLiveRegisteredHumanAi(
+                reinterpret_cast<uintptr_t>(b.targetEnemy), b.targetEnemyHm);
+            if (!liveTgt) {
+                b.targetEnemy   = nullptr;
+                b.targetEnemyHm = 0;
+            }
             if (b.isStormBlade) {
                 Vec3 center = b.localOffset;
-                if (IsValidPtr(b.targetEnemy) && !IsEnemyDead(b.targetEnemy)) {
+                if (liveTgt && !IsEnemyDead(liveTgt)) {
                     Vec3 ep{};
-                    if (GetActorPos(b.targetEnemy, ep)) {
+                    if (GetActorPos(liveTgt, ep)) {
                         center = {ep.x, ep.y + 0.95f, ep.z};
                         b.localOffset = center;
                     }
@@ -4246,9 +4611,9 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                 if (VLen(b.localOffset) > 0.01f) {
                     b.pos = VAdd(camPos, b.localOffset);
                 }
-                if (IsValidPtr(b.targetEnemy) && !IsEnemyDead(b.targetEnemy)) {
+                if (liveTgt && !IsEnemyDead(liveTgt)) {
                     Vec3 head{};
-                    if (GetEnemyHeadPos(b.targetEnemy, head)) {
+                    if (GetEnemyHeadPos(liveTgt, head)) {
                         b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
                     }
                 }
@@ -4333,8 +4698,15 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                 }
             }
             FreeTtlVec(hits);
-            if (IsValidPtr(b.targetEnemy)) {
-                evalCand(b.targetEnemy);
+            if (b.targetEnemy) {
+                void* liveTgt = ResolveLiveRegisteredHumanAi(
+                    reinterpret_cast<uintptr_t>(b.targetEnemy), b.targetEnemyHm);
+                if (liveTgt) {
+                    evalCand(liveTgt);
+                } else {
+                    b.targetEnemy   = nullptr;
+                    b.targetEnemyHm = 0;
+                }
             }
 
             if (!segHits.empty()) {
@@ -4342,6 +4714,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                           [](const SegHitCand& a, const SegHitCand& c) { return a.t < c.t; });
                 for (const auto& cand : segHits) {
                     void* e = cand.enemy;
+                    const uintptr_t ek = reinterpret_cast<uintptr_t>(e);
+                    const uintptr_t eHm = SafeReadHealthModPtr(e);
                     const Vec3& ep = cand.ep;
                     float hpBefore = 0.0f, hpMax = 0.0f, hpAfter = 0.0f;
                     ReadEnemyHealth(e, hpBefore, hpMax);
@@ -4353,36 +4727,42 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         Vec3 vertOrig = {ep.x + flatFwd.x * 0.05f, ep.y - 2.50f, ep.z + flatFwd.z * 0.05f};
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
                                               true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage);
-                        ReadEnemyHealth(e, hpAfter, hpMax);
+                        void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
+                        if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         PlaySfx(g_sfx.miragePierce, 0.85f);
                         LogMsg("Mirage Storm hit ENEMY: e=%p dmg=%.1f hp=%.0f->%.0f dead=%d (Storm launch impulse force=%.1f upLift=3.5)",
-                               e, bladeDmg, hpBefore, hpAfter, IsEnemyDead(e) ? 1 : 0, g_cfg.stormLaunchForce);
+                               e, bladeDmg, hpBefore, hpAfter,
+                               (!liveAfter || IsEnemyDead(liveAfter)) ? 1 : 0, g_cfg.stormLaunchForce);
                         b.hitsLeft = 0; // Storm blades pierce through and dissipate!
                         hitEnemy = true;
                         break;
                     } else if (b.isRainBlade) {
                         // Heavy Rain: once per enemy per blade -> fixed damage (2.0x M) + 2.8s Pinning / Time-Freeze!
-                        uintptr_t ek = reinterpret_cast<uintptr_t>(e);
                         if (b.hitCooldowns.find(ek) != b.hitCooldowns.end()) continue;
                         b.hitCooldowns[ek] = nowSec;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
                                               false, 0.0f, 0.0f, b.pos, g_cfg.dtGainHitMirage);
-                        ApplyPinOrPull(e, nowSec, g_cfg.heavyRainPinSec, false, {});
-                        ReadEnemyHealth(e, hpAfter, hpMax);
+                        void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
+                        if (liveAfter) {
+                            ApplyPinOrPull(liveAfter, nowSec, g_cfg.heavyRainPinSec, false, {});
+                            ReadEnemyHealth(liveAfter, hpAfter, hpMax);
+                        }
                         bool animFroze = (g_pinnedEnemies.find(ek) != g_pinnedEnemies.end()) && g_pinnedEnemies[ek].animFrozen;
                         LogMsg("Mirage HeavyRain hit ENEMY: e=%p dmg=%.1f hp=%.0f->%.0f dead=%d pin=%.1fs (SetDontApplyAnim=%d)",
                                e, bladeDmg, hpBefore, hpAfter,
-                               IsEnemyDead(e) ? 1 : 0, g_cfg.heavyRainPinSec, animFroze ? 1 : 0);
+                               (!liveAfter || IsEnemyDead(liveAfter)) ? 1 : 0, g_cfg.heavyRainPinSec, animFroze ? 1 : 0);
                         // Rain blade continues straight into ground and sticks for 2.0s!
                     } else {
                         // Single (1.0x M) / Blistering (4.0x M): fixed damage + stick visibly on chest until timeout or IsDead()!
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
                                               false, 18.0f, 0.0f, b.prevPos, g_cfg.dtGainHitMirage);
-                        ReadEnemyHealth(e, hpAfter, hpMax);
-                        bool deadNow = IsEnemyDead(e);
+                        void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
+                        if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
+                        bool deadNow = (!liveAfter || IsEnemyDead(liveAfter));
                         PlaySfx(g_sfx.miragePierce, 0.85f, RandRange(0.95f, 1.06f));
-                        b.state       = BladeState::StuckEnemy;
-                        b.stuckEnemy  = e;
+                        b.state        = BladeState::StuckEnemy;
+                        b.stuckEnemy   = liveAfter;
+                        b.stuckEnemyHm = liveAfter ? eHm : 0;
                         // Embed deeply along live foot->head spine axis so the blade physically pierces the torso
                         // (wp08_001 mesh spans Z=[-0.218, +0.867] with guard at Z=0).
                         const Vec3& eh = cand.eh;
@@ -4779,7 +5159,9 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     g_ymt.hit1Pending                = false;
     g_ymt.rapidMidCutPending         = false;
     g_ymt.rapidDashUntilSec          = 0.0;
+    g_ymt.rapidDashAirFrames         = 0;
     g_ymt.rapidSlashCooldownUntilSec = 0.0;
+    g_ymt.lastOnGroundSec            = -10.0;
     g_ymt.meleeSwingStartedAtSec = -10.0;
     g_ymt.jcAnimFiredAtSec       = -10.0;
     CancelPendingNoto();
@@ -4807,7 +5189,9 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     g_ymt.activeSpheres.clear();
 
     g_lock.target          = nullptr;
+    g_lock.targetHm        = 0;
     g_lock.recentTarget    = nullptr;
+    g_lock.recentTargetHm  = 0;
     g_lock.recentTargetSec = 0.0;
     g_lock.shiftHeld       = false;
     g_lock.inputGateActive = false;
@@ -4825,6 +5209,7 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     g_mirage.rmbPressedWithBackToFwd = false;
     g_mirage.rain.active             = false;
     g_mirage.rain.primaryEnemy       = nullptr;
+    g_mirage.rain.primaryEnemyHm     = 0;
     g_mirage.rain.spawned            = 0;
     g_mirage.blades.clear();
 
@@ -5013,6 +5398,9 @@ void TickCombatFrame() {
 
         // 2. Landing Reset & Space Jump_Startup / Jump Cancel tracking (strictly vanilla gravity, zero air lift)
         bool onGndNow = IsPlayerOnGround(player);
+        if (onGndNow) {
+            g_ymt.lastOnGroundSec = nowSec;
+        }
         double sinceSpaceSec = nowSec - g_ymt.spacePressedAtSec;
         if (onGndNow && (!g_ymt.lmbHeld || sinceSpaceSec > 0.85)) {
             g_ymt.silentAirPreCharge = false;
@@ -5026,6 +5414,21 @@ void TickCombatFrame() {
                                         : ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
         if (spaceDown && !g_ymt.prevSpaceDown) {
             g_ymt.spacePressedAtSec = nowSec;
+            g_ymt.lastOnGroundSec   = -10.0;
+            if (g_ymt.rapidDashUntilSec > 0.0) {
+                Vec3 pPos{};
+                float traveled = 0.0f;
+                if (GetActorPos(player, pPos)) {
+                    Vec3 d = VSub(pPos, g_ymt.rapidDashStartPos);
+                    traveled = VDot({d.x, 0.0f, d.z}, g_ymt.rapidDashDir);
+                }
+                LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=jump onGnd=%d airFrames=%d",
+                       traveled, g_ymt.rapidDashTargetDist, onGndNow ? 1 : 0, g_ymt.rapidDashAirFrames);
+                g_ymt.rapidDashUntilSec = 0.0;
+                if (g_cfg.rapidSlashCooldownSec > 0.0f) {
+                    g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
+                }
+            }
             if (presetOverride && onGndNow) {
                 ApplyActorImpulse(player, {0.0f, 7.6f, 0.0f});
             }
@@ -5097,11 +5500,14 @@ void TickCombatFrame() {
         }
         g_lock.prevSwitchKeyDown = swDown;
         if (!shiftDown) {
-            if (IsLiveGameControlActor(g_lock.target) && !IsEnemyDead(g_lock.target)) {
-                g_lock.recentTarget    = g_lock.target;
+            void* liveTgt = ResolveLiveLockTarget();
+            if (liveTgt && !IsEnemyDead(liveTgt)) {
+                g_lock.recentTarget    = liveTgt;
+                g_lock.recentTargetHm  = g_lock.targetHm;
                 g_lock.recentTargetSec = nowSec;
             }
             g_lock.target       = nullptr;
+            g_lock.targetHm     = 0;
             g_lock.pendingCycle = false;
         }
 
@@ -5191,10 +5597,17 @@ void TickCombatFrame() {
             }
         }
 
-        // Sustain Ground Rapid Slash ~24.5m closed-loop horizontal surge cleanly while clear of obstacles
-        if (g_ymt.rapidDashUntilSec > 0.0 && nowSec < g_ymt.rapidDashUntilSec && IsPlayerOnGround(player)) {
+        // Sustain All-Terrain Rapid Slash closed-loop surge (default 15.0m):
+        // - Never aborts on 1-frame micro-airborne detachment over uneven roofs, curbs, or slopes!
+        // - Hugs downhill slopes/stairs when terrain is within 1.35m below feet (capped at safe non-lethal -7.5 m/s).
+        // - Carries full horizontal surge naturally off short rooftops/ledges while vanilla gravity pulls downward.
+        if (g_ymt.rapidDashUntilSec > 0.0 && nowSec < g_ymt.rapidDashUntilSec) {
             Vec3 pPos{};
             if (GetActorPos(player, pPos)) {
+                const bool dashOnGnd = IsPlayerOnGround(player);
+                if (!dashOnGnd) {
+                    ++g_ymt.rapidDashAirFrames;
+                }
                 Vec3 deltaFromStart = VSub(pPos, g_ymt.rapidDashStartPos);
                 float traveled = VDot({deltaFromStart.x, 0.0f, deltaFromStart.z}, g_ymt.rapidDashDir);
                 Vec3 deltaStep = VSub(pPos, g_ymt.rapidDashPrevPos);
@@ -5211,20 +5624,18 @@ void TickCombatFrame() {
                     ++g_ymt.rapidWakeStage;
                 }
 
-                float stopDist = std::max(1.0f, g_ymt.rapidDashTargetDist - 0.85f);
-                float probeLen = std::min(3.20f, std::max(1.45f, curSpeed * std::max(dt, 0.025f) + 0.65f));
-                Vec3 knee  = {pPos.x, pPos.y + 0.45f, pPos.z};
-                Vec3 chest = {pPos.x, pPos.y + 1.10f, pPos.z};
-                bool pathClear = HasLineOfSight(player, knee, VAdd(knee, VMul(g_ymt.rapidDashDir, probeLen))) &&
-                                 HasLineOfSight(player, chest, VAdd(chest, VMul(g_ymt.rapidDashDir, probeLen)));
+                float stopDist = std::max(1.0f, g_ymt.rapidDashTargetDist - 0.75f);
+                float wallProbeLen = std::min(1.45f, std::max(0.95f, curSpeed * std::max(dt, 0.018f) + 0.55f));
+                bool pathClear = IsRapidDashPathClear(player, pPos, g_ymt.rapidDashDir, wallProbeLen);
 
-                if ((nowSec - g_ymt.rapidDashStartedAtSec) > 0.045 && curSpeed < 3.0f) {
+                if ((nowSec - g_ymt.rapidDashStartedAtSec) > 0.070 && curSpeed < 3.0f) {
                     g_ymt.rapidDashStuckSec += dt;
                 } else {
                     g_ymt.rapidDashStuckSec = 0.0f;
                 }
 
-                if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.045f) {
+                if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.110f) {
+                    const char* endReason = (traveled >= stopDist) ? "dist" : (!pathClear ? "wall" : "stuck");
                     if (!pathClear && traveled >= 0.35f && g_ymt.rapidMidCutPending) {
                         g_ymt.rapidMidCutPending = false;
                         ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.30f);
@@ -5233,23 +5644,67 @@ void TickCombatFrame() {
                         g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.25f});
                         g_ymt.rapidWakeStage = 1;
                     }
+                    LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=%s onGnd=%d airFrames=%d",
+                           traveled, g_ymt.rapidDashTargetDist, endReason,
+                           dashOnGnd ? 1 : 0, g_ymt.rapidDashAirFrames);
                     g_ymt.rapidDashUntilSec = 0.0;
                     if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                         g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
                     }
                 } else {
                     float prog = std::max(0.0f, std::min(1.0f, traveled / std::max(1.0f, g_ymt.rapidDashTargetDist)));
-                    float desiredSpeed = (prog < 0.75f)
-                        ? (68.0f - 8.0f * (prog / 0.75f))
-                        : (60.0f - 32.0f * ((prog - 0.75f) / 0.25f));
+                    float desiredSpeed = (prog < 0.72f)
+                        ? (52.0f - 6.0f * (prog / 0.72f))
+                        : (46.0f - 24.0f * ((prog - 0.72f) / 0.28f));
+
+                    // If dynamic zombie capsules are slowing the dash despite clear static path, part blocking enemies sideways
+                    if (curSpeed < desiredSpeed * 0.55f) {
+                        PartBlockingEnemiesInRapidDash(player, pPos, g_ymt.rapidDashDir);
+                    }
+
+                    // Terrain-hugging vertical control:
+                    // - If ground/downhill slope/stairs exist within 1.35m below feet and capsule momentarily detached,
+                    //   clamp downward velocity to gentle non-lethal -7.5 m/s so player hugs bumps/slopes cleanly.
+                    // - If off a true rooftop/ledge (>1.35m drop), leave natural gravity untouched so player flies off cleanly.
+                    void* pw = GetActorPhysicsWalk(player);
+                    if (pw) {
+                        void* fnGetImp = nullptr;
+                        if (ReadValidEngineOrGameVfn(pw, 0x3E0, 0x420, fnGetImp)) {
+                            using FnGetVecMut = Vec3* (__fastcall*)(void*);
+                            Vec3* imp = reinterpret_cast<FnGetVecMut>(fnGetImp)(pw);
+                            if (IsReadablePtr(imp, sizeof(Vec3))) {
+                                if (imp->y > 1.5f) {
+                                    imp->y = 1.5f; // Prevent unintentional ramp ski-jump launch on small bumps
+                                }
+                                if (!dashOnGnd) {
+                                    const bool groundCloseBelow = !HasLineOfSight(
+                                        player,
+                                        {pPos.x, pPos.y + 0.50f, pPos.z},
+                                        {pPos.x, pPos.y - 1.35f, pPos.z});
+                                    if (groundCloseBelow && imp->y > -7.5f) {
+                                        imp->y = -7.5f;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     float deficit = std::max(0.0f, desiredSpeed - std::max(0.0f, curSpeed));
-                    float addVel = std::min(40.0f, deficit * 0.90f);
+                    float addVel = std::min(34.0f, deficit * 0.90f);
                     if (addVel > 0.05f) {
                         ApplyActorImpulse(player, VMul(g_ymt.rapidDashDir, addVel));
                     }
                 }
             }
         } else if (g_ymt.rapidDashUntilSec > 0.0) {
+            Vec3 pPos{};
+            float traveled = 0.0f;
+            if (GetActorPos(player, pPos)) {
+                Vec3 d = VSub(pPos, g_ymt.rapidDashStartPos);
+                traveled = VDot({d.x, 0.0f, d.z}, g_ymt.rapidDashDir);
+            }
+            LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=timeout onGnd=%d airFrames=%d",
+                   traveled, g_ymt.rapidDashTargetDist, IsPlayerOnGround(player) ? 1 : 0, g_ymt.rapidDashAirFrames);
             g_ymt.rapidDashUntilSec = 0.0;
             if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                 g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
@@ -5296,6 +5751,7 @@ void TickCombatFrame() {
         g_lock.pendingCycle             = false;
         g_lock.prevPostCamSec           = 0.0;
         g_lock.target                   = nullptr;
+        g_lock.targetHm                 = 0;
         g_lock.wasRingActive            = false;
         g_lock.hasFadeOut               = false;
         g_lock.fadeOutFromDeath         = false;
@@ -6303,6 +6759,15 @@ bool Install() {
         if (g_gameImageSize   == 0) g_gameImageSize   = 0x02800000ULL;
     }
 
+    // Resolve VCRUNTIME140!_purecall sentinel & clear cached concrete engine physics vtables
+    g_fnPurecall         = nullptr;
+    g_vtblCPhysicsBind   = nullptr;
+    g_vtblPhysicsRagdoll = nullptr;
+    g_vtblPhysicsWalkFly = nullptr;
+    if (HMODULE hVcr = GetModuleHandleW(L"VCRUNTIME140.dll")) {
+        g_fnPurecall = reinterpret_cast<void*>(GetProcAddress(hVcr, "_purecall"));
+    }
+
     // Resolve exported engine procedures
     g_fnGsGetLevel       = reinterpret_cast<FnGsGetLevel>(reinterpret_cast<void*>(GetProcAddress(hEng, "?GetLevel@IGSObject@@QEBAPEAVILevel@@XZ")));
     g_fnGetFXManager     = reinterpret_cast<FnLevelGetFXManager>(GetProcAddress(hEng, "?GetFXManager@IGSObject@@QEAAPEAVIFXManager@@XZ"));
@@ -6544,16 +7009,21 @@ void Uninstall() {
     g_lastTickLevel         = nullptr;
     g_ymt.lastWmc           = nullptr;
     g_lock.target           = nullptr;
+    g_lock.targetHm         = 0;
     g_lock.recentTarget     = nullptr;
+    g_lock.recentTargetHm   = 0;
     g_mirage.rain.active    = false;
-    g_mirage.rain.primaryEnemy = nullptr;
+    g_mirage.rain.primaryEnemy   = nullptr;
+    g_mirage.rain.primaryEnemyHm = 0;
     g_mirage.blades.clear();
     g_cachedWpnProbeModel   = nullptr;
     g_cachedFppModel        = nullptr;
     g_cachedFppHandElemId   = -1;
     g_cachedFppHandBoneName = "none";
     g_loggedFppProbe        = false;
-    ClearAllPinnedEnemies();
+    // Process exit / DLL unload: drop tracking containers directly without calling engine methods on torn-down objects
+    g_pinnedEnemies.clear();
+    ResetJceStateForLevelChange(false);
     AcquireSRWLockExclusive(&g_maxHpCacheLock);
     g_enemyTrueMaxHp.clear();
     ReleaseSRWLockExclusive(&g_maxHpCacheLock);

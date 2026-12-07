@@ -74,7 +74,7 @@ struct YamatoConfig {
     float comboA2DamageMul       = 1.05f;  // DEPRECATED (silent compat only)
     float comboA3DamageMul       = 1.65f;  // DEPRECATED (silent compat only)
     float rapidSlashDamageMul    = 1.00f;
-    float rapidSlashDashDist     = 13.6f;  // *1.80 => ~24.48m closed-loop horizontal surge (2x v0.4.2)
+    float rapidSlashDashDist     = 15.0f;  // Direct meters: 15.0m closed-loop all-terrain RapidSlash surge
     float rapidSlashCooldownSec  = 1.00f;  // Cooldown after RapidSlash dash ends before next RapidSlash
     float upperSlashDamageMul    = 1.30f;  // DEPRECATED (silent compat only)
     float voidSlashDamageMul     = 1.40f;  // DEPRECATED (silent compat only)
