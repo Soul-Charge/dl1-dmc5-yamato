@@ -57,8 +57,9 @@ struct YamatoConfig {
     float jjc3Radius             = 3.3f;
     float jjcFinisherForce       = 195.0f; // Ragdoll burst launch force on JJC #3 9th (final) hit
 
-    // Judgement Cut End (JCE, v0.4.0) — Hold V (auto-release @ 1.80s, requires full 10 DT runes)
-    int   jceHoldKeyVK           = 0x56;   // 'V' key
+    // Judgement Cut End (JCE, v0.4.0) — Hold Z (press filter 0.22s + 1.80s charge auto-release, requires full 10 DT runes)
+    int   jceHoldKeyVK           = 0x5A;   // 'Z' key
+    float jcePressDelaySec       = 0.22f;  // Anti-tap hold filter before starting ChargeDomain & voice/VFX
     float jceChargeSec           = 1.80f;  // Phase 1 hold duration before auto-locking into Phase 2..6
     float jceRequiredDtRunes     = 10.0f;  // Requires full 10-rune DT bar; consumes all 10 runes
     float jceAttackRadius        = 15.0f;  // Core spatial slash & freeze radius (meters)

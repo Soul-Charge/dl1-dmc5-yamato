@@ -2131,9 +2131,12 @@ struct JceController {
     bool     silenceTriggered  = false;
     bool     shatterExecuted   = false;
     bool     prevHoldKeyDown   = false;
+    float    pressHoldSec      = 0.0f;  // Anti-tap hold accumulator before entering ChargeDomain
+    bool     requireRelease    = false; // Must release Z once after cancel/completion before next trigger
     float    flashAlpha        = 0.0f;
     float    clickFlash        = 0.0f;
     std::vector<void*> capturedEnemies;
+    std::vector<void*> chargeShieldPinned;
 } g_jce;
 
 inline bool IsJceActionLocked() {
@@ -2144,7 +2147,8 @@ inline bool IsJceActionLocked() {
 }
 
 inline bool IsJcePlayerInvulnerable() {
-    return IsJceActionLocked();
+    // Super-armor & full damage immunity from the moment ChargeDomain officially begins ("You shall die") through Phase 5!
+    return g_jce.phase == JcePhase::ChargeDomain || IsJceActionLocked();
 }
 
 void ResetJceStateForLevelChange() {
@@ -2157,9 +2161,12 @@ void ResetJceStateForLevelChange() {
     g_jce.silenceTriggered = false;
     g_jce.shatterExecuted  = false;
     g_jce.prevHoldKeyDown  = false;
+    g_jce.pressHoldSec     = 0.0f;
+    g_jce.requireRelease   = false;
     g_jce.flashAlpha       = 0.0f;
     g_jce.clickFlash       = 0.0f;
     g_jce.capturedEnemies.clear();
+    g_jce.chargeShieldPinned.clear();
 }
 
 static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDurSec) {
@@ -2209,6 +2216,79 @@ static void JceUnfreezeEnemy(void* e) {
     } else if (g_fnSetDontApplyAnim) {
         g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
     }
+}
+
+static void JceReleaseChargeShieldPins() {
+    for (void* e : g_jce.chargeShieldPinned) {
+        JceUnfreezeEnemy(e);
+    }
+    g_jce.chargeShieldPinned.clear();
+}
+
+// Initial shockwave push on entering ChargeDomain: shoves close-range zombies out of grab/interrupt range
+static void JceChargeKnockbackPulse(void* player) {
+    void* sm = GetSpatialMgr();
+    if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
+
+    constexpr float kPushR = 4.2f;
+    float sph[4] = {g_jce.originWorld.x, g_jce.originWorld.y + 1.0f, g_jce.originWorld.z, kPushR * kPushR};
+    TtlPtrVec hits{};
+    g_fnSpatialSphere(sm, 0, sph, &hits);
+
+    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 1024) {
+        for (uint32_t i = 0; i < hits.count; ++i) {
+            void* e = hits.data[i];
+            if (!IsLiveGameControlActor(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
+                continue;
+            }
+            Vec3 ep{};
+            if (!GetActorPos(e, ep)) continue;
+            Vec3 diff = {ep.x - g_jce.originWorld.x, 0.0f, ep.z - g_jce.originWorld.z};
+            float distSq = diff.x * diff.x + diff.z * diff.z;
+            if (distSq > kPushR * kPushR || std::fabs(ep.y - g_jce.originWorld.y) > 3.5f) continue;
+
+            Vec3 dir = (distSq > 1e-4f) ? VNorm(diff) : Vec3{1.0f, 0.0f, 0.0f};
+            ApplyActorImpulse(e, {dir.x * 11.0f, 1.6f, dir.z * 11.0f});
+        }
+    }
+    FreeTtlVec(hits);
+}
+
+// Continuous close-range anti-grab/anti-interrupt aura while holding Z during ChargeDomain ("You shall die")
+static void JceChargeProximityGuard(void* player, double nowSec) {
+    void* sm = GetSpatialMgr();
+    if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
+
+    constexpr float kGuardR = 2.8f;
+    float sph[4] = {g_jce.originWorld.x, g_jce.originWorld.y + 1.0f, g_jce.originWorld.z, kGuardR * kGuardR};
+    TtlPtrVec hits{};
+    g_fnSpatialSphere(sm, 0, sph, &hits);
+
+    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 1024) {
+        for (uint32_t i = 0; i < hits.count; ++i) {
+            void* e = hits.data[i];
+            if (!IsLiveGameControlActor(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
+                continue;
+            }
+            Vec3 ep{};
+            if (!GetActorPos(e, ep)) continue;
+            float dx = ep.x - g_jce.originWorld.x;
+            float dy = ep.y - g_jce.originWorld.y;
+            float dz = ep.z - g_jce.originWorld.z;
+            if ((dx * dx + dz * dz) > (kGuardR * kGuardR) || std::fabs(dy) > 3.0f) continue;
+
+            bool already = false;
+            for (void* prev : g_jce.chargeShieldPinned) {
+                if (prev == e) { already = true; break; }
+            }
+            if (!already) {
+                g_jce.chargeShieldPinned.push_back(e);
+            }
+            // Brief 0.30s stasis barrier prevents zombie Grab QTE & melee interruption without permanently freezing
+            ApplyPinOrPull(e, nowSec, 0.30f, false, {});
+        }
+    }
+    FreeTtlVec(hits);
 }
 
 static void JceApplyStormTick1HpLock(void* wmc, void* player, double nowSec) {
@@ -2261,16 +2341,18 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         return;
     }
 
-    int vk = (g_cfg.jceHoldKeyVK > 0) ? g_cfg.jceHoldKeyVK : 0x56;
+    int vk = (g_cfg.jceHoldKeyVK > 0) ? g_cfg.jceHoldKeyVK : 0x5A;
     bool holdDown = appActive && !menuActive && holdingYamato && ((GetAsyncKeyState(vk) & 0x8000) != 0);
     g_jce.prevHoldKeyDown = holdDown;
 
-    // Abort Phase 1 charge cleanly if player unequipped, opened menu, or released V early
+    // Abort Phase 1 charge cleanly if player unequipped, opened menu, or released Z early
     if (g_jce.phase == JcePhase::ChargeDomain) {
         if (!holdDown) {
             g_audio.StopByTag(kTagJceCharge);
             g_audio.StopByTag(kTagJceVoice);
-            g_jce.phase = JcePhase::Idle;
+            JceReleaseChargeShieldPins();
+            g_jce.phase        = JcePhase::Idle;
+            g_jce.pressHoldSec = 0.0f;
             LogMsg("JCE ChargeDomain canceled early (el=%.2fs < %.2fs)",
                    nowSec - g_jce.phaseStartSec, g_cfg.jceChargeSec);
             return;
@@ -2280,6 +2362,10 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.originWorld = pPos;
         }
         double el = nowSec - g_jce.phaseStartSec;
+        // Let the initial 0.18s knockback wave shove close zombies outward before activating the 2.8m stasis barrier
+        if (el >= 0.18) {
+            JceChargeProximityGuard(player, nowSec);
+        }
         if (el >= static_cast<double>(g_cfg.jceChargeSec)) {
             // Auto-release into locked Phase 2..6 cinematic! Consume full 10 DT runes.
             g_state.dtCurrentRunes = 0.0f;
@@ -2294,6 +2380,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.shatterExecuted  = false;
             g_jce.flashAlpha       = 1.0f;
             g_jce.capturedEnemies.clear();
+            g_jce.chargeShieldPinned.clear();
 
             PlaySfx(g_sfx.jceBurstStart, 1.0f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDashVanish, 0.92f, 1.0f, kTagJceStorm);
@@ -2305,32 +2392,52 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         return;
     }
 
-    // Idle -> Phase 1 start on V hold press
+    // Idle -> Phase 1 start only after continuous Z hold passes anti-tap PressDelaySec filter (no voice/VFX on quick taps!)
     if (g_jce.phase == JcePhase::Idle) {
-        if (holdDown && holdingYamato && !menuActive) {
-            bool maxOk = (g_cfg.dtMaxRunes >= static_cast<int>(std::round(g_cfg.jceRequiredDtRunes)));
-            bool dtOk  = (g_state.dtCurrentRunes + 0.01f >= g_cfg.jceRequiredDtRunes);
-            if (!maxOk || !dtOk) {
-                return;
-            }
-            Vec3 pPos{};
-            if (!GetActorPos(player, pPos)) return;
-
-            g_jce.phase            = JcePhase::ChargeDomain;
-            g_jce.startSec         = nowSec;
-            g_jce.phaseStartSec    = nowSec;
-            g_jce.originWorld      = pPos;
-            g_jce.seed             = static_cast<uint32_t>(GetTickCount64() ^ 0xA53C9E17ULL);
-            g_jce.flashAlpha       = 0.85f;
-            g_jce.clickFlash       = 0.0f;
-            g_jce.capturedEnemies.clear();
-
-            PlaySfx(g_sfx.jceChargeStart,   1.0f, 1.0f, kTagJceCharge);
-            PlaySfx(g_sfx.jceChargeLoop,    0.78f, 1.0f, kTagJceCharge);
-            PlaySfx(g_sfx.jceVoYouShallDie, 1.0f, 1.0f, kTagJceVoice);
-            LogMsg("JCE Phase 1 CHARGE START: origin=(%.1f,%.1f,%.1f) dt=%.2f/%d",
-                   pPos.x, pPos.y, pPos.z, g_state.dtCurrentRunes, g_cfg.dtMaxRunes);
+        if (!holdDown) {
+            g_jce.pressHoldSec   = 0.0f;
+            g_jce.requireRelease = false;
+            return;
         }
+        if (g_jce.requireRelease || !holdingYamato || menuActive) {
+            g_jce.pressHoldSec = 0.0f;
+            return;
+        }
+        bool maxOk = (g_cfg.dtMaxRunes >= static_cast<int>(std::round(g_cfg.jceRequiredDtRunes)));
+        bool dtOk  = (g_state.dtCurrentRunes + 0.01f >= g_cfg.jceRequiredDtRunes);
+        if (!maxOk || !dtOk) {
+            g_jce.pressHoldSec = 0.0f;
+            return;
+        }
+
+        g_jce.pressHoldSec += dt;
+        if (g_jce.pressHoldSec < g_cfg.jcePressDelaySec) {
+            return;
+        }
+
+        Vec3 pPos{};
+        if (!GetActorPos(player, pPos)) return;
+
+        g_jce.phase            = JcePhase::ChargeDomain;
+        g_jce.startSec         = nowSec;
+        g_jce.phaseStartSec    = nowSec;
+        g_jce.originWorld      = pPos;
+        g_jce.seed             = static_cast<uint32_t>(GetTickCount64() ^ 0xA53C9E17ULL);
+        g_jce.pressHoldSec     = 0.0f;
+        g_jce.requireRelease   = true;
+        g_jce.flashAlpha       = 0.85f;
+        g_jce.clickFlash       = 0.0f;
+        g_jce.capturedEnemies.clear();
+        g_jce.chargeShieldPinned.clear();
+
+        // Repel nearby zombies immediately upon starting the voice/charge sequence!
+        JceChargeKnockbackPulse(player);
+
+        PlaySfx(g_sfx.jceChargeStart,   1.0f, 1.0f, kTagJceCharge);
+        PlaySfx(g_sfx.jceChargeLoop,    0.78f, 1.0f, kTagJceCharge);
+        PlaySfx(g_sfx.jceVoYouShallDie, 1.0f, 1.0f, kTagJceVoice);
+        LogMsg("JCE Phase 1 CHARGE START: origin=(%.1f,%.1f,%.1f) dt=%.2f/%d pressDelay=%.2fs",
+               pPos.x, pPos.y, pPos.z, g_state.dtCurrentRunes, g_cfg.dtMaxRunes, g_cfg.jcePressDelaySec);
         return;
     }
 
@@ -4847,11 +4954,11 @@ void TickCombatFrame() {
         }
         g_lock.prevSwitchKeyDown = swDown;
 
-        // Judgement Cut End (JCE): Hold V -> 1.80s auto-release, full 10 DT, 6-phase spatial shatter
+        // Judgement Cut End (JCE): Hold Z (>0.22s anti-tap filter) -> 1.80s auto-release, full 10 DT, 6-phase spatial shatter
         UpdateJudgementCutEnd(wmc, player, nowSec, dt, true, false, appActive);
 
-        // Exact LMB / RMB press & release edge dispatch (blocked during JCE Phase 2..5 cinematic lock)
-        if (!IsJceActionLocked()) {
+        // Exact LMB / RMB press & release edge dispatch (blocked during JCE Phase 1 charge & Phase 2..5 cinematic lock)
+        if (!IsJceActionLocked() && g_jce.phase != JcePhase::ChargeDomain) {
             if (lmbDown && !g_prevWinLmb) {
                 OnYamatoMeleePress(wmc, player, nowSec, wDown);
             } else if (!lmbDown && g_prevWinLmb) {
@@ -5124,7 +5231,8 @@ void TickCombatFrame() {
     }
 
     // Keep JCE state machine safe if player unequipped Yamato or opened menu mid-charge/cinematic
-    if ((!holding || menuActive) && g_jce.phase != JcePhase::Idle) {
+    if ((!holding || menuActive) &&
+        (g_jce.phase != JcePhase::Idle || g_jce.pressHoldSec > 0.0f || g_jce.requireRelease)) {
         UpdateJudgementCutEnd(wmc, player, nowSec, dt, holding, menuActive, appActive);
     }
 
@@ -5559,7 +5667,7 @@ void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
             uintptr_t cAddr = reinterpret_cast<uintptr_t>(controlObj);
             uintptr_t pAddr = reinterpret_cast<uintptr_t>(lp);
             if (cAddr == pAddr || cAddr == pAddr + 0x18 || cAddr == pAddr + 0x28) {
-                return; // Player invulnerable during JCE Phase 2..5 spatial dimension cut
+                return; // Player invulnerable during JCE Phase 1..5 charge & spatial dimension cut
             }
         }
     }
