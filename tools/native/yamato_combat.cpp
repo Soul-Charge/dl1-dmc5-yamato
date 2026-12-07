@@ -356,10 +356,15 @@ inline bool ReadValidEngineOrGameVfn(const void* obj, size_t minObjBytes, size_t
     return true;
 }
 
-// Fast cached MSVC x64 RTTI CompleteObjectLocator check for concrete primary engine physics interfaces
-// (voff == 0). Rejects ABA-reallocated unrelated engine objects such as CThreadContextData<SCOFrameData>.
-bool HasConcreteEnginePrimaryRtti(const void* obj, size_t minObjBytes,
-                                  const char* expectedMangled, const void*& cachedVtbl) {
+// Fast cached MSVC x64 RTTI CompleteObjectLocator check for concrete engine physics interfaces.
+// Verified in engine_x64_rwdi.dll (Steam 1.55):
+//   - CPhysicsBind primary interface:            voff == 0x0   (COL 0x8E0D90, vtbl 0x831BB8)
+//   - CODEPhysicsRagdoll IPhysicsRagdoll subobj: voff == 0x700 (COL 0x8EF908, vtbl 0x86B090; +0x0 is CODEPhysics base)
+//   - CODEPhysicsWalkFly IPhysicsWalk subobj:    voff == 0x700 (COL 0x8EFE10, vtbl 0x86D618; +0x0 is CODEPhysics base)
+// Rejects ABA-reallocated unrelated engine objects such as CThreadContextData<SCOFrameData>.
+bool HasConcreteEngineRtti(const void* obj, size_t minObjBytes,
+                           const char* expectedMangled, uint32_t expectedVoff,
+                           const void*& cachedVtbl) {
     if (!IsReadablePtr(obj, minObjBytes)) return false;
     const void* vtbl = *reinterpret_cast<const void* const*>(obj);
     if (cachedVtbl != nullptr) {
@@ -382,7 +387,7 @@ bool HasConcreteEnginePrimaryRtti(const void* obj, size_t minObjBytes,
     };
     if (!IsInEngineImage(colPtr) || !IsReadablePtr(colPtr, sizeof(MsvcRttiCol64))) return false;
     const auto* col = reinterpret_cast<const MsvcRttiCol64*>(colPtr);
-    if (col->signature != 1 || col->offset != 0 || col->cdOffset != 0) return false;
+    if (col->signature != 1 || col->offset != expectedVoff || col->cdOffset != 0) return false;
     if (static_cast<uintptr_t>(col->selfRva) != (reinterpret_cast<uintptr_t>(colPtr) - g_engineBase)) {
         return false;
     }
@@ -822,18 +827,18 @@ bool IsHostileToPlayer(void* player, void* cand) {
 
 bool IsTargetRagdollActive(void* target) {
     // Verified in gamedll 0x002CC6FD..0x002CC748 + engine 0x00334450 / 0x00308950 / 0x003C32D0:
-    //   target+0x18 -> PhysicsBind() (CPhysicsBind) -> vcall[+0xD8]() (IPhysicsRagdollConfig*)
-    //   -> GetPhysicsRagdoll() (CODEPhysicsRagdoll primary voff==0) -> vcall[+0x2A8](false)
+    //   target+0x18 -> PhysicsBind() (CPhysicsBind voff==0) -> vcall[+0xD8]() (IPhysicsRagdollConfig*)
+    //   -> GetPhysicsRagdoll() (CODEPhysicsRagdoll IPhysicsRagdoll subobj voff==0x700) -> vcall[+0x2A8](false)
     if (!IsLiveGameControlActor(target) || !g_fnCtrlPhysicsBind || !g_fnGetPhysicsRagdoll) return false;
     void* pb = g_fnCtrlPhysicsBind(reinterpret_cast<uint8_t*>(target) + 0x18);
-    if (!HasConcreteEnginePrimaryRtti(pb, 0x10, ".?AVCPhysicsBind@@", g_vtblCPhysicsBind)) return false;
+    if (!HasConcreteEngineRtti(pb, 0x10, ".?AVCPhysicsBind@@", 0x0u, g_vtblCPhysicsBind)) return false;
     void* fnRagCfg = nullptr;
     if (!ReadValidEngineOrGameVfn(pb, 0x10, 0xD8, fnRagCfg)) return false;
     using FnGetRagCfg = void* (__fastcall*)(void*);
     void* ragCfg = reinterpret_cast<FnGetRagCfg>(fnRagCfg)(pb);
     if (!IsReadablePtr(ragCfg, 0x30)) return false;
     void* rag = g_fnGetPhysicsRagdoll(ragCfg);
-    if (!HasConcreteEnginePrimaryRtti(rag, 0xD8, ".?AVCODEPhysicsRagdoll@@", g_vtblPhysicsRagdoll)) return false;
+    if (!HasConcreteEngineRtti(rag, 0xD8, ".?AVCODEPhysicsRagdoll@@", 0x700u, g_vtblPhysicsRagdoll)) return false;
     void* fnRagAct = nullptr;
     if (!ReadValidEngineOrGameVfn(rag, 0xD8, 0x2A8, fnRagAct)) return false;
     using FnRagActive = bool (__fastcall*)(void*, bool);
@@ -848,12 +853,12 @@ void* GetActorPhysicsWalk(void* actor) {
         return nullptr;
     }
     void* pb = g_fnCtrlPhysicsBind(ctrl);
-    if (!HasConcreteEnginePrimaryRtti(pb, 0x10, ".?AVCPhysicsBind@@", g_vtblCPhysicsBind)) return nullptr;
+    if (!HasConcreteEngineRtti(pb, 0x10, ".?AVCPhysicsBind@@", 0x0u, g_vtblCPhysicsBind)) return nullptr;
     void* fnGetWalk = nullptr;
     if (!ReadValidEngineOrGameVfn(pb, 0x10, 0xB0, fnGetWalk)) return nullptr;
     using FnGetWalk = void* (__fastcall*)(void*);
     void* pw = reinterpret_cast<FnGetWalk>(fnGetWalk)(pb);
-    return HasConcreteEnginePrimaryRtti(pw, 0x3E0, ".?AVCODEPhysicsWalkFly@@", g_vtblPhysicsWalkFly)
+    return HasConcreteEngineRtti(pw, 0x3E0, ".?AVCODEPhysicsWalkFly@@", 0x700u, g_vtblPhysicsWalkFly)
         ? pw
         : nullptr;
 }
