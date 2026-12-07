@@ -98,6 +98,30 @@ struct YamatoScabbardVisual {
     float alpha   = 1.0f;
 };
 
+// Judgement Cut End (JCE) 6-phase cinematic state sent from game thread -> DX11 renderer
+enum class JcePhase : int32_t {
+    Idle         = 0,
+    ChargeDomain = 1, // Phase 1 (0.00..1.80s): Hold V, "You shall die", expanding ice-blue domain
+    BurstVoid    = 2, // Phase 2 (1.80..2.30s): RGB oil-film dispersion, magic circle, midnight void
+    SlashStorm   = 3, // Phase 3 (2.30..3.53s): 3-layer full-screen spatial slash storm (1HP lock)
+    FreezeSheath = 4, // Phase 4 (3.53..5.07s): Voronoi mirror freeze + slow 1P sheath + 0.65s silence
+    ShatterFin   = 5, // Phase 5 (5.07..5.82s): Noto starburst + 60ms -> 3D Voronoi & glass shatter + execute
+    Recover      = 6, // Phase 6 (5.82..6.22s): World color & shards settle back to normal
+};
+
+struct JceRenderState {
+    JcePhase phase        = JcePhase::Idle;
+    float    phaseT       = 0.0f;  // 0..1 normalized progress within current phase
+    float    phaseElSec   = 0.0f;  // seconds elapsed in current phase
+    float    totalElSec   = 0.0f;  // seconds elapsed since Phase 1 start
+    Vec3     originWorld  = {0.0f, 0.0f, 0.0f}; // player feet world position
+    float    attackRadius = 15.0f;
+    float    fieldRadius  = 30.0f;
+    uint32_t seed         = 0;
+    float    flashAlpha   = 0.0f;  // Phase 1/2/5 screen flash intensity (0..1)
+    float    clickFlash   = 0.0f;  // Phase 5 Noto cross-starburst intensity (0..1)
+};
+
 // Thread-safe snapshot updated every frame and consumed by Hook_Present
 struct RenderFrameSnapshot {
     bool                              hasCamera = false;
@@ -126,6 +150,9 @@ struct RenderFrameSnapshot {
 
     // Capcom 3D Yamato Scabbard (Saya): synced to r_handholder in standby/sheathed, lowered aside during swings
     YamatoScabbardVisual scabbard{};
+
+    // Judgement Cut End (JCE) 6-phase visual & post-process state
+    JceRenderState jce{};
 
     // Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) interact prompt
     bool  shrinePromptActive   = false;

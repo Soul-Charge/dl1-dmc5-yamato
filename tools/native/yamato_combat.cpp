@@ -390,6 +390,12 @@ struct SfxBank {
     // Optional progression / UI SFX WAVs (cleanly fall back to existing Vergil clips if absent)
     PolyAudioPool::SoundClip uiMove, uiConfirm, uiDeny;
     PolyAudioPool::SoundClip orbRed, orbPurple;
+    // Judgement Cut End (JCE, v0.4.0) 6-phase audio suite
+    PolyAudioPool::SoundClip jceVoYouShallDie;
+    PolyAudioPool::SoundClip jceChargeStart, jceChargeLoop;
+    PolyAudioPool::SoundClip jceBurstStart, jceDashVanish, jceDarkVoid;
+    PolyAudioPool::SoundClip jceSlashStorm, jceLandingSpark;
+    PolyAudioPool::SoundClip jceSheathClick, jceGlassCrack, jceShatterFin;
 } g_sfx;
 
 std::atomic<ULONGLONG> g_lastOrbSfxTickMs{0};
@@ -436,7 +442,19 @@ void LoadAllSfx() {
     uiOptOk += loadOne("yamato_ui_deny.wav",      g_sfx.uiDeny) ? 1 : 0;
     uiOptOk += loadOne("yamato_orb_red.wav",      g_sfx.orbRed) ? 1 : 0;
     uiOptOk += loadOne("yamato_orb_purple.wav",   g_sfx.orbPurple) ? 1 : 0;
-    LogMsg("PolyAudioPool initialized: %d/28 Vergil SFX WAVs loaded (+%d/5 optional UI/Orb WAVs)", ok, uiOptOk);
+    int jceOk = 0;
+    jceOk += loadOne("jce_vo_you_shall_die.wav",  g_sfx.jceVoYouShallDie) ? 1 : 0;
+    jceOk += loadOne("jce_charge_start.wav",      g_sfx.jceChargeStart) ? 1 : 0;
+    jceOk += loadOne("jce_charge_loop.wav",       g_sfx.jceChargeLoop) ? 1 : 0;
+    jceOk += loadOne("jce_burst_start.wav",       g_sfx.jceBurstStart) ? 1 : 0;
+    jceOk += loadOne("jce_dash_vanish.wav",       g_sfx.jceDashVanish) ? 1 : 0;
+    jceOk += loadOne("jce_dark_void.wav",         g_sfx.jceDarkVoid) ? 1 : 0;
+    jceOk += loadOne("jce_slash_storm.wav",       g_sfx.jceSlashStorm) ? 1 : 0;
+    jceOk += loadOne("jce_landing_spark.wav",     g_sfx.jceLandingSpark) ? 1 : 0;
+    jceOk += loadOne("jce_sheath_click.wav",      g_sfx.jceSheathClick) ? 1 : 0;
+    jceOk += loadOne("jce_glass_crack.wav",       g_sfx.jceGlassCrack) ? 1 : 0;
+    jceOk += loadOne("jce_shatter_fin.wav",       g_sfx.jceShatterFin) ? 1 : 0;
+    LogMsg("PolyAudioPool initialized: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE WAVs)", ok, uiOptOk, jceOk);
 }
 
 inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, float pitch = 1.0f, int tag = 0) {
@@ -2093,6 +2111,327 @@ void ClearAllPinnedEnemies() {
         }
     }
     g_pinnedEnemies.clear();
+}
+
+// =========================================================================
+// Judgement Cut End (JCE, v0.4.0) — 6-Phase Spatial Freeze & Shatter System
+// =========================================================================
+constexpr int kTagJceCharge = 801;
+constexpr int kTagJceVoice  = 802;
+constexpr int kTagJceStorm  = 803;
+
+struct JceController {
+    JcePhase phase             = JcePhase::Idle;
+    double   startSec          = 0.0;
+    double   phaseStartSec     = 0.0;
+    Vec3     originWorld       = {0.0f, 0.0f, 0.0f};
+    uint32_t seed              = 0x517CC1B7u;
+    int      stormHitsDone     = 0;
+    bool     landingPlayed     = false;
+    bool     silenceTriggered  = false;
+    bool     shatterExecuted   = false;
+    bool     prevHoldKeyDown   = false;
+    float    flashAlpha        = 0.0f;
+    float    clickFlash        = 0.0f;
+    std::vector<void*> capturedEnemies;
+} g_jce;
+
+inline bool IsJceActionLocked() {
+    return g_jce.phase == JcePhase::BurstVoid ||
+           g_jce.phase == JcePhase::SlashStorm ||
+           g_jce.phase == JcePhase::FreezeSheath ||
+           g_jce.phase == JcePhase::ShatterFin;
+}
+
+inline bool IsJcePlayerInvulnerable() {
+    return IsJceActionLocked();
+}
+
+void ResetJceStateForLevelChange() {
+    g_audio.StopByTag(kTagJceCharge);
+    g_audio.StopByTag(kTagJceVoice);
+    g_audio.StopByTag(kTagJceStorm);
+    g_jce.phase            = JcePhase::Idle;
+    g_jce.stormHitsDone    = 0;
+    g_jce.landingPlayed    = false;
+    g_jce.silenceTriggered = false;
+    g_jce.shatterExecuted  = false;
+    g_jce.prevHoldKeyDown  = false;
+    g_jce.flashAlpha       = 0.0f;
+    g_jce.clickFlash       = 0.0f;
+    g_jce.capturedEnemies.clear();
+}
+
+static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDurSec) {
+    void* sm = GetSpatialMgr();
+    if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
+
+    float r = g_cfg.jceAttackRadius;
+    float sph[4] = {g_jce.originWorld.x, g_jce.originWorld.y + 1.0f, g_jce.originWorld.z, r * r};
+    TtlPtrVec hits{};
+    g_fnSpatialSphere(sm, 0, sph, &hits);
+
+    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 2048) {
+        for (uint32_t i = 0; i < hits.count; ++i) {
+            void* e = hits.data[i];
+            if (!IsLiveGameControlActor(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
+                continue;
+            }
+            Vec3 ep{};
+            if (!GetActorPos(e, ep)) continue;
+            float dx = ep.x - g_jce.originWorld.x;
+            float dy = ep.y - g_jce.originWorld.y;
+            float dz = ep.z - g_jce.originWorld.z;
+            if ((dx * dx + dz * dz) > (r * r) || std::fabs(dy) > 8.0f) continue;
+
+            bool already = false;
+            for (void* prev : g_jce.capturedEnemies) {
+                if (prev == e) { already = true; break; }
+            }
+            if (!already) {
+                g_jce.capturedEnemies.push_back(e);
+            }
+            ApplyPinOrPull(e, nowSec, pinDurSec, false, {});
+        }
+    }
+    FreeTtlVec(hits);
+}
+
+static void JceUnfreezeEnemy(void* e) {
+    if (!IsLiveGameControlActor(e)) return;
+    uintptr_t key = reinterpret_cast<uintptr_t>(e);
+    auto it = g_pinnedEnemies.find(key);
+    if (it != g_pinnedEnemies.end()) {
+        if (it->second.animFrozen && g_fnSetDontApplyAnim) {
+            g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
+        }
+        g_pinnedEnemies.erase(it);
+    } else if (g_fnSetDontApplyAnim) {
+        g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
+    }
+}
+
+static void JceApplyStormTick1HpLock(void* wmc, void* player, double nowSec) {
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
+    JceCaptureAndFreezeInSphere(player, nowSec, 3.6f);
+
+    float bodyDmg = YamatoProgression::GetCurrentBodyDamage();
+    int   nHits   = std::max(1, g_cfg.jceStormHits);
+    float stepDmg = std::max(1.0f, bodyDmg * (g_cfg.jceStormTotalDmgMul / static_cast<float>(nHits)));
+
+    for (void* e : g_jce.capturedEnemies) {
+        if (!IsLiveGameControlActor(e) || IsEnemyDead(e)) continue;
+        float curHp = 0.0f, maxHp = 0.0f;
+        if (!ReadEnemyHealth(e, curHp, maxHp)) continue;
+        if (curHp <= 2.0f) {
+            // Locked at 1 HP until Phase 5 sheath-click shatter execution!
+            continue;
+        }
+        float safeDmg = std::min(stepDmg, curHp - 1.5f);
+        if (safeDmg < 1.0f) continue;
+        ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, safeDmg,
+                              false, 0.0f, 0.0f, g_jce.originWorld, 0.0f);
+    }
+}
+
+static void JceExecutePhase5Shatter(void* wmc, void* player) {
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
+    int executed = 0;
+    for (void* e : g_jce.capturedEnemies) {
+        if (!IsLiveGameControlActor(e)) continue;
+        JceUnfreezeEnemy(e);
+        if (IsEnemyDead(e)) continue;
+        ApplyCustomCutToEnemy(wmc, player, e, g_cfg.jceFinisherDmgMul, false, 0.0f,
+                              true, g_cfg.jceFinisherForce, 115.0f, g_jce.originWorld, 0.0f);
+        ++executed;
+    }
+    LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu origin=(%.1f,%.1f,%.1f) r=%.1fm finMul=%.1fx",
+           executed, g_jce.capturedEnemies.size(),
+           g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
+           g_cfg.jceAttackRadius, g_cfg.jceFinisherDmgMul);
+}
+
+void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
+                           bool holdingYamato, bool menuActive, bool appActive) {
+    g_jce.flashAlpha = std::max(0.0f, g_jce.flashAlpha - dt * 2.8f);
+    g_jce.clickFlash = std::max(0.0f, g_jce.clickFlash - dt * 3.6f);
+
+    if (!IsValidPtr(player)) {
+        if (g_jce.phase != JcePhase::Idle) ResetJceStateForLevelChange();
+        return;
+    }
+
+    int vk = (g_cfg.jceHoldKeyVK > 0) ? g_cfg.jceHoldKeyVK : 0x56;
+    bool holdDown = appActive && !menuActive && holdingYamato && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+    bool pressedEdge = holdDown && !g_jce.prevHoldKeyDown;
+    g_jce.prevHoldKeyDown = holdDown;
+
+    // Abort Phase 1 charge cleanly if player unequipped, opened menu, or released V early
+    if (g_jce.phase == JcePhase::ChargeDomain) {
+        if (!holdDown) {
+            g_audio.StopByTag(kTagJceCharge);
+            g_audio.StopByTag(kTagJceVoice);
+            g_jce.phase = JcePhase::Idle;
+            LogMsg("JCE ChargeDomain canceled early (el=%.2fs < %.2fs)",
+                   nowSec - g_jce.phaseStartSec, g_cfg.jceChargeSec);
+            return;
+        }
+        Vec3 pPos{};
+        if (GetActorPos(player, pPos)) {
+            g_jce.originWorld = pPos;
+        }
+        double el = nowSec - g_jce.phaseStartSec;
+        if (el >= static_cast<double>(g_cfg.jceChargeSec)) {
+            // Auto-release into locked Phase 2..6 cinematic! Consume full 10 DT runes.
+            g_state.dtCurrentRunes = 0.0f;
+            g_state.dtFlashTimer   = 1.0f;
+            g_audio.StopByTag(kTagJceCharge);
+
+            g_jce.phase            = JcePhase::BurstVoid;
+            g_jce.phaseStartSec    = nowSec;
+            g_jce.stormHitsDone    = 0;
+            g_jce.landingPlayed    = false;
+            g_jce.silenceTriggered = false;
+            g_jce.shatterExecuted  = false;
+            g_jce.flashAlpha       = 1.0f;
+            g_jce.capturedEnemies.clear();
+
+            PlaySfx(g_sfx.jceBurstStart, 1.0f, 1.0f, kTagJceStorm);
+            PlaySfx(g_sfx.jceDashVanish, 0.92f, 1.0f, kTagJceStorm);
+            PlaySfx(g_sfx.jceDarkVoid,   0.95f, 1.0f, kTagJceStorm);
+            JceCaptureAndFreezeInSphere(player, nowSec, 4.5f);
+            LogMsg("JCE Phase 2 BURST LOCKED: consumed 10 DT, captured=%zu origin=(%.1f,%.1f,%.1f)",
+                   g_jce.capturedEnemies.size(), g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z);
+        }
+        return;
+    }
+
+    // Idle -> Phase 1 start on V hold press
+    if (g_jce.phase == JcePhase::Idle) {
+        if (holdDown && holdingYamato && !menuActive) {
+            bool maxOk = (g_cfg.dtMaxRunes >= static_cast<int>(std::round(g_cfg.jceRequiredDtRunes)));
+            bool dtOk  = (g_state.dtCurrentRunes + 0.01f >= g_cfg.jceRequiredDtRunes);
+            if (!maxOk || !dtOk) {
+                if (pressedEdge) {
+                    SetStatusToast("次元斩·绝需要满 10 格紫色 DT 魔人槽", 1800);
+                    PlaySfx(g_sfx.uiDeny, 0.80f);
+                }
+                return;
+            }
+            Vec3 pPos{};
+            if (!GetActorPos(player, pPos)) return;
+
+            g_jce.phase            = JcePhase::ChargeDomain;
+            g_jce.startSec         = nowSec;
+            g_jce.phaseStartSec    = nowSec;
+            g_jce.originWorld      = pPos;
+            g_jce.seed             = static_cast<uint32_t>(GetTickCount64() ^ 0xA53C9E17ULL);
+            g_jce.flashAlpha       = 0.85f;
+            g_jce.clickFlash       = 0.0f;
+            g_jce.capturedEnemies.clear();
+
+            PlaySfx(g_sfx.jceChargeStart,   1.0f, 1.0f, kTagJceCharge);
+            PlaySfx(g_sfx.jceChargeLoop,    0.78f, 1.0f, kTagJceCharge);
+            PlaySfx(g_sfx.jceVoYouShallDie, 1.0f, 1.0f, kTagJceVoice);
+            LogMsg("JCE Phase 1 CHARGE START: origin=(%.1f,%.1f,%.1f) dt=%.2f/%d",
+                   pPos.x, pPos.y, pPos.z, g_state.dtCurrentRunes, g_cfg.dtMaxRunes);
+        }
+        return;
+    }
+
+    // Locked cinematic timeline: Phase 2 -> 3 -> 4 -> 5 -> 6 -> Idle
+    const double el = nowSec - g_jce.phaseStartSec;
+    constexpr double kDurP2 = 0.50;
+    constexpr double kDurP3 = 1.23;
+    constexpr double kDurP4 = 1.53;
+    constexpr double kDurP5 = 0.75;
+    constexpr double kDurP6 = 0.40;
+
+    if (g_jce.phase == JcePhase::BurstVoid) {
+        if (el >= kDurP2) {
+            g_jce.phase         = JcePhase::SlashStorm;
+            g_jce.phaseStartSec = nowSec;
+            g_jce.stormHitsDone = 0;
+            g_jce.landingPlayed = false;
+            PlaySfx(g_sfx.jceSlashStorm, 1.0f, 1.0f, kTagJceStorm);
+        }
+    } else if (g_jce.phase == JcePhase::SlashStorm) {
+        int nHits = std::max(1, g_cfg.jceStormHits);
+        double stepSec = (kDurP3 - 0.16) / static_cast<double>(nHits);
+        while (g_jce.stormHitsDone < nHits && el >= 0.08 + stepSec * static_cast<double>(g_jce.stormHitsDone)) {
+            ++g_jce.stormHitsDone;
+            JceApplyStormTick1HpLock(wmc, player, nowSec);
+        }
+        if (!g_jce.landingPlayed && el >= 1.05) {
+            g_jce.landingPlayed = true;
+            PlaySfx(g_sfx.jceLandingSpark, 0.90f, 1.0f, kTagJceStorm);
+        }
+        if (el >= kDurP3) {
+            g_jce.phase            = JcePhase::FreezeSheath;
+            g_jce.phaseStartSec    = nowSec;
+            g_jce.silenceTriggered = false;
+        }
+    } else if (g_jce.phase == JcePhase::FreezeSheath) {
+        // Last 0.65s of Phase 4: stop mod SFX loops for dramatic pre-click silence
+        if (!g_jce.silenceTriggered && el >= (kDurP4 - 0.65)) {
+            g_jce.silenceTriggered = true;
+            g_audio.StopByTag(kTagJceStorm);
+            g_audio.StopByTag(kTagJceCharge);
+        }
+        if (el >= kDurP4) {
+            g_jce.phase           = JcePhase::ShatterFin;
+            g_jce.phaseStartSec   = nowSec;
+            g_jce.shatterExecuted = false;
+            g_jce.clickFlash      = 1.0f;
+            g_state.jcClickFlashAlpha = 1.0f;
+            PlaySfx(g_sfx.jceSheathClick, 1.0f);
+        }
+    } else if (g_jce.phase == JcePhase::ShatterFin) {
+        if (!g_jce.shatterExecuted && el >= 0.060) {
+            g_jce.shatterExecuted = true;
+            g_jce.flashAlpha      = 0.92f;
+            PlaySfx(g_sfx.jceGlassCrack, 0.95f);
+            PlaySfx(g_sfx.jceShatterFin, 1.0f);
+            JceExecutePhase5Shatter(wmc, player);
+        }
+        if (el >= kDurP5) {
+            g_jce.phase         = JcePhase::Recover;
+            g_jce.phaseStartSec = nowSec;
+        }
+    } else if (g_jce.phase == JcePhase::Recover) {
+        if (el >= kDurP6) {
+            g_jce.phase = JcePhase::Idle;
+            g_jce.capturedEnemies.clear();
+        }
+    }
+}
+
+JceRenderState BuildJceRenderState(double nowSec) {
+    JceRenderState st{};
+    st.phase        = g_jce.phase;
+    st.originWorld  = g_jce.originWorld;
+    st.attackRadius = g_cfg.jceAttackRadius;
+    st.fieldRadius  = g_cfg.jceFieldRadius;
+    st.seed         = g_jce.seed;
+    st.flashAlpha   = g_jce.flashAlpha;
+    st.clickFlash   = g_jce.clickFlash;
+    if (g_jce.phase == JcePhase::Idle) return st;
+
+    double dur = 1.0;
+    switch (g_jce.phase) {
+        case JcePhase::ChargeDomain: dur = static_cast<double>(g_cfg.jceChargeSec); break;
+        case JcePhase::BurstVoid:    dur = 0.50; break;
+        case JcePhase::SlashStorm:   dur = 1.23; break;
+        case JcePhase::FreezeSheath: dur = 1.53; break;
+        case JcePhase::ShatterFin:   dur = 0.75; break;
+        case JcePhase::Recover:      dur = 0.40; break;
+        default: dur = 1.0; break;
+    }
+    double pEl = std::max(0.0, nowSec - g_jce.phaseStartSec);
+    st.phaseElSec = static_cast<float>(pEl);
+    st.totalElSec = static_cast<float>(std::max(0.0, nowSec - g_jce.startSec));
+    st.phaseT     = static_cast<float>(std::max(0.0, std::min(1.0, pEl / std::max(0.05, dur))));
+    return st;
 }
 
 // =========================================================================
@@ -4234,6 +4573,7 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
 
     // CRITICAL: drop pinned enemy map directly without calling SetDontApplyAnim on freed old-level actors!
     g_pinnedEnemies.clear();
+    ResetJceStateForLevelChange();
 
     g_mirage.rmbHeld                 = false;
     g_mirage.rmbPressedWithBackToFwd = false;
@@ -4512,17 +4852,22 @@ void TickCombatFrame() {
         }
         g_lock.prevSwitchKeyDown = swDown;
 
-        // Exact LMB / RMB press & release edge dispatch
-        if (lmbDown && !g_prevWinLmb) {
-            OnYamatoMeleePress(wmc, player, nowSec, wDown);
-        } else if (!lmbDown && g_prevWinLmb) {
-            OnYamatoMeleeRelease(wmc, player, nowSec);
-        }
+        // Judgement Cut End (JCE): Hold V -> 1.80s auto-release, full 10 DT, 6-phase spatial shatter
+        UpdateJudgementCutEnd(wmc, player, nowSec, dt, true, false, appActive);
 
-        if (rmbDown && !g_prevWinRmb) {
-            OnMirageFirePress(player, nowSec);
-        } else if (!rmbDown && g_prevWinRmb) {
-            OnMirageFireRelease(wmc, player, nowSec, wDown, sDown);
+        // Exact LMB / RMB press & release edge dispatch (blocked during JCE Phase 2..5 cinematic lock)
+        if (!IsJceActionLocked()) {
+            if (lmbDown && !g_prevWinLmb) {
+                OnYamatoMeleePress(wmc, player, nowSec, wDown);
+            } else if (!lmbDown && g_prevWinLmb) {
+                OnYamatoMeleeRelease(wmc, player, nowSec);
+            }
+
+            if (rmbDown && !g_prevWinRmb) {
+                OnMirageFirePress(player, nowSec);
+            } else if (!rmbDown && g_prevWinRmb) {
+                OnMirageFireRelease(wmc, player, nowSec, wDown, sDown);
+            }
         }
 
         g_prevWinLmb = lmbDown;
@@ -4783,6 +5128,11 @@ void TickCombatFrame() {
         }
     }
 
+    // Keep JCE state machine safe if player unequipped Yamato or opened menu mid-charge/cinematic
+    if ((!holding || menuActive) && g_jce.phase != JcePhase::Idle) {
+        UpdateJudgementCutEnd(wmc, player, nowSec, dt, holding, menuActive, appActive);
+    }
+
     // Update active 3D Judgement Cut / Void Slash sphere visuals
     for (size_t i = 0; i < g_ymt.activeSpheres.size();) {
         g_ymt.activeSpheres[i].ageSec += dt;
@@ -4840,7 +5190,16 @@ void TickCombatFrame() {
         float scabSlideOut  = 0.0f;
         bool  scabHideSwing = false;
         if (canShow1PScabbard) {
-            if (g_ymt.jcAnimFiredAtSec > 0.0) {
+            if (g_jce.phase == JcePhase::ChargeDomain) {
+                scabSlideOut = 0.035f;
+            } else if (g_jce.phase == JcePhase::BurstVoid || g_jce.phase == JcePhase::SlashStorm) {
+                scabHideSwing = true;
+            } else if (g_jce.phase == JcePhase::FreezeSheath) {
+                double pEl = std::max(0.0, nowSec - g_jce.phaseStartSec);
+                float u = static_cast<float>(std::max(0.0, std::min(1.0, pEl / 1.48)));
+                // Slow dramatic coaxial blade push back into scabbard culminating at Phase 5 click!
+                scabSlideOut = 0.180f * (1.0f - u * u * (3.0f - 2.0f * u));
+            } else if (g_ymt.jcAnimFiredAtSec > 0.0) {
                 // Coaxial +10.00cm counter-slide along +Y_wpn during m_fpp_dmc5_yamato_jc_peek:
                 // cancels wpnModel's -10.00cm forward-right draw 1:1 so scabbard stays stationary
                 // on the lower-left red line while bright steel peeks out and snaps back!
@@ -4891,6 +5250,7 @@ void TickCombatFrame() {
     UpdateLockOnHudState(nowSec, dt, snap.lockOn);
     snap.spheres  = g_ymt.activeSpheres;
     snap.scabbard = YamatoScabbardVisual{}; // Legacy DX11 scabbard retired (visible = false)
+    snap.jce      = BuildJceRenderState(nowSec);
 
     snap.hiltPosValid = false;
 
@@ -5198,6 +5558,16 @@ void __fastcall Hook_HudEnemyHp_Update(void* item, void* enemy, float curHP, flo
 }
 
 void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
+    if (IsJcePlayerInvulnerable()) {
+        void* lp = GetLocalPlayer();
+        if (IsValidPtr(lp)) {
+            uintptr_t cAddr = reinterpret_cast<uintptr_t>(controlObj);
+            uintptr_t pAddr = reinterpret_cast<uintptr_t>(lp);
+            if (cAddr == pAddr || cAddr == pAddr + 0x18 || cAddr == pAddr + 0x28) {
+                return; // Player invulnerable during JCE Phase 2..5 spatial dimension cut
+            }
+        }
+    }
     uintptr_t enemy = 0;
     float hpBefore = 0.0f, maxHpBefore = 0.0f;
     bool isEnemyAI = ResolveEnemyFromControlObj(controlObj, enemy, hpBefore, maxHpBefore);

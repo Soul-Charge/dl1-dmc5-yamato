@@ -72,6 +72,13 @@ BANKS_AND_WELS = [
             "Sound/Resource/snd_eventlist/el_player/snd_pl0800_foley_BST.wel.11",
         ],
     },
+    {
+        "stem": "pl0800_v_bst",
+        "bnk_rel": "Sound/Wwise/pl0800_v_bst.bnk.2.x64.En",
+        "wels": [
+            "Sound/Resource/snd_eventlist/el_player/snd_pl0800_v_BST.wel.11",
+        ],
+    },
 ]
 
 
@@ -414,6 +421,14 @@ CURATED_DIRECT_SPECS = [
     ("mirage_blade_heavy_rain_appear.wav", "mirage_blades", "wp08_000_bst", "SND_DF_WP08_000_SAMIDARE_APPEAR", 329633587, "Heavy Rain Blades (Samidare) overhead portal summon"),
     ("mirage_blade_heavy_rain_volley.wav", "mirage_blades", "wp08_000_bst", "SND_DF_WP08_000_SAMIDARE_SHOT", 357352156, "Heavy Rain Blades downward sword rain volley"),
     ("mirage_blade_heavy_rain_ground_pin.wav", "mirage_blades", "wp08_000_bst", "SND_DF_WP08_000_SAMIDARE_GNTHIT", 491971953, "Heavy Rain Blades ground pin / time-slow impact"),
+
+    # 8. Judgement Cut End (JCE) Voice & Single-Layer SFX
+    ("yamato_jce_vo_you_shall_die.wav", "judgement_cut_end", "pl0800_v_bst", "SND_AUTO_PL0800_V_SP_ATK_YAMATO_SPATK", 29041233, "Vergil JCE SDT-reverb voice: You shall die"),
+    ("yamato_jce_vo_you_shall_die_clean.wav", "judgement_cut_end", "pl0800_v_bst", "SND_AUTO_PL0800_V_SP_ATK_YAMATO_SPATK", 719340678, "Vergil JCE clean voice: You shall die"),
+    ("yamato_jce_burst_start.wav", "judgement_cut_end", "wp08_000_bst", "SND_AUTO_WP08_000_JIGENZAN_ZETU_START", 478671259, "JCE Phase 2 dimensional burst start"),
+    ("yamato_jce_dash_vanish.wav", "judgement_cut_end", "wp08_000_bst", "SND_AUTO_WP08_000_JIGENZAN_ZETU_DUSH", 691937584, "JCE Phase 2 high-speed dash vanish"),
+    ("yamato_jce_landing.wav", "judgement_cut_end", "wp08_000_bst", "SND_AUTO_WP08_000_JIGENZAN_ZETU_LANDING", 20474164, "JCE Phase 3 skid landing"),
+    ("yamato_jce_spark.wav", "judgement_cut_end", "wp08_000_bst", "SND_AUTO_WP08_000_JIGENZAN_ZETU_SPARK_02", 762196926, "JCE Phase 3/5 electric arc spark"),
 ]
 
 
@@ -600,6 +615,79 @@ def main():
             **read_wav_info(sh_dst),
         }
     )
+
+    # Render JCE multi-layer Wwise composites (Phase 1 charge start/loop, Phase 2 dark void, Phase 3 slash storm)
+    jce_composites = [
+        (
+            "yamato_jce_charge_start_composite.wav",
+            "wp08_000_bst.bnk.2.x64",
+            "SND_AUTO_WP08_000_JIGENZAN_ZETU_CHARGE_START",
+            [
+                ("wp08_000_bst", 243269564, 0.0, 0.0),
+                ("wp08_000_bst", 652165447, -1.0, -35.0),
+                ("wp08_000_bst", 284182672, -1.0, +35.0),
+                ("wp08_000_bst", 994092391, +1.0, 0.0),
+            ],
+            -3.0,
+            "JCE Phase 1 4-layer ice-blue domain expansion blast",
+        ),
+        (
+            "yamato_jce_charge_loop_composite.wav",
+            "pl0800_sfx_bst.bnk.2.x64",
+            "SND_DF_PL0800_JIGENZAN_ZETU_CHARGE_LOOP",
+            [
+                ("pl0800_sfx_bst", 397537835, 0.0, 0.0),
+                ("pl0800_sfx_bst", 91449932, -2.0, -50.0),
+                ("pl0800_sfx_bst", 151624623, -2.0, +50.0),
+                ("pl0800_sfx_bst", 1053886315, -1.0, 0.0),
+            ],
+            -4.0,
+            "JCE Phase 1 4-layer domain pressure hum loop",
+        ),
+        (
+            "yamato_jce_dark_void_composite.wav",
+            "wp08_000_bst.bnk.2.x64",
+            "SND_MOT_WP08_000_JIGENZN_ZETU_REV_LOW_BST_ST",
+            [
+                ("wp08_000_bst", 965209189, 0.0, 0.0),
+                ("wp08_000_bst", 223631879, -1.0, -40.0),
+                ("wp08_000_bst", 570627610, -1.0, +40.0),
+            ],
+            -3.0,
+            "JCE Phase 2 dark void suction rumble",
+        ),
+        (
+            "yamato_jce_slash_storm_composite.wav",
+            "wp08_000_bst.bnk.2.x64",
+            "SND_MOT_WP08_000_JIGENZN_ZETU_ATTACK",
+            [
+                ("wp08_000_bst", 470326888, +1.5, -30.0),
+                ("wp08_000_bst", 78472617, +1.5, +30.0),
+                ("wp08_000_bst", 58560154, +2.0, 0.0),
+                ("wp08_000_bst", 198164869, -4.5, 0.0),
+            ],
+            -3.5,
+            "JCE Phase 3 full-screen spatial slash storm composite",
+        ),
+    ]
+    for cfn, sbank, evn, lspec, norm_db, desc in jce_composites:
+        layers = [(decoded_wav_lookup[(st, mid)], gdb, pan) for (st, mid, gdb, pan) in lspec]
+        sr_c, st_c = mix_wwise_layers(layers, relative_norm_db=norm_db)
+        dst_c = os.path.join(curated_dir, cfn)
+        write_wav_float_stereo(dst_c, sr_c, st_c)
+        curated_manifest_entries.append(
+            {
+                "filename": cfn,
+                "category": "judgement_cut_end",
+                "mode": "wwise_layercntr_composite",
+                "source_bank": sbank,
+                "wwise_event": evn,
+                "media_ids": [mid for (_st, mid, _g, _p) in lspec],
+                "pitch_shift_cents": 0.0,
+                "description": desc,
+                **read_wav_info(dst_c),
+            }
+        )
 
     print("[5/5] Writing curated manifest.json...")
     manifest_obj = {

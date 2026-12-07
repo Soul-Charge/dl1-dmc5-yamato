@@ -59,6 +59,9 @@ enum VfxTexSlot : int {
     VFX_LOCKON_NOISE     = 13, // Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
     VFX_TEX_COUNT        = 14
 };
+constexpr int VFX_JCE_WATER_CAUSTICS = 22; // YFX1 slot 22: tex_capcom_water_caustics_0000_ALPG
+constexpr int VFX_JCE_MAGIC_CIRCLE   = 23; // YFX1 slot 23: tex_03_magic_001_0001_ALPG
+constexpr int VFX_JCE_GLASS_NRM      = 24; // YFX1 slot 24: mesh_capcom_debris_glass00_00_01_NRM
 constexpr int VFX_BASE_TEX_COUNT = 10;
 constexpr int MAX_DEBRIS_MESHES  = 8;
 
@@ -108,6 +111,20 @@ struct alignas(16) LockOnRingCBData {
     float params0[4];      // x = hpRatio (0..1), y = radius (0.35..0.44), z = noiseMul (1..8), w = alpha (0..1)
     float params1[4];      // x = timeSec, y = hitPulse (0..1), z = rtvIsSrgb (0/1), w = hasNoiseTex (0/1)
     float params2[4];      // x = invQuadPx (1/quadPx for AA), y = hueShift, z = bloomGain, w = unused
+};
+
+struct alignas(16) JceDomainCBData {
+    float viewProj[16];
+    float originAndRadius[4]; // xyz = world origin, w = current radius
+    float camPosTime[4];      // xyz = camPos, w = timeSec
+    float params0[4];         // x = heightScale, y = alpha, z = mode (0=pipe wall, 1=dome), w = rtvIsSrgb
+    float tintColor[4];       // rgb = ice-blue domain tint, w = glowMul
+};
+
+struct alignas(16) JcePostCBData {
+    float phaseParams[4];     // x = phase (1..6), y = phaseT (0..1), z = phaseElSec, w = totalElSec
+    float screenParams[4];    // x = 1/W, y = 1/H, z = W/H, w = rtvIsSrgb
+    float fxParams[4];        // x = flashAlpha, y = clickFlash, z = seedF, w = hasGlassNrm
 };
 
 constexpr size_t MAX_2D_VERTS   = 32768;
@@ -975,6 +992,283 @@ using FnDrawIndexed            = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,
 using FnDraw                   = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
 using FnDrawIndexedInstanced   = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
 using FnDrawInstanced          = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+// =========================================================================
+// Judgement Cut End (JCE, v0.4.0) 3D Ice-Blue Domain & Fullscreen Voronoi Shatter Shaders
+// =========================================================================
+const char* kShaderJceDomainSrc = R"(
+cbuffer JceDomainCB : register(b0) {
+    float4x4 viewProj;
+    float4   originAndRadius; // xyz = origin, w = radius
+    float4   camPosTime;      // xyz = camPos, w = timeSec
+    float4   params0;         // x = heightScale, y = alpha, z = mode (0=pipe wall, 1=dome), w = rtvIsSrgb
+    float4   tintColor;       // rgb = ice-blue tint, w = glowMul
+};
+Texture2D g_fractalTex  : register(t0);
+Texture2D g_causticsTex : register(t1);
+SamplerState g_samp     : register(s0);
+
+struct VS_IN {
+    float3 pos : POSITION;
+    float3 nrm : NORMAL;
+    float2 uv  : TEXCOORD0;
+};
+struct PS_IN {
+    float4 pos      : SV_POSITION;
+    float3 worldPos : TEXCOORD0;
+    float3 worldNrm : TEXCOORD1;
+    float2 uv       : TEXCOORD2;
+    float  localY   : TEXCOORD3;
+};
+
+PS_IN VS_JceDomain(VS_IN i) {
+    PS_IN o;
+    float r = originAndRadius.w;
+    float h = params0.x;
+    float3 lp = i.pos;
+    float3 wp;
+    if (params0.z < 0.5) {
+        // Cylindrical domain wall (jce_field_pipe): unit [-1..1] XZ, Y stretched upward
+        wp = originAndRadius.xyz + float3(lp.x * r, (lp.y + 0.5) * h, lp.z * r);
+        o.localY = saturate(lp.y * 0.5 + 0.5);
+    } else {
+        // Expanding shock dome (jc_prim_sphere)
+        wp = originAndRadius.xyz + float3(lp.x * r, lp.y * r * h, lp.z * r);
+        o.localY = saturate(lp.y * 0.5 + 0.5);
+    }
+    o.worldPos = wp;
+    o.worldNrm = normalize(i.nrm);
+    o.uv       = i.uv;
+    o.pos      = mul(float4(wp, 1.0), viewProj);
+    return o;
+}
+
+float4 PS_JceDomain(PS_IN i) : SV_TARGET {
+    float t = camPosTime.w;
+    float3 V = normalize(camPosTime.xyz - i.worldPos);
+    float3 N = normalize(i.worldNrm);
+    float fresnel = pow(saturate(1.0 - abs(dot(N, V))), 1.75);
+
+    float2 uvA = float2(i.uv.x * 4.0 + t * 0.08, i.uv.y * 2.0 - t * 0.55);
+    float2 uvB = float2(i.uv.x * 7.0 - t * 0.11, i.uv.y * 3.0 - t * 0.92);
+    float f1 = g_fractalTex.Sample(g_samp, uvA).r;
+    float f2 = g_fractalTex.Sample(g_samp, uvB).g;
+    float c1 = g_causticsTex.Sample(g_samp, float2(i.uv.x * 5.0 + t * 0.05, i.uv.y * 2.5 - t * 0.35)).r;
+    float energy = saturate(f1 * 0.55 + f2 * 0.45 + c1 * 0.40);
+
+    float vMask = smoothstep(0.0, 0.14, i.localY) * (1.0 - smoothstep(0.68, 1.0, i.localY));
+    float alpha = params0.y * vMask * (0.22 + 0.65 * energy + 0.55 * fresnel);
+    float3 col = lerp(float3(0.08, 0.42, 0.96), float3(0.76, 0.95, 1.0), saturate(energy * 0.75 + fresnel * 0.55));
+    col *= tintColor.rgb * tintColor.w;
+    if (params0.w > 0.5) {
+        col = pow(max(col, 0.0), 2.2);
+    }
+    return float4(col * alpha, saturate(alpha));
+}
+)";
+
+const char* kShaderJcePostSrc = R"(
+cbuffer JcePostCB : register(b0) {
+    float4 phaseParams;  // x = phase (1..6), y = phaseT (0..1), z = phaseElSec, w = totalElSec
+    float4 screenParams; // x = 1/W, y = 1/H, z = W/H, w = rtvIsSrgb
+    float4 fxParams;     // x = flashAlpha, y = clickFlash, z = seedF, w = hasGlassNrm
+};
+Texture2D g_sceneTex   : register(t0);
+Texture2D g_crackTex   : register(t1);
+Texture2D g_glassNrm   : register(t2);
+SamplerState g_samp    : register(s0);
+
+struct VS_OUT {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VS_OUT VS_JcePost(uint id : SV_VertexID) {
+    VS_OUT o;
+    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv  = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return o;
+}
+
+float2 hash22(float2 p, float seed) {
+    p += seed * 0.0173;
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+// Compute nearest & second-nearest Voronoi cell for razor-sharp spatial mirror shards
+void VoronoiShard(float2 uv, float aspect, float seed, out float2 bestId, out float edgeDist, out float2 cellCenterUv) {
+    float2 grid = float2(7.0 * aspect, 7.0);
+    float2 p = uv * grid;
+    float2 n = floor(p);
+    float2 f = frac(p);
+
+    float md1 = 8.0;
+    float md2 = 8.0;
+    float2 id1 = float2(0.0, 0.0);
+    float2 pt1 = float2(0.0, 0.0);
+
+    [unroll]
+    for (int j = -1; j <= 1; ++j) {
+        [unroll]
+        for (int i = -1; i <= 1; ++i) {
+            float2 g = float2(float(i), float(j));
+            float2 o = hash22(n + g, seed);
+            float2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < md1) {
+                md2 = md1;
+                md1 = d;
+                id1 = n + g;
+                pt1 = (n + g + o) / grid;
+            } else if (d < md2) {
+                md2 = d;
+            }
+        }
+    }
+    bestId = id1;
+    edgeDist = sqrt(md2) - sqrt(md1);
+    cellCenterUv = pt1;
+}
+
+float3 SampleSceneLin(float2 uv) {
+    float3 c = g_sceneTex.Sample(g_samp, saturate(uv)).rgb;
+    return c;
+}
+
+float4 PS_JcePost(VS_OUT i) : SV_TARGET {
+    float phase   = phaseParams.x;
+    float phaseT  = phaseParams.y;
+    float pEl     = phaseParams.z;
+    float tAll    = phaseParams.w;
+    float aspect  = screenParams.z;
+    float seed    = fxParams.z;
+    float2 uv     = i.uv;
+    float2 fromC  = uv - float2(0.5, 0.5);
+    float  rDist  = length(float2(fromC.x * aspect, fromC.y));
+    float2 rDir   = (rDist > 1e-4) ? normalize(fromC) : float2(1.0, 0.0);
+
+    float3 col = SampleSceneLin(uv);
+
+    if (phase < 1.5) {
+        // Phase 1: Expanding ice-blue domain pressure + radial micro-dispersion + initial flash
+        float vig = smoothstep(0.28, 0.92, rDist) * (0.35 + 0.45 * phaseT);
+        float ca  = (0.002 + 0.005 * phaseT) * smoothstep(0.18, 0.85, rDist);
+        col.r = SampleSceneLin(uv + rDir * ca).r;
+        col.b = SampleSceneLin(uv - rDir * ca).b;
+        col   = lerp(col, col * float3(0.58, 0.82, 1.18), vig * 0.72);
+        col  += float3(0.22, 0.65, 1.0) * (vig * 0.16);
+        col  += float3(0.68, 0.92, 1.0) * (fxParams.x * 0.42);
+    } else if (phase < 2.5) {
+        // Phase 2: RGB oil-film dispersion wave + dual anamorphic laser bars + drop into midnight void
+        float waveEnv = sin(saturate(phaseT * 1.35) * 3.1415926);
+        float ripple  = sin(rDist * 28.0 - pEl * 26.0) * waveEnv;
+        float ca      = 0.018 * waveEnv + 0.006 * abs(ripple);
+        float2 uvR    = uv + float2(ca * 1.15, ripple * 0.008);
+        float2 uvG    = uv + float2(ripple * 0.006, -ca * 0.55);
+        float2 uvB    = uv - float2(ca * 1.25, ripple * 0.008);
+        col = float3(SampleSceneLin(uvR).r, SampleSceneLin(uvG).g, SampleSceneLin(uvB).b);
+
+        // Midnight indigo-black void darkening
+        float darkAmt = smoothstep(0.15, 0.85, phaseT);
+        float lum = dot(col, float3(0.299, 0.587, 0.114));
+        float3 voidCol = lerp(col, float3(lum * 0.35, lum * 0.52, lum * 1.15), 0.75) * (1.0 - 0.76 * darkAmt);
+        col = lerp(col, voidCol, darkAmt);
+
+        // Dual full-width anamorphic cyan-white laser bars
+        float bar1 = exp(-abs(uv.y - 0.52) * 58.0) * waveEnv;
+        float bar2 = exp(-abs(uv.y - 0.74) * 72.0) * waveEnv * 0.75;
+        col += float3(0.62, 0.94, 1.0) * (bar1 + bar2) * 0.95;
+        col += float3(0.80, 0.96, 1.0) * (fxParams.x * 0.38);
+    } else if (phase < 3.5) {
+        // Phase 3: Deep midnight void backdrop for full-screen 3-layer slash storm
+        float ca = 0.006 * (0.6 + 0.4 * sin(tAll * 38.0));
+        col.r = SampleSceneLin(uv + rDir * ca).r;
+        col.b = SampleSceneLin(uv - rDir * ca).b;
+        float lum = dot(col, float3(0.299, 0.587, 0.114));
+        float lift = smoothstep(0.82, 1.0, phaseT) * 0.42;
+        col = lerp(col, float3(lum * 0.28, lum * 0.45, lum * 1.05), 0.78) * (0.26 + lift);
+    } else if (phase < 4.5) {
+        // Phase 4: Frozen Voronoi polygonal mirror refraction + hard-edge 28-40px UV offset!
+        float2 cid, cCenter;
+        float edgeD;
+        VoronoiShard(uv, aspect, seed, cid, edgeD, cCenter);
+        float2 h = hash22(cid, seed + 19.7);
+        float2 shiftPx = (h - 0.5) * 68.0; // +/- 34 px clean hard-edge refraction offset
+        float2 refrUv  = uv + shiftPx * screenParams.xy;
+
+        float3 refrCol;
+        refrCol.r = SampleSceneLin(refrUv + float2(0.0022, 0.0)).r;
+        refrCol.g = SampleSceneLin(refrUv).g;
+        refrCol.b = SampleSceneLin(refrUv - float2(0.0022, 0.0)).b;
+
+        // Subtle cool steel-blue/violet facet tint + crisp white prism seam lines
+        float3 facetTint = lerp(float3(0.82, 0.92, 1.08), float3(0.92, 0.86, 1.12), h.x);
+        col = refrCol * facetTint * 0.88;
+        float seam = 1.0 - smoothstep(0.008, 0.032, edgeD);
+        float crackSample = g_crackTex.Sample(g_samp, uv * 1.25).r;
+        col += float3(0.72, 0.92, 1.0) * (seam * 0.65 + crackSample * 0.12);
+    } else if (phase < 5.5) {
+        // Phase 5: 0..0.06s click starburst -> 0.06..0.75s Voronoi mirror shards explode radially!
+        float2 cid, cCenter;
+        float edgeD;
+        VoronoiShard(uv, aspect, seed, cid, edgeD, cCenter);
+        float2 h = hash22(cid, seed + 19.7);
+
+        if (pEl < 0.060) {
+            // Frozen mirror right at the Noto "click" instant + horizontal flare
+            float2 refrUv = uv + (h - 0.5) * 68.0 * screenParams.xy;
+            col = SampleSceneLin(refrUv) * float3(0.86, 0.94, 1.10);
+            float seam = 1.0 - smoothstep(0.008, 0.035, edgeD);
+            col += float3(0.85, 0.96, 1.0) * seam * 0.95;
+        } else {
+            float blastT = saturate((pEl - 0.060) / 0.68);
+            float2 outDir = normalize(cCenter - float2(0.5, 0.5) + (h - 0.5) * 0.25);
+            float speed = 0.55 + 0.95 * h.y;
+            float2 shardUv = uv - outDir * (blastT * blastT * speed);
+            // Re-evaluate Voronoi at displaced coord to see if a flying mirror shard covers this pixel
+            float2 cid2, cCenter2;
+            float edgeD2;
+            VoronoiShard(shardUv, aspect, seed, cid2, edgeD2, cCenter2);
+            float2 h2 = hash22(cid2, seed + 19.7);
+            float shardFade = (1.0 - smoothstep(0.35, 0.95, blastT));
+            float gapMask = smoothstep(0.02 + blastT * 0.26, 0.06 + blastT * 0.30, edgeD2);
+
+            float3 realWorld = col;
+            float2 mirUv = saturate(shardUv + (h2 - 0.5) * 90.0 * screenParams.xy);
+            float3 shardCol = SampleSceneLin(mirUv) * float3(0.55, 0.72, 1.05);
+            float spec = 0.0;
+            if (fxParams.w > 0.5) {
+                float3 nrm = g_glassNrm.Sample(g_samp, frac(shardUv * 3.0 + h2)).xyz * 2.0 - 1.0;
+                spec = pow(saturate(dot(normalize(nrm), normalize(float3(0.4, 0.6, 0.7)))), 8.0) * 0.85;
+            }
+            float rim = (1.0 - smoothstep(0.02 + blastT * 0.26, 0.09 + blastT * 0.30, edgeD2)) * gapMask;
+            shardCol += float3(0.75, 0.93, 1.0) * (spec + rim * 0.9);
+            col = lerp(realWorld, shardCol, gapMask * shardFade * 0.88);
+        }
+
+        // Noto sheath-click starburst + full-width anamorphic cyan flare
+        float cf = fxParams.y;
+        if (cf > 0.01) {
+            float2 hiltUv = float2(0.42, 0.58);
+            float2 dH = uv - hiltUv;
+            float hBar = exp(-abs(dH.y) * 95.0) * exp(-abs(dH.x) * 2.2);
+            float vBar = exp(-abs(dH.x * aspect) * 65.0) * exp(-abs(dH.y) * 9.0);
+            float core = exp(-length(float2(dH.x * aspect, dH.y)) * 18.0);
+            col += float3(0.72, 0.96, 1.0) * (hBar * 1.15 + vBar * 0.85 + core * 1.4) * cf;
+        }
+        col += float3(0.75, 0.94, 1.0) * (fxParams.x * 0.28);
+    } else {
+        // Phase 6: Smooth settle back to natural world lighting
+        float fade = 1.0 - phaseT;
+        col = lerp(col, col * float3(0.92, 0.96, 1.04), fade * 0.35);
+    }
+
+    return float4(col, 1.0);
+}
+)";
+
 using FnOMSetRenderTargets     = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
 using FnClearDepthStencilView  = void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
 
@@ -1153,6 +1447,20 @@ ID3D11VertexShader*       g_vsLockOnRing = nullptr;
 ID3D11PixelShader*        g_psLockOnRing = nullptr;
 ID3D11Buffer*             g_cbLockOnRing = nullptr;
 
+// Judgement Cut End (JCE, v0.4.0) 3D Domain + Fullscreen Voronoi Shatter pipelines
+ID3D11VertexShader*       g_vsJceDomain  = nullptr;
+ID3D11PixelShader*        g_psJceDomain  = nullptr;
+ID3D11Buffer*             g_cbJceDomain  = nullptr;
+ID3D11VertexShader*       g_vsJcePost    = nullptr;
+ID3D11PixelShader*        g_psJcePost    = nullptr;
+ID3D11Buffer*             g_cbJcePost    = nullptr;
+ID3D11Buffer*             g_vbJcePipe    = nullptr;
+ID3D11Buffer*             g_ibJcePipe    = nullptr;
+UINT                      g_jcePipeIdx   = 0;
+ID3D11Buffer*             g_vbJceElec[2] = {};
+ID3D11Buffer*             g_ibJceElec[2] = {};
+UINT                      g_jceElecIdx[2]= {};
+
 struct Tex3DBatch {
     int   texSlot;
     int   mode;
@@ -1288,6 +1596,12 @@ void ReleaseAllResources() {
     SafeRelease(g_vsTex3D); SafeRelease(g_psTex3D); SafeRelease(g_ilTex3D);
     SafeRelease(g_vbTex3D); SafeRelease(g_cbTex3D);
     SafeRelease(g_vsLockOnRing); SafeRelease(g_psLockOnRing); SafeRelease(g_cbLockOnRing);
+    SafeRelease(g_vsJceDomain); SafeRelease(g_psJceDomain); SafeRelease(g_cbJceDomain);
+    SafeRelease(g_vsJcePost); SafeRelease(g_psJcePost); SafeRelease(g_cbJcePost);
+    SafeRelease(g_vbJcePipe); SafeRelease(g_ibJcePipe); g_jcePipeIdx = 0;
+    for (int i = 0; i < 2; ++i) {
+        SafeRelease(g_vbJceElec[i]); SafeRelease(g_ibJceElec[i]); g_jceElecIdx[i] = 0;
+    }
     YamatoUpgradeUI::UnbindWindow();
     YamatoHudDmc5::ResetOrbHudState();
     g_ui2D.Shutdown();
@@ -2047,7 +2361,7 @@ bool LoadYamatoVfxGpuAsset() {
     }
 
     uint32_t sphereVerts = 0;
-    for (uint32_t m = 0; m < meshCnt && m < static_cast<uint32_t>(1 + MAX_DEBRIS_MESHES); ++m) {
+    for (uint32_t m = 0; m < meshCnt && m < 12u; ++m) {
         size_t moff = 16u + size_t(texCnt) * 16u + size_t(m) * 24u;
         uint32_t vCnt = 0, iCnt = 0, vOff = 0, vBytes = 0, iOff = 0, iBytes = 0;
         std::memcpy(&vCnt,   buf.data() + moff + 0,  4);
@@ -2066,12 +2380,21 @@ bool LoadYamatoVfxGpuAsset() {
             }
             g_jcSphereIdx = iCnt;
             sphereVerts   = vCnt;
-        } else {
+        } else if (m <= static_cast<uint32_t>(MAX_DEBRIS_MESHES)) {
             uint32_t di = m - 1;
             if (!CreateImmutableMeshPair(buf.data() + vOff, vBytes, buf.data() + iOff, iBytes, &g_vbDebris[di], &g_ibDebris[di])) {
                 return false;
             }
             g_debrisIdxCnt[di] = iCnt;
+        } else if (m == 9) {
+            if (CreateImmutableMeshPair(buf.data() + vOff, vBytes, buf.data() + iOff, iBytes, &g_vbJcePipe, &g_ibJcePipe)) {
+                g_jcePipeIdx = iCnt;
+            }
+        } else if (m == 10 || m == 11) {
+            uint32_t ei = m - 10;
+            if (CreateImmutableMeshPair(buf.data() + vOff, vBytes, buf.data() + iOff, iBytes, &g_vbJceElec[ei], &g_ibJceElec[ei])) {
+                g_jceElecIdx[ei] = iCnt;
+            }
         }
     }
 
@@ -2383,6 +2706,34 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
                 LogMsg("WARNING: Failed to compile kShaderGlassShardSrc!");
             }
             if (bSh) bSh->Release();
+
+            ID3DBlob* bJd = nullptr;
+            if (compileVS(kShaderJceDomainSrc, "VS_JceDomain", &g_vsJceDomain, &bJd) &&
+                compilePS(kShaderJceDomainSrc, "PS_JceDomain", &g_psJceDomain)) {
+                D3D11_BUFFER_DESC cbj{};
+                cbj.ByteWidth      = sizeof(JceDomainCBData);
+                cbj.Usage          = D3D11_USAGE_DYNAMIC;
+                cbj.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+                cbj.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                g_dev->CreateBuffer(&cbj, nullptr, &g_cbJceDomain);
+            } else {
+                LogMsg("WARNING: Failed to compile kShaderJceDomainSrc!");
+            }
+            if (bJd) bJd->Release();
+
+            ID3DBlob* bJp = nullptr;
+            if (compileVS(kShaderJcePostSrc, "VS_JcePost", &g_vsJcePost, &bJp) &&
+                compilePS(kShaderJcePostSrc, "PS_JcePost", &g_psJcePost)) {
+                D3D11_BUFFER_DESC cbp{};
+                cbp.ByteWidth      = sizeof(JcePostCBData);
+                cbp.Usage          = D3D11_USAGE_DYNAMIC;
+                cbp.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+                cbp.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                g_dev->CreateBuffer(&cbp, nullptr, &g_cbJcePost);
+            } else {
+                LogMsg("WARNING: Failed to compile kShaderJcePostSrc!");
+            }
+            if (bJp) bJp->Release();
 
             float oneDepth = 1.0f;
             D3D11_TEXTURE2D_DESC ftd{};
@@ -3822,7 +4173,7 @@ void DrawTex3DBatches(const std::vector<Tex3DBatch>& batches, const float vpMtx[
         g_ctx->OMSetBlendState(wantAdd ? g_blendAdd : g_blendAlpha, zeroBF, 0xFFFFFFFF);
         for (const auto& b : batches) {
             if (b.additive != wantAdd || b.verts.empty()) continue;
-            if (b.texSlot < 0 || b.texSlot >= VFX_TEX_COUNT || !g_vfxTexSRV[b.texSlot]) continue;
+            if (b.texSlot < 0 || static_cast<size_t>(b.texSlot) >= g_vfxAllSRVs.size() || !g_vfxAllSRVs[static_cast<size_t>(b.texSlot)]) continue;
 
             Tex3DCBData cb{};
             std::memcpy(cb.viewProj, vpMtx, sizeof(cb.viewProj));
@@ -3840,7 +4191,8 @@ void DrawTex3DBatches(const std::vector<Tex3DBatch>& batches, const float vpMtx[
                 size_t cnt = std::min(b.verts.size(), MAX_TEX3D_V);
                 std::memcpy(mpV.pData, b.verts.data(), cnt * sizeof(TexVertex3D));
                 g_ctx->Unmap(g_vbTex3D, 0);
-                g_ctx->PSSetShaderResources(0, 1, &g_vfxTexSRV[b.texSlot]);
+                ID3D11ShaderResourceView* texSrv = g_vfxAllSRVs[static_cast<size_t>(b.texSlot)];
+                g_ctx->PSSetShaderResources(0, 1, &texSrv);
                 g_ctx->Draw(static_cast<UINT>(cnt), 0);
             }
         }
@@ -4022,6 +4374,411 @@ void HandleTuningMenuKeys() {
         else if (g_menuRow == 5) { SaveConfig(); SetStatusToast("SAVED TO DMC5_YAMATO.INI", 1600); }
     }
     g_upWas = up; g_dnWas = dn; g_ltWas = lt; g_rtWas = rt;
+}
+
+// =========================================================================
+// Judgement Cut End (JCE, v0.4.0) 3D World Domain, Fullscreen Voronoi Post,
+// 3-Layer Spatial Slash Storm & 3D Foreground Glass Shatter Shards
+// =========================================================================
+static uint32_t JceHashU32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static float JceHash01(uint32_t seed, uint32_t idx) {
+    return static_cast<float>(JceHashU32(seed ^ (idx * 0x9E3779B9u)) & 0x00FFFFFFu) / 16777216.0f;
+}
+
+static void PushGroundQuadBatch(std::vector<Tex3DBatch>& batches, int texSlot, int mode,
+                                const Vec3& center, float radius, float rotRad,
+                                float r, float g, float b, float a) {
+    if (radius <= 0.05f || a <= 0.005f) return;
+    Tex3DBatch batch{};
+    batch.texSlot  = texSlot;
+    batch.mode     = mode;
+    batch.additive = true;
+    batch.auxParam = 0.0f;
+
+    float cs = std::cos(rotRad), sn = std::sin(rotRad);
+    Vec3 ax = {cs * radius, 0.0f, sn * radius};
+    Vec3 az = {-sn * radius, 0.0f, cs * radius};
+    Vec3 p0 = {center.x - ax.x - az.x, center.y, center.z - ax.z - az.z};
+    Vec3 p1 = {center.x + ax.x - az.x, center.y, center.z + ax.z - az.z};
+    Vec3 p2 = {center.x + ax.x + az.x, center.y, center.z + ax.z + az.z};
+    Vec3 p3 = {center.x - ax.x + az.x, center.y, center.z - ax.z + az.z};
+
+    TexVertex3D v0{p0.x, p0.y, p0.z, 0.0f, 0.0f, r, g, b, a};
+    TexVertex3D v1{p1.x, p1.y, p1.z, 1.0f, 0.0f, r, g, b, a};
+    TexVertex3D v2{p2.x, p2.y, p2.z, 1.0f, 1.0f, r, g, b, a};
+    TexVertex3D v3{p3.x, p3.y, p3.z, 0.0f, 1.0f, r, g, b, a};
+    batch.verts = {v0, v1, v2, v0, v2, v3};
+    batches.push_back(std::move(batch));
+}
+
+void DrawJce3DWorldEffects(const RenderFrameSnapshot& snap) {
+    const auto& jce = snap.jce;
+    if (jce.phase != JcePhase::ChargeDomain && jce.phase != JcePhase::BurstVoid) return;
+    if (!g_vfxGpuReady || !snap.hasCamera) return;
+
+    float vpFlat[16];
+    std::memcpy(vpFlat, snap.viewProj.m, sizeof(vpFlat));
+    std::vector<Tex3DBatch> groundBatches;
+    Vec3 groundPos = {jce.originWorld.x, jce.originWorld.y + 0.08f, jce.originWorld.z};
+
+    if (jce.phase == JcePhase::ChargeDomain) {
+        float expandT = std::min(1.0f, jce.phaseElSec / 0.48f);
+        float easeOut = 1.0f - (1.0f - expandT) * (1.0f - expandT) * (1.0f - expandT);
+        float curR    = 1.4f + (jce.fieldRadius - 1.4f) * easeOut;
+
+        // 1. Ground ice-blue caustics crack & inward vortex disc
+        if (static_cast<size_t>(VFX_JCE_WATER_CAUSTICS) < g_vfxAllSRVs.size()) {
+            PushGroundQuadBatch(groundBatches, VFX_JCE_WATER_CAUSTICS, 0,
+                                groundPos, std::min(curR * 0.85f, jce.attackRadius * 1.15f),
+                                -jce.phaseElSec * 0.65f, 0.32f, 0.82f, 1.0f, 0.72f);
+        }
+        if (static_cast<size_t>(VFX_JCE_MAGIC_CIRCLE) < g_vfxAllSRVs.size()) {
+            PushGroundQuadBatch(groundBatches, VFX_JCE_MAGIC_CIRCLE, 0,
+                                {groundPos.x, groundPos.y + 0.03f, groundPos.z},
+                                2.4f + 1.8f * easeOut, jce.phaseElSec * 1.45f,
+                                0.45f, 0.90f, 1.0f, 0.68f * (0.4f + 0.6f * jce.phaseT));
+        }
+        if (!groundBatches.empty()) {
+            DrawTex3DBatches(groundBatches, vpFlat, true);
+        }
+
+        // 2. Boss pl0300 Expanding Shock Dome (jc_prim_sphere) + Giant Cylindrical Domain Wall (jce_field_pipe)
+        if (g_vsJceDomain && g_psJceDomain && g_cbJceDomain && g_ilBlade &&
+            g_vfxTexSRV[VFX_PL0300_FRACTAL]) {
+            ID3D11ShaderResourceView* caustSrv =
+                (static_cast<size_t>(VFX_JCE_WATER_CAUSTICS) < g_vfxAllSRVs.size() && g_vfxAllSRVs[VFX_JCE_WATER_CAUSTICS])
+                    ? g_vfxAllSRVs[VFX_JCE_WATER_CAUSTICS]
+                    : g_vfxTexSRV[VFX_PL0300_FRACTAL];
+            ID3D11ShaderResourceView* srvs[2] = {g_vfxTexSRV[VFX_PL0300_FRACTAL], caustSrv};
+            FLOAT zeroBF[4] = {0, 0, 0, 0};
+
+            g_ctx->VSSetShader(g_vsJceDomain, nullptr, 0);
+            g_ctx->PSSetShader(g_psJceDomain, nullptr, 0);
+            g_ctx->IASetInputLayout(g_ilBlade);
+            g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_ctx->VSSetConstantBuffers(0, 1, &g_cbJceDomain);
+            g_ctx->PSSetConstantBuffers(0, 1, &g_cbJceDomain);
+            g_ctx->PSSetShaderResources(0, 2, srvs);
+            g_ctx->PSSetSamplers(0, 1, &g_sampLinear);
+            g_ctx->OMSetBlendState(g_blendAdd, zeroBF, 0xFFFFFFFF);
+            g_ctx->OMSetDepthStencilState(g_dss3DReadOnly, 0);
+            g_ctx->RSSetState(g_rsNoCull);
+
+            UINT st = sizeof(Vertex3D), of = 0;
+
+            // Expanding dome during initial 0.00..0.65s blast
+            if (jce.phaseElSec < 0.65f && g_vbJcSphere && g_ibJcSphere && g_jcSphereIdx > 0) {
+                float domeT = jce.phaseElSec / 0.65f;
+                float domeAlpha = (1.0f - domeT * domeT) * 0.85f;
+                JceDomainCBData cb{};
+                std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
+                cb.originAndRadius[0] = jce.originWorld.x;
+                cb.originAndRadius[1] = jce.originWorld.y + 0.5f;
+                cb.originAndRadius[2] = jce.originWorld.z;
+                cb.originAndRadius[3] = 1.2f + jce.fieldRadius * (1.0f - (1.0f - domeT) * (1.0f - domeT));
+                cb.camPosTime[0] = snap.camPos.x; cb.camPosTime[1] = snap.camPos.y;
+                cb.camPosTime[2] = snap.camPos.z; cb.camPosTime[3] = jce.totalElSec;
+                cb.params0[0] = 0.72f; cb.params0[1] = domeAlpha; cb.params0[2] = 1.0f;
+                cb.params0[3] = g_rtvIsSrgb ? 1.0f : 0.0f;
+                cb.tintColor[0] = 0.55f; cb.tintColor[1] = 0.92f; cb.tintColor[2] = 1.0f; cb.tintColor[3] = 1.65f;
+
+                D3D11_MAPPED_SUBRESOURCE mp{};
+                if (SUCCEEDED(g_ctx->Map(g_cbJceDomain, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+                    std::memcpy(mp.pData, &cb, sizeof(cb));
+                    g_ctx->Unmap(g_cbJceDomain, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vbJcSphere, &st, &of);
+                    g_ctx->IASetIndexBuffer(g_ibJcSphere, DXGI_FORMAT_R16_UINT, 0);
+                    g_ctx->DrawIndexed(g_jcSphereIdx, 0, 0);
+                }
+            }
+
+            // Giant cylindrical energy barrier wall (jce_field_pipe)
+            if (g_vbJcePipe && g_ibJcePipe && g_jcePipeIdx > 0) {
+                JceDomainCBData cb{};
+                std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
+                cb.originAndRadius[0] = jce.originWorld.x;
+                cb.originAndRadius[1] = jce.originWorld.y - 1.5f;
+                cb.originAndRadius[2] = jce.originWorld.z;
+                cb.originAndRadius[3] = curR;
+                cb.camPosTime[0] = snap.camPos.x; cb.camPosTime[1] = snap.camPos.y;
+                cb.camPosTime[2] = snap.camPos.z; cb.camPosTime[3] = jce.totalElSec;
+                cb.params0[0] = 24.0f; cb.params0[1] = 0.78f; cb.params0[2] = 0.0f;
+                cb.params0[3] = g_rtvIsSrgb ? 1.0f : 0.0f;
+                cb.tintColor[0] = 0.38f; cb.tintColor[1] = 0.84f; cb.tintColor[2] = 1.0f; cb.tintColor[3] = 1.45f;
+
+                D3D11_MAPPED_SUBRESOURCE mp{};
+                if (SUCCEEDED(g_ctx->Map(g_cbJceDomain, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+                    std::memcpy(mp.pData, &cb, sizeof(cb));
+                    g_ctx->Unmap(g_cbJceDomain, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vbJcePipe, &st, &of);
+                    g_ctx->IASetIndexBuffer(g_ibJcePipe, DXGI_FORMAT_R16_UINT, 0);
+                    g_ctx->DrawIndexed(g_jcePipeIdx, 0, 0);
+                }
+            }
+        }
+    } else if (jce.phase == JcePhase::BurstVoid) {
+        // Phase 2: Spinning 2048x2048 cyan magic circle beneath Vergil's feet
+        if (static_cast<size_t>(VFX_JCE_MAGIC_CIRCLE) < g_vfxAllSRVs.size()) {
+            float fade = 1.0f - jce.phaseT;
+            PushGroundQuadBatch(groundBatches, VFX_JCE_MAGIC_CIRCLE, 0,
+                                {groundPos.x, groundPos.y + 0.05f, groundPos.z},
+                                4.6f * (0.75f + 0.45f * jce.phaseT), jce.totalElSec * 3.8f,
+                                0.55f, 0.96f, 1.0f, 0.95f * fade);
+            DrawTex3DBatches(groundBatches, vpFlat, true);
+        }
+    }
+}
+
+void DrawJcePostProcess(const RenderFrameSnapshot& snap) {
+    if (snap.jce.phase == JcePhase::Idle || !g_vsJcePost || !g_psJcePost || !g_cbJcePost || !g_sceneCopySRV) {
+        return;
+    }
+    ID3D11ShaderResourceView* crackSrv = g_vfxTexSRV[VFX_GLASS_0000] ? g_vfxTexSRV[VFX_GLASS_0000] : g_sceneCopySRV;
+    bool hasNrm = (static_cast<size_t>(VFX_JCE_GLASS_NRM) < g_vfxAllSRVs.size() && g_vfxAllSRVs[VFX_JCE_GLASS_NRM] != nullptr);
+    ID3D11ShaderResourceView* nrmSrv = hasNrm ? g_vfxAllSRVs[VFX_JCE_GLASS_NRM] : crackSrv;
+    ID3D11ShaderResourceView* srvs[3] = {g_sceneCopySRV, crackSrv, nrmSrv};
+
+    JcePostCBData cb{};
+    cb.phaseParams[0]  = static_cast<float>(static_cast<int32_t>(snap.jce.phase));
+    cb.phaseParams[1]  = snap.jce.phaseT;
+    cb.phaseParams[2]  = snap.jce.phaseElSec;
+    cb.phaseParams[3]  = snap.jce.totalElSec;
+    cb.screenParams[0] = (g_screenW > 1.0f) ? (1.0f / g_screenW) : 0.0f;
+    cb.screenParams[1] = (g_screenH > 1.0f) ? (1.0f / g_screenH) : 0.0f;
+    cb.screenParams[2] = (g_screenH > 1.0f) ? (g_screenW / g_screenH) : 1.7777f;
+    cb.screenParams[3] = g_rtvIsSrgb ? 1.0f : 0.0f;
+    cb.fxParams[0]     = snap.jce.flashAlpha;
+    cb.fxParams[1]     = snap.jce.clickFlash;
+    cb.fxParams[2]     = static_cast<float>(snap.jce.seed & 0xFFFFu);
+    cb.fxParams[3]     = hasNrm ? 1.0f : 0.0f;
+
+    D3D11_MAPPED_SUBRESOURCE mp{};
+    if (FAILED(g_ctx->Map(g_cbJcePost, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) return;
+    std::memcpy(mp.pData, &cb, sizeof(cb));
+    g_ctx->Unmap(g_cbJcePost, 0);
+
+    FLOAT zeroBF[4] = {0, 0, 0, 0};
+    g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_ctx->VSSetShader(g_vsJcePost, nullptr, 0);
+    g_ctx->PSSetShader(g_psJcePost, nullptr, 0);
+    g_ctx->PSSetConstantBuffers(0, 1, &g_cbJcePost);
+    g_ctx->PSSetShaderResources(0, 3, srvs);
+    g_ctx->PSSetSamplers(0, 1, &g_sampClamp);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->OMSetBlendState(nullptr, zeroBF, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_dssNoDepth, 0);
+    g_ctx->RSSetState(g_rsNoCull);
+    g_ctx->Draw(3, 0);
+
+    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+    g_ctx->PSSetShaderResources(0, 3, nullSrvs);
+}
+
+static void PushSlashQuad2D(std::vector<Vertex2D>& out,
+                            float x0, float y0, float x1, float y1,
+                            float halfWidthPx,
+                            float r, float g, float b, float a) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = std::hypot(dx, dy);
+    if (len < 1.0f) return;
+    float nx = (-dy / len) * halfWidthPx;
+    float ny = ( dx / len) * halfWidthPx;
+
+    auto toNdc = [](float px, float py, float& ox, float& oy) {
+        ox = (px / std::max(1.0f, g_screenW)) * 2.0f - 1.0f;
+        oy = 1.0f - (py / std::max(1.0f, g_screenH)) * 2.0f;
+    };
+    float ax, ay, bx, by, cx, cy, ex, ey;
+    toNdc(x0 + nx, y0 + ny, ax, ay);
+    toNdc(x0 - nx, y0 - ny, bx, by);
+    toNdc(x1 - nx, y1 - ny, cx, cy);
+    toNdc(x1 + nx, y1 + ny, ex, ey);
+
+    out.push_back({ax, ay, r, g, b, a});
+    out.push_back({bx, by, r, g, b, a});
+    out.push_back({cx, cy, r, g, b, a});
+    out.push_back({ax, ay, r, g, b, a});
+    out.push_back({cx, cy, r, g, b, a});
+    out.push_back({ex, ey, r, g, b, a});
+}
+
+void DrawJceScreenSlashStorm(const RenderFrameSnapshot& snap) {
+    if (snap.jce.phase != JcePhase::SlashStorm || !g_vs2D || !g_ps2D || !g_il2D || !g_vb2D) return;
+    const float t  = snap.jce.phaseT;
+    const float el = snap.jce.phaseElSec;
+    const uint32_t seed = snap.jce.seed;
+
+    std::vector<Vertex2D> darkVerts;
+    std::vector<Vertex2D> glowVerts;
+    darkVerts.reserve(2048);
+    glowVerts.reserve(4096);
+
+    // 44 staggered 3-layer spatial slash streaks across the 1.23s storm
+    constexpr int kTotalSlashes = 44;
+    for (int i = 0; i < kTotalSlashes; ++i) {
+        float spawnT = JceHash01(seed + 101u, static_cast<uint32_t>(i)) * 0.78f;
+        float life   = 0.16f + 0.22f * JceHash01(seed + 202u, static_cast<uint32_t>(i));
+        float age    = (t - spawnT) / life;
+        if (age < 0.0f || age > 1.0f) continue;
+
+        float env = std::sin(age * 3.1415926f);
+        float drawProg = std::min(1.0f, age * 4.5f);
+
+        float cx = (0.08f + 0.84f * JceHash01(seed + 303u, static_cast<uint32_t>(i))) * g_screenW;
+        float cy = (0.08f + 0.84f * JceHash01(seed + 404u, static_cast<uint32_t>(i))) * g_screenH;
+        float ang = JceHash01(seed + 505u, static_cast<uint32_t>(i)) * 3.1415926f;
+        float halfLen = (0.48f + 0.52f * JceHash01(seed + 606u, static_cast<uint32_t>(i))) * std::hypot(g_screenW, g_screenH) * 0.55f;
+
+        float dx = std::cos(ang) * halfLen;
+        float dy = std::sin(ang) * halfLen;
+        float x0 = cx - dx;
+        float y0 = cy - dy;
+        float x1 = x0 + (2.0f * dx) * drawProg;
+        float y1 = y0 + (2.0f * dy) * drawProg;
+
+        // Layer C: Deep indigo-black shadow tear backing
+        PushSlashQuad2D(darkVerts, x0, y0, x1, y1, (14.0f + 12.0f * env), 0.04f, 0.06f, 0.18f, 0.72f * env);
+
+        bool isJagged = (i % 3 == 0);
+        if (isJagged) {
+            // Layer B: Jagged lightning fracture spatial crack (5 segments)
+            float px = x0, py = y0;
+            float perpX = -std::sin(ang), perpY = std::cos(ang);
+            for (int seg = 1; seg <= 5; ++seg) {
+                float u = static_cast<float>(seg) / 5.0f;
+                float jit = (seg == 5) ? 0.0f : ((JceHash01(seed + 707u + seg * 31u, static_cast<uint32_t>(i)) - 0.5f) * 34.0f);
+                float nx = x0 + (x1 - x0) * u + perpX * jit;
+                float ny = y0 + (y1 - y0) * u + perpY * jit;
+                PushSlashQuad2D(glowVerts, px, py, nx, ny, 7.0f * env, 0.35f, 0.72f, 1.0f, 0.65f * env);
+                PushSlashQuad2D(glowVerts, px, py, nx, ny, 2.2f * env, 0.96f, 0.99f, 1.0f, 0.98f * env);
+                px = nx; py = ny;
+            }
+        } else {
+            // Layer A: Razor incandescent white-core + ice-blue / violet outer bloom beam
+            bool violet = (i % 5 == 0);
+            float gr = violet ? 0.62f : 0.28f;
+            float gg = violet ? 0.48f : 0.80f;
+            float gb = 1.0f;
+            PushSlashQuad2D(glowVerts, x0, y0, x1, y1, (9.0f * env + 1.5f), gr, gg, gb, 0.58f * env);
+            PushSlashQuad2D(glowVerts, x0, y0, x1, y1, (2.4f * env + 0.8f), 0.98f, 0.99f, 1.0f, 0.98f * env);
+        }
+    }
+    (void)el;
+
+    auto flushList = [](const std::vector<Vertex2D>& verts, ID3D11BlendState* blend) {
+        if (verts.empty()) return;
+        size_t cnt = std::min(verts.size(), MAX_2D_VERTS);
+        D3D11_MAPPED_SUBRESOURCE mv{};
+        if (FAILED(g_ctx->Map(g_vb2D, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) return;
+        std::memcpy(mv.pData, verts.data(), cnt * sizeof(Vertex2D));
+        g_ctx->Unmap(g_vb2D, 0);
+        FLOAT zeroBF[4] = {0, 0, 0, 0};
+        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+        g_ctx->VSSetShader(g_vs2D, nullptr, 0);
+        g_ctx->PSSetShader(g_ps2D, nullptr, 0);
+        g_ctx->IASetInputLayout(g_il2D);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        UINT st = sizeof(Vertex2D), of = 0;
+        g_ctx->IASetVertexBuffers(0, 1, &g_vb2D, &st, &of);
+        g_ctx->OMSetBlendState(blend, zeroBF, 0xFFFFFFFF);
+        g_ctx->OMSetDepthStencilState(g_dssNoDepth, 0);
+        g_ctx->Draw(static_cast<UINT>(cnt), 0);
+    };
+
+    flushList(darkVerts, g_blendAlpha);
+    flushList(glowVerts, g_blendAdd);
+}
+
+void DrawJceForegroundGlassShards(const RenderFrameSnapshot& snap, const Vec3& camR, const Vec3& camU, const Vec3& camF) {
+    if (snap.jce.phase != JcePhase::ShatterFin || snap.jce.phaseElSec < 0.060f) return;
+    if (!g_debrisReady || !g_sceneCopySRV || !g_vsShard || !g_psShard || !g_ilBlade || !g_cbShard ||
+        !g_vfxTexSRV[VFX_GLASS_DEBRIS_ALB]) {
+        return;
+    }
+    float blastT = std::max(0.0f, std::min(1.0f, (snap.jce.phaseElSec - 0.060f) / 0.68f));
+    float alpha  = (1.0f - blastT * blastT) * 0.92f;
+    if (alpha <= 0.02f) return;
+
+    ID3D11ShaderResourceView* depthSrv = (g_hasCompositedDepth && g_sceneDepthSRV) ? g_sceneDepthSRV : g_fallbackDepthSRV;
+    ID3D11ShaderResourceView* srvs[3]  = {g_sceneCopySRV, depthSrv, g_vfxTexSRV[VFX_GLASS_DEBRIS_ALB]};
+    ID3D11SamplerState* samps[2]       = {g_sampLinear, g_sampClamp};
+    FLOAT zeroBF[4] = {0, 0, 0, 0};
+
+    g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_ctx->VSSetShader(g_vsShard, nullptr, 0);
+    g_ctx->PSSetShader(g_psShard, nullptr, 0);
+    g_ctx->IASetInputLayout(g_ilBlade);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetConstantBuffers(0, 1, &g_cbShard);
+    g_ctx->PSSetConstantBuffers(0, 1, &g_cbShard);
+    g_ctx->PSSetShaderResources(0, 3, srvs);
+    g_ctx->PSSetSamplers(0, 2, samps);
+    g_ctx->OMSetBlendState(g_blendAlpha, zeroBF, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_dssNoDepth, 0);
+    g_ctx->RSSetState(g_rsNoCull);
+
+    UINT st = sizeof(Vertex3D), of = 0;
+    constexpr int kShardCount = 36;
+    uint32_t seed = snap.jce.seed ^ 0x4F1BBCDCu;
+    for (int i = 0; i < kShardCount; ++i) {
+        int mi = i % MAX_DEBRIS_MESHES;
+        if (!g_vbDebris[mi] || !g_ibDebris[mi] || g_debrisIdxCnt[mi] == 0) continue;
+
+        float sx = (JceHash01(seed + 11u, static_cast<uint32_t>(i)) - 0.5f) * 2.2f;
+        float sy = (JceHash01(seed + 23u, static_cast<uint32_t>(i)) - 0.5f) * 1.4f;
+        float sz = 1.6f + JceHash01(seed + 37u, static_cast<uint32_t>(i)) * 3.8f;
+
+        float outMul = 1.0f + blastT * (2.6f + 2.8f * JceHash01(seed + 53u, static_cast<uint32_t>(i)));
+        float dropY  = -blastT * blastT * (0.9f + 1.4f * JceHash01(seed + 71u, static_cast<uint32_t>(i)));
+        float fwdZ   = sz - blastT * (1.2f + 1.6f * JceHash01(seed + 89u, static_cast<uint32_t>(i)));
+        if (fwdZ < 0.25f) continue;
+
+        Vec3 wp = {
+            snap.camPos.x + camF.x * fwdZ + camR.x * (sx * outMul) + camU.x * (sy * outMul + dropY),
+            snap.camPos.y + camF.y * fwdZ + camR.y * (sx * outMul) + camU.y * (sy * outMul + dropY),
+            snap.camPos.z + camF.z * fwdZ + camR.z * (sx * outMul) + camU.z * (sy * outMul + dropY)
+        };
+
+        float sc = 0.22f + 0.34f * JceHash01(seed + 97u, static_cast<uint32_t>(i));
+        float rx = JceHash01(seed + 113u, static_cast<uint32_t>(i)) * 6.283f + blastT * 9.5f;
+        float ry = JceHash01(seed + 131u, static_cast<uint32_t>(i)) * 6.283f + blastT * 7.2f;
+        float cx = std::cos(rx), snx = std::sin(rx);
+        float cy = std::cos(ry), sny = std::sin(ry);
+
+        GlassShardCBData cb{};
+        cb.worldMtx[0]  =  cy * sc;       cb.worldMtx[1]  = 0.0f;      cb.worldMtx[2]  = -sny * sc;      cb.worldMtx[3]  = 0.0f;
+        cb.worldMtx[4]  =  sny * snx * sc;cb.worldMtx[5]  = cx * sc;   cb.worldMtx[6]  =  cy * snx * sc; cb.worldMtx[7]  = 0.0f;
+        cb.worldMtx[8]  =  sny * cx * sc; cb.worldMtx[9]  = -snx * sc; cb.worldMtx[10] =  cy * cx * sc;  cb.worldMtx[11] = 0.0f;
+        cb.worldMtx[12] =  wp.x;          cb.worldMtx[13] = wp.y;      cb.worldMtx[14] =  wp.z;          cb.worldMtx[15] = 1.0f;
+        std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
+        cb.camPosAlpha[0] = snap.camPos.x; cb.camPosAlpha[1] = snap.camPos.y;
+        cb.camPosAlpha[2] = snap.camPos.z; cb.camPosAlpha[3] = alpha;
+        cb.tintParams[0]  = 0.42f; cb.tintParams[1] = 0.72f; cb.tintParams[2] = 1.0f; cb.tintParams[3] = 0.085f;
+        cb.screenSize[0]  = (g_screenW > 1.0f) ? (1.0f / g_screenW) : 0.0f;
+        cb.screenSize[1]  = (g_screenH > 1.0f) ? (1.0f / g_screenH) : 0.0f;
+        cb.screenSize[2]  = (g_screenH > 1.0f) ? (g_screenW / g_screenH) : 1.7777f;
+        cb.screenSize[3]  = g_rtvIsSrgb ? 1.0f : 0.0f;
+
+        D3D11_MAPPED_SUBRESOURCE mp{};
+        if (SUCCEEDED(g_ctx->Map(g_cbShard, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+            std::memcpy(mp.pData, &cb, sizeof(cb));
+            g_ctx->Unmap(g_cbShard, 0);
+            g_ctx->IASetVertexBuffers(0, 1, &g_vbDebris[mi], &st, &of);
+            g_ctx->IASetIndexBuffer(g_ibDebris[mi], DXGI_FORMAT_R16_UINT, 0);
+            g_ctx->DrawIndexed(g_debrisIdxCnt[mi], 0, 0);
+        }
+    }
+    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+    g_ctx->PSSetShaderResources(0, 3, nullSrvs);
 }
 
 void DrawLockOnRing2D(const RenderFrameSnapshot& snap) {
@@ -4338,6 +5095,7 @@ void RenderFrame(IDXGISwapChain* sc) {
 
     bool has3DBlades   = gameplayOk && g_bladeGpuReady && !snap.blades.empty();
     bool hasSpheres    = gameplayOk && !sortedSpheres.empty();
+    bool hasJce        = gameplayOk && (snap.jce.phase != JcePhase::Idle);
     bool hasBladeTrl   = gameplayOk && !g_verts3DAdd.empty();
     bool has3DBurst    = gameplayOk && holdingYam && g_vfxGpuReady && !g_vfx3DBatches.empty();
     bool hasTex2D      = gameplayOk && holdingYam && g_vfxGpuReady && !g_vfx2DBatches.empty();
@@ -4346,7 +5104,7 @@ void RenderFrame(IDXGISwapChain* sc) {
                          g_vsLockOnRing && g_psLockOnRing && g_cbLockOnRing && g_blendPremul;
     bool has2D         = !g_verts2D.empty();
     bool hasUi2D       = g_ui2D.IsReady() && g_ui2D.HasQueuedDraws();
-    if (!has3DBlades && !hasSpheres && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D) {
+    if (!has3DBlades && !hasSpheres && !hasJce && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D) {
         ResetFrameDepthTracking();
         g_inOurRender = false;
         return;
@@ -4414,7 +5172,7 @@ void RenderFrame(IDXGISwapChain* sc) {
     // -----------------------------------------------------------------
     // Pass 1: Real Scene + 1P Depth Occlusion -> GrabPass -> Mirage Blades -> Burst -> Per-Sphere VFX
     // -----------------------------------------------------------------
-    if (has3DBlades || hasSpheres || hasBladeTrl || has3DBurst) {
+    if (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst) {
         const Vec3* firstSpCenter = sortedSpheres.empty() ? nullptr : &sortedSpheres.back().sp->center;
         ID3D11DepthStencilView* activeDSV = nullptr;
         if (CompositeCapturedSceneDepth(snap, !gameplayOk, firstSpCenter) && g_workingDSV) {
@@ -4452,7 +5210,7 @@ void RenderFrame(IDXGISwapChain* sc) {
             }
         }
 
-        if (activeDSV && (has3DBlades || hasSpheres || hasBladeTrl || has3DBurst)) {
+        if (activeDSV && (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst)) {
             g_ctx->RSSetViewports(1, &vp);
             g_ctx->RSSetState(g_rsNoCull);
             g_ctx->OMSetRenderTargets(1, &g_rtv, activeDSV);
@@ -4563,6 +5321,41 @@ void RenderFrame(IDXGISwapChain* sc) {
                         DrawGlassDebrisForSphere(snap, camR, camU, camF, *s.sp, s.baseR, s.u);
                     }
                 }
+            }
+
+            // Pass 1E: JCE 3D World Ice-Blue Domain Wall, Shock Dome, Caustics & Magic Circle
+            if (hasJce) {
+                DrawJce3DWorldEffects(snap);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Pass 1F: JCE Fullscreen Post-Process (RGB Oil-Film, Midnight Void, Voronoi Mirror Freeze & Shatter)
+    //          + 3-Layer Spatial Slash Storm + 3D Foreground Glass Shards
+    // -----------------------------------------------------------------
+    if (hasJce && g_vfxGpuReady && g_sceneCopyTex && g_sceneCopySRV) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11Texture2D* bb = nullptr;
+        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
+            if (g_bbSampleCnt > 1) {
+                g_ctx->ResolveSubresource(g_sceneCopyTex, 0, bb, 0, g_bbFormat);
+            } else {
+                g_ctx->CopyResource(g_sceneCopyTex, bb);
+            }
+            bb->Release();
+            DrawJcePostProcess(snap);
+            if (snap.jce.phase == JcePhase::SlashStorm) {
+                DrawJceScreenSlashStorm(snap);
+            } else if (snap.jce.phase == JcePhase::ShatterFin && snap.jce.phaseElSec >= 0.060f) {
+                Vec3 jCamF = snap.camFwd;
+                Vec3 jCamR = snap.camRight;
+                Vec3 jCamU = {
+                    jCamF.y * jCamR.z - jCamF.z * jCamR.y,
+                    jCamF.z * jCamR.x - jCamF.x * jCamR.z,
+                    jCamF.x * jCamR.y - jCamF.y * jCamR.x
+                };
+                DrawJceForegroundGlassShards(snap, jCamR, jCamU, jCamF);
             }
         }
     }
