@@ -401,6 +401,9 @@ struct SfxBank {
 std::atomic<ULONGLONG> g_lastOrbSfxTickMs{0};
 
 void LoadAllSfx() {
+    g_audio.SetLogCallback([](const char* msg) {
+        if (msg && msg[0]) LogMsg("%s", msg);
+    });
     g_audio.Init(16);
     auto loadOne = [](const char* file, PolyAudioPool::SoundClip& dst) {
         char p[MAX_PATH] = {};

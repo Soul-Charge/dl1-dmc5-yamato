@@ -9,6 +9,7 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -16,31 +17,25 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 // Zero-dependency 16-voice polyphonic WASAPI Shared Mode software mixer (44.1 kHz Stereo source).
 //
-// Why WASAPI + DEVINTERFACE_AUDIO_RENDER instead of WinMM waveOut(WAVE_MAPPER):
-//   1. Windows 10/11 per-app audio routing ("App volume and device preferences" / Volume Mixer,
-//      e.g. routing DyingLightGame.exe to CABLE-B while system default stays on Speakers) is
-//      honored natively by ActivateAudioInterfaceAsync(DEVINTERFACE_AUDIO_RENDER), whereas
-//      legacy WinMM waveOutOpen(WAVE_MAPPER) binds to the global default speaker at startup and
-//      ignores per-app device overrides and live mid-game device switches.
-//   2. Automatic Stream Routing + AUDCLNT_E_DEVICE_INVALIDATED auto-reconnect lets the user
-//      switch output devices on the fly without restarting the game or losing voice playback.
-//   3. Fallback chain: DEVINTERFACE_AUDIO_RENDER (Win10+ per-app + auto-routing) ->
-//      IMMDeviceEnumerator::GetDefaultAudioEndpoint + IMMNotificationClient (Win7/8) ->
-//      silent idle retry if audio service is temporarily unavailable.
+// Why Host-Process Session Mirroring instead of WinMM waveOut or DEVINTERFACE_AUDIO_RENDER:
+//   1. Legacy WinMM waveOut(WAVE_MAPPER) binds to the system global speaker at startup and ignores
+//      per-app device routing and mid-game switches.
+//   2. Live probing on Windows 10/11 proved that ActivateAudioInterfaceAsync(DEVINTERFACE_AUDIO_RENDER)
+//      also short-circuits to the global system default speaker even when DyingLightGame.exe's FMOD
+//      engine is actively outputting to a per-app routed endpoint like "CABLE-B Input (VB-Audio Cable B)".
+//   3. By scanning active render endpoints via documented IMMDeviceEnumerator + IAudioSessionManager2
+//      for an AudioSessionStateActive session belonging to GetCurrentProcessId(), this mixer binds
+//      directly to the EXACT IMMDevice that the host game's FMOD engine is outputting to (and shares
+//      its default AudioSessionGuid=nullptr volume slider), plus polls other endpoints every ~800ms
+//      to follow live mid-game output switches automatically!
 
 namespace yamato_wasapi_detail {
 
-// Official Windows SDK GUIDs (declared locally to avoid MinGW version/initguid issues)
-static constexpr GUID kDevInterfaceAudioRender = {
-    0xe6327cad, 0xdcec, 0x4949, {0xae, 0x8a, 0x99, 0x1e, 0x97, 0x6a, 0x79, 0xd2}
-};
-static constexpr GUID kIidIActivateAudioInterfaceCompletionHandler = {
-    0x41d949ab, 0x9862, 0x444a, {0x80, 0xf6, 0xc2, 0x61, 0x33, 0x4d, 0xa5, 0xeb}
-};
 static constexpr GUID kIidIAgileObject = {
     0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}
 };
@@ -50,107 +45,18 @@ static constexpr GUID kSubFormatIeeeFloat = {
 static constexpr GUID kSubFormatPcm = {
     0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
 };
-
-static constexpr DWORD kStreamFlagEventCallback   = 0x00040000u;
-static constexpr DWORD kStreamFlagAutoConvertPcm  = 0x80000000u;
-static constexpr DWORD kStreamFlagSrcDefaultQual  = 0x08000000u;
-
-struct IYmtActivateAudioInterfaceAsyncOperation : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE GetActivateResult(
-        HRESULT* activateResult,
-        IUnknown** activatedInterface) = 0;
+// PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+static constexpr PROPERTYKEY kPkeyDeviceFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14
 };
 
-struct IYmtActivateAudioInterfaceCompletionHandler : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE ActivateCompleted(
-        IYmtActivateAudioInterfaceAsyncOperation* activateOperation) = 0;
-};
+static constexpr DWORD kStreamFlagEventCallback  = 0x00040000u;
+static constexpr DWORD kStreamFlagAutoConvertPcm = 0x80000000u;
+static constexpr DWORD kStreamFlagSrcDefaultQual = 0x08000000u;
 
-using FnActivateAudioInterfaceAsync = HRESULT (WINAPI*)(
-    LPCWSTR deviceInterfacePath,
-    REFIID riid,
-    PROPVARIANT* activationParams,
-    IYmtActivateAudioInterfaceCompletionHandler* completionHandler,
-    IYmtActivateAudioInterfaceAsyncOperation** activationOperation);
-
-class ActivateCompletionHandler final : public IYmtActivateAudioInterfaceCompletionHandler {
+class DefaultDeviceNotif final : public IMMNotificationClient {
 public:
-    explicit ActivateCompletionHandler(HANDLE doneEvent)
-        : doneEvent_(doneEvent) {}
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (IsEqualIID(riid, __uuidof(IUnknown)) ||
-            IsEqualIID(riid, kIidIActivateAudioInterfaceCompletionHandler) ||
-            IsEqualIID(riid, kIidIAgileObject)) {
-            *ppv = static_cast<IYmtActivateAudioInterfaceCompletionHandler*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG r = static_cast<ULONG>(refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1);
-        if (r == 0) {
-            if (activatedObj_) {
-                activatedObj_->Release();
-                activatedObj_ = nullptr;
-            }
-            delete this;
-        }
-        return r;
-    }
-
-    HRESULT STDMETHODCALLTYPE ActivateCompleted(
-        IYmtActivateAudioInterfaceAsyncOperation* op) override {
-        HRESULT actHr = E_FAIL;
-        IUnknown* unk = nullptr;
-        if (op) {
-            HRESULT hr = op->GetActivateResult(&actHr, &unk);
-            if (FAILED(hr)) {
-                actHr = hr;
-                if (unk) {
-                    unk->Release();
-                    unk = nullptr;
-                }
-            }
-        }
-        activateHr_ = actHr;
-        activatedObj_ = unk; // ownership transferred to handler until TakeClient() or Release()
-        completed_.store(true, std::memory_order_release);
-        if (doneEvent_) SetEvent(doneEvent_);
-        return S_OK;
-    }
-
-    bool IsCompleted() const { return completed_.load(std::memory_order_acquire); }
-    HRESULT GetActivateHr() const { return activateHr_; }
-
-    IAudioClient* TakeAudioClient() {
-        if (!activatedObj_) return nullptr;
-        IAudioClient* client = nullptr;
-        activatedObj_->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void**>(&client));
-        activatedObj_->Release();
-        activatedObj_ = nullptr;
-        return client;
-    }
-
-private:
-    std::atomic<LONG> refCount_{1};
-    HANDLE doneEvent_ = nullptr;
-    std::atomic<bool> completed_{false};
-    HRESULT activateHr_ = E_FAIL;
-    IUnknown* activatedObj_ = nullptr;
-};
-
-class FallbackDefaultDeviceNotif final : public IMMNotificationClient {
-public:
-    explicit FallbackDefaultDeviceNotif(std::atomic<bool>* flag) : reconnectFlag_(flag) {}
+    explicit DefaultDeviceNotif(std::atomic<bool>* flag) : reconnectFlag_(flag) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -196,11 +102,17 @@ private:
 
 class PolyAudioPool {
 public:
+    using LogCallback = void(*)(const char* msg);
+
     struct SoundClip {
         std::vector<int16_t> pcmStereo; // interleaved L, R @ 44100 Hz
         std::shared_ptr<const std::vector<int16_t>> sharedPcm;
         WAVEFORMATEX fmt{};
     };
+
+    void SetLogCallback(LogCallback cb) {
+        logCb_.store(cb, std::memory_order_release);
+    }
 
     bool Init(int numVoices = 16) {
         if (inited_) return true;
@@ -222,7 +134,7 @@ public:
         }
 
         stopRequested_.store(false, std::memory_order_release);
-        reconnectRequested_.store(false, std::memory_order_release);
+        defaultChanged_.store(false, std::memory_order_release);
         std::snprintf(backendStatus_, sizeof(backendStatus_), "WASAPI(starting)");
 
         thread_ = CreateThread(nullptr, 0, &PolyAudioPool::MixerThreadEntry, this, 0, nullptr);
@@ -233,8 +145,8 @@ public:
             return false;
         }
 
-        // Wait briefly for initial endpoint activation so startup log reflects the live route.
-        WaitForSingleObject(readyEvent_, 800);
+        // Wait briefly for initial endpoint discovery & activation so startup log reflects the live route.
+        WaitForSingleObject(readyEvent_, 1000);
         inited_ = true;
         return true;
     }
@@ -310,7 +222,6 @@ public:
 
         if (!dataPtr || dataBytes == 0 || (numCh != 1 && numCh != 2)) return false;
 
-        // Decode to float stereo first, then resample to 44100 Hz int16 stereo
         std::vector<float> fltL, fltR;
         if (audioFmt == 1 && bitsPerSample == 16) {
             size_t frames = dataBytes / (2u * numCh);
@@ -430,12 +341,111 @@ public:
         EnterCriticalSection(&cs_);
         for (auto& v : voices_) {
             if (v.active && v.tag == tag && v.fadeOutLeft == 0) {
-                // ~2.5 ms ramp-down avoids hard-cut click while still stopping immediately
+                // ~2.5 ms ramp-down avoids hard-cut click while stopping immediately
                 v.fadeOutInit = 112;
                 v.fadeOutLeft = 112;
             }
         }
         LeaveCriticalSection(&cs_);
+    }
+
+    // Exposed static helper so external tests can also verify host-PID endpoint matching
+    static bool FindActiveEndpointForPid(
+        IMMDeviceEnumerator* enumerator,
+        DWORD targetPid,
+        const std::wstring& excludeDeviceId,
+        const std::wstring& globalDefaultId,
+        std::wstring& outDeviceId,
+        std::string& outFriendlyName) {
+        outDeviceId.clear();
+        outFriendlyName.clear();
+        if (!enumerator || targetPid == 0) return false;
+
+        IMMDeviceCollection* col = nullptr;
+        if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) || !col) {
+            return false;
+        }
+
+        UINT count = 0;
+        col->GetCount(&count);
+
+        std::wstring fallbackDefaultMatchId;
+        std::string  fallbackDefaultMatchName;
+
+        for (UINT i = 0; i < count; ++i) {
+            IMMDevice* dev = nullptr;
+            if (FAILED(col->Item(i, &dev)) || !dev) continue;
+
+            LPWSTR idW = nullptr;
+            std::wstring devId;
+            if (SUCCEEDED(dev->GetId(&idW)) && idW) {
+                devId = idW;
+                CoTaskMemFree(idW);
+            }
+
+            if (devId.empty() || (!excludeDeviceId.empty() && devId == excludeDeviceId)) {
+                dev->Release();
+                continue;
+            }
+
+            bool hasActiveTargetSession = false;
+            IAudioSessionManager2* sm2 = nullptr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                        reinterpret_cast<void**>(&sm2))) && sm2) {
+                IAudioSessionEnumerator* se = nullptr;
+                if (SUCCEEDED(sm2->GetSessionEnumerator(&se)) && se) {
+                    int sc = 0;
+                    se->GetCount(&sc);
+                    for (int j = 0; j < sc; ++j) {
+                        IAudioSessionControl* sc1 = nullptr;
+                        if (SUCCEEDED(se->GetSession(j, &sc1)) && sc1) {
+                            AudioSessionState st = AudioSessionStateInactive;
+                            if (SUCCEEDED(sc1->GetState(&st)) && st == AudioSessionStateActive) {
+                                IAudioSessionControl2* sc2 = nullptr;
+                                if (SUCCEEDED(sc1->QueryInterface(__uuidof(IAudioSessionControl2),
+                                                                  reinterpret_cast<void**>(&sc2))) && sc2) {
+                                    DWORD pid = 0;
+                                    if (SUCCEEDED(sc2->GetProcessId(&pid)) && pid == targetPid) {
+                                        hasActiveTargetSession = true;
+                                    }
+                                    sc2->Release();
+                                }
+                            }
+                            sc1->Release();
+                        }
+                        if (hasActiveTargetSession) break;
+                    }
+                    se->Release();
+                }
+                sm2->Release();
+            }
+
+            if (hasActiveTargetSession) {
+                std::string friendly = ReadDeviceFriendlyName(dev);
+                // Prefer non-global-default endpoint first (e.g. per-app routed CABLE-B while Speakers is global default)
+                if (!globalDefaultId.empty() && devId == globalDefaultId) {
+                    if (fallbackDefaultMatchId.empty()) {
+                        fallbackDefaultMatchId   = devId;
+                        fallbackDefaultMatchName = friendly;
+                    }
+                } else {
+                    outDeviceId     = std::move(devId);
+                    outFriendlyName = std::move(friendly);
+                    dev->Release();
+                    col->Release();
+                    return true;
+                }
+            }
+            dev->Release();
+        }
+        col->Release();
+
+        if (!fallbackDefaultMatchId.empty()) {
+            outDeviceId     = std::move(fallbackDefaultMatchId);
+            outFriendlyName = std::move(fallbackDefaultMatchName);
+            return true;
+        }
+        return false;
     }
 
 private:
@@ -451,7 +461,6 @@ private:
         uint16_t channels   = 2;
         OutputSampleFmt fmt = OutputSampleFmt::Float32;
         bool useEventDriven = false;
-        bool usingAutoRoute = false;
     };
 
     struct ActiveVoice {
@@ -470,6 +479,46 @@ private:
     void CleanupEvents() {
         if (stopEvent_)  { CloseHandle(stopEvent_);  stopEvent_  = nullptr; }
         if (readyEvent_) { CloseHandle(readyEvent_); readyEvent_ = nullptr; }
+    }
+
+    void EmitLog(const char* msg) {
+        if (auto cb = logCb_.load(std::memory_order_acquire)) {
+            cb(msg);
+        }
+    }
+
+    static std::string ReadDeviceFriendlyName(IMMDevice* dev) {
+        if (!dev) return "(null)";
+        IPropertyStore* ps = nullptr;
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        std::string result = "(unknown)";
+        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+            if (SUCCEEDED(ps->GetValue(yamato_wasapi_detail::kPkeyDeviceFriendlyName, &pv)) &&
+                pv.vt == VT_LPWSTR && pv.pwszVal) {
+                char buf[256] = {};
+                int n = WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
+                if (n > 0) result = buf;
+            }
+            ps->Release();
+        }
+        PropVariantClear(&pv);
+        return result;
+    }
+
+    static std::wstring GetGlobalDefaultRenderId(IMMDeviceEnumerator* enumerator) {
+        if (!enumerator) return {};
+        IMMDevice* def = nullptr;
+        std::wstring res;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &def)) && def) {
+            LPWSTR idW = nullptr;
+            if (SUCCEEDED(def->GetId(&idW)) && idW) {
+                res = idW;
+                CoTaskMemFree(idW);
+            }
+            def->Release();
+        }
+        return res;
     }
 
     static bool ParseMixFormat(const WAVEFORMATEX* wfx, OutputSpec& out) {
@@ -513,55 +562,7 @@ private:
         return "?";
     }
 
-    static IAudioClient* ActivateViaDevInterfaceAutoRoute(HMODULE hMmdev) {
-        if (!hMmdev) return nullptr;
-        auto fnAct = reinterpret_cast<yamato_wasapi_detail::FnActivateAudioInterfaceAsync>(
-            GetProcAddress(hMmdev, "ActivateAudioInterfaceAsync"));
-        if (!fnAct) return nullptr;
-
-        PWSTR devPath = nullptr;
-        if (FAILED(StringFromIID(yamato_wasapi_detail::kDevInterfaceAudioRender, &devPath)) || !devPath) {
-            return nullptr;
-        }
-
-        HANDLE doneEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!doneEv) {
-            CoTaskMemFree(devPath);
-            return nullptr;
-        }
-
-        auto* handler = new yamato_wasapi_detail::ActivateCompletionHandler(doneEv);
-        yamato_wasapi_detail::IYmtActivateAudioInterfaceAsyncOperation* op = nullptr;
-        HRESULT hr = fnAct(devPath, __uuidof(IAudioClient), nullptr, handler, &op);
-        CoTaskMemFree(devPath);
-
-        IAudioClient* client = nullptr;
-        if (SUCCEEDED(hr)) {
-            if (WaitForSingleObject(doneEv, 3000) == WAIT_OBJECT_0 &&
-                handler->IsCompleted() && SUCCEEDED(handler->GetActivateHr())) {
-                client = handler->TakeAudioClient();
-            }
-        }
-        if (op) op->Release();
-        handler->Release();
-        CloseHandle(doneEv);
-        return client;
-    }
-
-    IAudioClient* ActivateViaDefaultEndpointFallback(IMMDeviceEnumerator* enumerator) {
-        if (!enumerator) return nullptr;
-        IMMDevice* dev = nullptr;
-        HRESULT hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
-        if (FAILED(hr) || !dev) return nullptr;
-
-        IAudioClient* client = nullptr;
-        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
-        dev->Release();
-        return SUCCEEDED(hr) ? client : nullptr;
-    }
-
     static inline float SoftLimit(float x) {
-        // Linear inside [-0.88, 0.88], gentle smooth knee above so concurrent hits never hard-clip
         constexpr float kKnee = 0.88f;
         float ax = std::fabs(x);
         if (ax <= kKnee) return x;
@@ -658,11 +659,10 @@ private:
                 break;
             }
             case OutputSampleFmt::Int24Packed: {
-                const size_t bytesPerSample = 3;
                 for (UINT32 f = 0; f < numFrames; ++f) {
                     float l = SoftLimit(mixL_[f]);
                     float r = SoftLimit(mixR_[f]);
-                    BYTE* frame = dst + size_t(f) * ch * bytesPerSample;
+                    BYTE* frame = dst + size_t(f) * ch * 3u;
                     auto write24 = [](BYTE* p, float s) {
                         int32_t v = static_cast<int32_t>(std::lround(s * 8388607.0f));
                         if (v >  8388607) v =  8388607;
@@ -676,7 +676,7 @@ private:
                     } else {
                         write24(frame + 0, l);
                         write24(frame + 3, r);
-                        if (ch > 2) std::memset(frame + 6, 0, size_t(ch - 2) * 3);
+                        if (ch > 2) std::memset(frame + 6, 0, size_t(ch - 2) * 3u);
                     }
                 }
                 break;
@@ -719,15 +719,12 @@ private:
         const bool coInited = SUCCEEDED(coHr);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
-        HMODULE hMmdev = LoadLibraryW(L"mmdevapi.dll");
-
-        // Fallback enumerator + default-device notifier (only triggers reconnect when auto-route isn't active)
         IMMDeviceEnumerator* enumerator = nullptr;
-        yamato_wasapi_detail::FallbackDefaultDeviceNotif* notif = nullptr;
+        yamato_wasapi_detail::DefaultDeviceNotif* notif = nullptr;
         if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                        __uuidof(IMMDeviceEnumerator),
                                        reinterpret_cast<void**>(&enumerator))) && enumerator) {
-            notif = new yamato_wasapi_detail::FallbackDefaultDeviceNotif(&reconnectRequested_);
+            notif = new yamato_wasapi_detail::DefaultDeviceNotif(&defaultChanged_);
             if (FAILED(enumerator->RegisterEndpointNotificationCallback(notif))) {
                 notif->Release();
                 notif = nullptr;
@@ -737,34 +734,95 @@ private:
         HANDLE sampleEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         bool signaledReady = false;
         bool allowEventDriven = true;
+        const DWORD selfPid = GetCurrentProcessId();
+
+        std::wstring pendingTargetId;
+        std::string  pendingTargetName;
+        bool         pendingFromMirror = false;
 
         while (!stopRequested_.load(std::memory_order_acquire)) {
-            reconnectRequested_.store(false, std::memory_order_release);
+            defaultChanged_.store(false, std::memory_order_release);
 
-            // 1. Prefer DEVINTERFACE_AUDIO_RENDER (honors Windows 10/11 per-app device routing e.g. CABLE-B + live switching)
-            bool usingAutoRoute = false;
-            IAudioClient* client = ActivateViaDevInterfaceAutoRoute(hMmdev);
-            if (client) {
-                usingAutoRoute = true;
-            } else {
-                client = ActivateViaDefaultEndpointFallback(enumerator);
+            if (!enumerator) {
+                std::snprintf(backendStatus_, sizeof(backendStatus_), "WASAPI(no-enumerator)");
+                if (!signaledReady && readyEvent_) { SetEvent(readyEvent_); signaledReady = true; }
+                WaitForSingleObject(stopEvent_, 500);
+                continue;
             }
 
-            if (!client) {
+            // 1. Choose target IMMDevice:
+            //    a) Pending switch detected by live mirror scan, OR
+            //    b) Active session belonging to our own process (FMOD game audio, e.g. CABLE-B Input), OR
+            //    c) Standard default render endpoint (eConsole -> eMultimedia) until FMOD creates its session.
+            IMMDevice* device = nullptr;
+            std::wstring boundId;
+            std::string  boundName;
+            bool boundByMirror = false;
+
+            if (!pendingTargetId.empty()) {
+                if (SUCCEEDED(enumerator->GetDevice(pendingTargetId.c_str(), &device)) && device) {
+                    boundId       = pendingTargetId;
+                    boundName     = pendingTargetName.empty() ? ReadDeviceFriendlyName(device) : pendingTargetName;
+                    boundByMirror = pendingFromMirror;
+                }
+                pendingTargetId.clear();
+                pendingTargetName.clear();
+                pendingFromMirror = false;
+            }
+
+            if (!device) {
+                std::wstring globalDefId = GetGlobalDefaultRenderId(enumerator);
+                std::wstring mirroredId;
+                std::string  mirroredName;
+                if (FindActiveEndpointForPid(enumerator, selfPid, L"", globalDefId, mirroredId, mirroredName) &&
+                    SUCCEEDED(enumerator->GetDevice(mirroredId.c_str(), &device)) && device) {
+                    boundId       = std::move(mirroredId);
+                    boundName     = std::move(mirroredName);
+                    boundByMirror = true;
+                }
+            }
+
+            if (!device) {
+                if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) && device) {
+                    LPWSTR idW = nullptr;
+                    if (SUCCEEDED(device->GetId(&idW)) && idW) {
+                        boundId = idW;
+                        CoTaskMemFree(idW);
+                    }
+                    boundName     = ReadDeviceFriendlyName(device);
+                    boundByMirror = false;
+                }
+            }
+
+            if (!device) {
                 std::snprintf(backendStatus_, sizeof(backendStatus_), "WASAPI(no-device,retrying)");
                 if (!signaledReady && readyEvent_) { SetEvent(readyEvent_); signaledReady = true; }
                 WaitForSingleObject(stopEvent_, 500);
                 continue;
             }
 
+            IAudioClient* client = nullptr;
+            HRESULT actHr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                             reinterpret_cast<void**>(&client));
+            device->Release();
+            device = nullptr;
+
+            if (FAILED(actHr) || !client) {
+                std::snprintf(backendStatus_, sizeof(backendStatus_), "WASAPI(activate-fail:0x%08lX)",
+                              static_cast<unsigned long>(actHr));
+                if (!signaledReady && readyEvent_) { SetEvent(readyEvent_); signaledReady = true; }
+                WaitForSingleObject(stopEvent_, 250);
+                continue;
+            }
+
             WAVEFORMATEX* mixFmt = nullptr;
             OutputSpec spec{};
-            spec.usingAutoRoute = usingAutoRoute;
-
             bool initOk = false;
+            bool triedInit = false;
             constexpr REFERENCE_TIME kBufDur100ns = 40 * 10000; // 40 ms shared buffer
 
             if (SUCCEEDED(client->GetMixFormat(&mixFmt)) && mixFmt && ParseMixFormat(mixFmt, spec)) {
+                triedInit = true;
                 if (allowEventDriven && sampleEvent) {
                     HRESULT hr = client->Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
@@ -775,12 +833,10 @@ private:
                             spec.useEventDriven = true;
                             initOk = true;
                         } else {
-                            // Initialize succeeded but SetEventHandle failed -> cannot re-init same client
                             allowEventDriven = false;
                         }
                     } else {
                         allowEventDriven = false;
-                        // Retry cleanly on a fresh IAudioClient in the next loop iteration (polling mode)
                     }
                 } else {
                     HRESULT hr = client->Initialize(
@@ -792,9 +848,7 @@ private:
                 }
             }
 
-            // Secondary format fallback via Windows OS resampler (AUTOCONVERTPCM -> 44.1kHz s16 stereo)
-            // Only attempted if Initialize was never called yet (i.e. ParseMixFormat rejected exotic device format)
-            if (!initOk && (!mixFmt || !ParseMixFormat(mixFmt, spec))) {
+            if (!initOk && !triedInit) {
                 WAVEFORMATEX fallbackWfx{};
                 fallbackWfx.wFormatTag      = WAVE_FORMAT_PCM;
                 fallbackWfx.nChannels       = 2;
@@ -825,7 +879,6 @@ private:
                 SUCCEEDED(client->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&render))) &&
                 render) {
 
-                // Prime buffer with silence so stream starts cleanly without initial glitch
                 BYTE* primeBuf = nullptr;
                 if (SUCCEEDED(render->GetBuffer(bufFrames, &primeBuf))) {
                     render->ReleaseBuffer(bufFrames, AUDCLNT_BUFFERFLAGS_SILENT);
@@ -833,20 +886,27 @@ private:
 
                 if (SUCCEEDED(client->Start())) {
                     std::snprintf(backendStatus_, sizeof(backendStatus_),
-                                  "WASAPI(%s) %uHz %uch %s %s",
-                                  usingAutoRoute ? "DEVINTERFACE_AUDIO_RENDER" : "DefaultEndpoint",
+                                  "WASAPI(%s: %s) %uHz %uch %s %s",
+                                  boundByMirror ? "HostMirror" : "Default",
+                                  boundName.c_str(),
                                   spec.sampleRate,
                                   static_cast<unsigned>(spec.channels),
                                   FmtTag(spec.fmt),
                                   spec.useEventDriven ? "ev" : "poll");
-                    if (!signaledReady && readyEvent_) { SetEvent(readyEvent_); signaledReady = true; }
+                    if (signaledReady) {
+                        char logBuf[320] = {};
+                        std::snprintf(logBuf, sizeof(logBuf), "PolyAudioPool routed -> [%s]", backendStatus_);
+                        EmitLog(logBuf);
+                    } else if (readyEvent_) {
+                        SetEvent(readyEvent_);
+                        signaledReady = true;
+                    }
 
+                    ULONGLONG lastMirrorScanMs = GetTickCount64();
+                    int globalDefaultSwitchStreak = 0;
                     HANDLE waitHandles[2] = {stopEvent_, sampleEvent};
-                    while (!stopRequested_.load(std::memory_order_acquire)) {
-                        if (!usingAutoRoute && reconnectRequested_.exchange(false, std::memory_order_acq_rel)) {
-                            break; // Default playback endpoint changed on fallback path -> reconnect
-                        }
 
+                    while (!stopRequested_.load(std::memory_order_acquire)) {
                         if (spec.useEventDriven) {
                             DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 50);
                             if (w == WAIT_OBJECT_0) break;
@@ -856,18 +916,46 @@ private:
 
                         UINT32 padding = 0;
                         HRESULT hr = client->GetCurrentPadding(&padding);
-                        if (FAILED(hr)) break; // AUDCLNT_E_DEVICE_INVALIDATED / service restart -> reconnect
+                        if (FAILED(hr)) break; // AUDCLNT_E_DEVICE_INVALIDATED -> reconnect
 
-                        if (padding >= bufFrames) continue;
-                        UINT32 avail = bufFrames - padding;
+                        if (padding < bufFrames) {
+                            UINT32 avail = bufFrames - padding;
+                            BYTE* outBuf = nullptr;
+                            hr = render->GetBuffer(avail, &outBuf);
+                            if (FAILED(hr)) break;
 
-                        BYTE* outBuf = nullptr;
-                        hr = render->GetBuffer(avail, &outBuf);
-                        if (FAILED(hr)) break;
+                            bool hasAudio = MixFramesIntoBuffer(outBuf, avail, spec);
+                            hr = render->ReleaseBuffer(avail, hasAudio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+                            if (FAILED(hr)) break;
+                        }
 
-                        bool hasAudio = MixFramesIntoBuffer(outBuf, avail, spec);
-                        hr = render->ReleaseBuffer(avail, hasAudio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
-                        if (FAILED(hr)) break;
+                        // Periodically mirror any OTHER endpoint where host FMOD is actively outputting
+                        // (catches both late FMOD startup on CABLE-B and live mid-game device changes!)
+                        ULONGLONG nowMs = GetTickCount64();
+                        if (nowMs - lastMirrorScanMs >= 800ULL) {
+                            lastMirrorScanMs = nowMs;
+                            std::wstring otherId;
+                            std::string  otherName;
+                            std::wstring globalDefId = GetGlobalDefaultRenderId(enumerator);
+                            if (FindActiveEndpointForPid(enumerator, selfPid, boundId, globalDefId, otherId, otherName)) {
+                                // Switch immediately to any non-default routed device (e.g. CABLE-B).
+                                // Require 2 consecutive scans (~1.6s) before leaving a non-default device back to
+                                // the global default so transient overlay chimes never pull us off CABLE-B.
+                                const bool leavingCustomForDefault =
+                                    (!globalDefId.empty() && boundId != globalDefId && otherId == globalDefId);
+                                if (!leavingCustomForDefault || ++globalDefaultSwitchStreak >= 2) {
+                                    pendingTargetId   = std::move(otherId);
+                                    pendingTargetName = std::move(otherName);
+                                    pendingFromMirror = true;
+                                    break;
+                                }
+                            } else {
+                                globalDefaultSwitchStreak = 0;
+                            }
+                            if (!boundByMirror && defaultChanged_.exchange(false, std::memory_order_acq_rel)) {
+                                break;
+                            }
+                        }
                     }
 
                     client->Stop();
@@ -880,7 +968,8 @@ private:
             if (!signaledReady && readyEvent_) { SetEvent(readyEvent_); signaledReady = true; }
 
             if (!stopRequested_.load(std::memory_order_acquire)) {
-                WaitForSingleObject(stopEvent_, 150);
+                // Fast 20ms hop on deliberate mirror switch; 150ms backoff on device error/disconnect
+                WaitForSingleObject(stopEvent_, pendingTargetId.empty() ? 150 : 20);
             }
         }
 
@@ -894,7 +983,6 @@ private:
             enumerator->Release();
             enumerator = nullptr;
         }
-        if (hMmdev) FreeLibrary(hMmdev);
         if (coInited) CoUninitialize();
     }
 
@@ -906,8 +994,9 @@ private:
     HANDLE stopEvent_  = nullptr;
     HANDLE readyEvent_ = nullptr;
     std::atomic<bool> stopRequested_{false};
-    std::atomic<bool> reconnectRequested_{false};
-    char backendStatus_[128] = "WASAPI(uninit)";
+    std::atomic<bool> defaultChanged_{false};
+    std::atomic<LogCallback> logCb_{nullptr};
+    char backendStatus_[256] = "WASAPI(uninit)";
     bool csInited_ = false;
     bool inited_   = false;
 };
