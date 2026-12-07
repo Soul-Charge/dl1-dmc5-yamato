@@ -825,9 +825,12 @@ bool HasLineOfSight(void* player, const Vec3& from, const Vec3& to) {
     if (!IsReadablePtr(player, 0x38) || !g_fnRaytest) return true;
     void* gsObj = reinterpret_cast<uint8_t*>(player) + 0x28;
     void* ignoreCtrl = reinterpret_cast<uint8_t*>(player) + 0x18;
-    // Exact gamedll Raytest params (verified at 0x0B9484..0x0B94BC & 0x11E95D..0x11E98B: flags=0x37, mask=0, f1=0, f2=0x100, f3=0)
-    // Raytest returns true if an obstacle blocks the segment!
-    bool blocked = g_fnRaytest(gsObj, 0x37, &from, &to, 0, ignoreCtrl, 0, 0x100, 0);
+    // Exclude bit 0x02 (dynamic CControlObject/CModelObject tree at CLevel::Raytest 0x1802AD79F):
+    // bit 0x02 tests attached 1P models (fppModel/wpnModel/scabbard != ignoreCtrl) via CModelObject::Raytest
+    // -> GetWorldBBox (0x180135FA8) -> UpdateBoneWorldMtx (0x1804862F0), which clears player skeleton
+    // dirtyFlags & 0x02 prematurely and triggers 16ms CameraFPPDI vertical eye-height jitter!
+    // flags=0x35 preserves terrain (0x01) + static map geometry (0x04) + 0x10 + 0x20 with zero 0x1804862F0 calls.
+    bool blocked = g_fnRaytest(gsObj, 0x35, &from, &to, 0, ignoreCtrl, 0, 0x100, 0);
     return !blocked;
 }
 
@@ -2655,6 +2658,9 @@ struct LockOnTracker {
     double whiteFlashUntil   = 0.0;
     bool   shiftHeld         = false;
     bool   prevSwitchKeyDown = false;
+    bool   inputGateActive   = false;
+    bool   pendingCycle      = false;
+    double prevPostCamSec    = 0.0;
     bool   wasRingActive     = false;
     bool   hasFadeOut        = false;
     bool   fadeOutFromDeath  = false;
@@ -4772,6 +4778,9 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     g_lock.recentTarget    = nullptr;
     g_lock.recentTargetSec = 0.0;
     g_lock.shiftHeld       = false;
+    g_lock.inputGateActive = false;
+    g_lock.pendingCycle    = false;
+    g_lock.prevPostCamSec  = 0.0;
     g_lock.wasRingActive   = false;
     g_lock.hasFadeOut      = false;
     g_lock.fadeOutFromDeath= false;
@@ -5047,15 +5056,22 @@ void TickCombatFrame() {
         g_ymt.sWasDown = sDown;
         g_ymt.wWasDown = wDown;
 
-        // Hard Lock-On target management
-        g_lock.shiftHeld = shiftDown;
-        Mtx44 vpTmp{};
-        Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
-        if (QueryActiveCamera(vpTmp, camPos, camFwd, camRight)) {
-            bool cycleTrig = shiftDown && swDown && !g_lock.prevSwitchKeyDown;
-            AcquireOrValidateLockTarget(player, camPos, camFwd, nowSec, cycleTrig);
+        // Hard Lock-On input capture (target acquisition & LOS raytest deferred to Hook_CameraFPPDI_Update
+        // after Original(cam) so no spatial/raytest query ever runs before CameraFPPDI builds this frame's view!)
+        g_lock.inputGateActive = true;
+        g_lock.shiftHeld       = shiftDown;
+        if (shiftDown && swDown && !g_lock.prevSwitchKeyDown) {
+            g_lock.pendingCycle = true;
         }
         g_lock.prevSwitchKeyDown = swDown;
+        if (!shiftDown) {
+            if (IsLiveGameControlActor(g_lock.target) && !IsEnemyDead(g_lock.target)) {
+                g_lock.recentTarget    = g_lock.target;
+                g_lock.recentTargetSec = nowSec;
+            }
+            g_lock.target       = nullptr;
+            g_lock.pendingCycle = false;
+        }
 
         // Judgement Cut End (JCE): Hold Z (>0.22s anti-tap filter) -> 1.80s auto-release, full 10 DT, 6-phase spatial shatter
         UpdateJudgementCutEnd(wmc, player, nowSec, dt, true, false, appActive);
@@ -5229,6 +5245,9 @@ void TickCombatFrame() {
     } else {
         // E11: Menu open / weapon switch / focus lost -> full clean reset (zero ghost JC on resume!)
         g_lock.shiftHeld                = false;
+        g_lock.inputGateActive          = false;
+        g_lock.pendingCycle             = false;
+        g_lock.prevPostCamSec           = 0.0;
         g_lock.target                   = nullptr;
         g_lock.wasRingActive            = false;
         g_lock.hasFadeOut               = false;
@@ -5456,7 +5475,6 @@ void TickCombatFrame() {
         }
         YamatoScabbard::Tick(player, wpnModel, canShow1PScabbard, scabSlideOut, scabHideSwing, nowSec);
     }
-    UpdateLockOnHudState(nowSec, dt, snap.lockOn);
     snap.spheres  = g_ymt.activeSpheres;
     snap.scabbard = YamatoScabbardVisual{}; // Legacy DX11 scabbard retired (visible = false)
     snap.jce      = BuildJceRenderState(nowSec);
@@ -5527,6 +5545,9 @@ void TickCombatFrame() {
         snap.scabbard     = g_latestSnap.scabbard;
         snap.hiltPosValid = g_latestSnap.hiltPosValid;
         snap.hiltWorldPos = g_latestSnap.hiltWorldPos;
+        if (appActive && !g_state.inCutsceneOrFreeze) {
+            snap.lockOn   = g_latestSnap.lockOn;
+        }
     }
     g_latestSnap = std::move(snap);
     ReleaseSRWLockExclusive(&g_snapLock);
@@ -5711,8 +5732,24 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
     const bool wantHiltProbeLog = (g_ymt.pendingHiltLogCount > 0);
     Vec3 hiltW{}, hiltNdc{};
     bool hiltOk = false;
+    LockOnHudSnapshot lockOnHud{};
+    bool syncLockOn = false;
     void* player = GetLocalPlayer();
     if (player && IsReadablePtr(player, 0x340) && IsYamatoDesc(GetEquippedWeapon(player))) {
+        if (g_lock.inputGateActive && !g_state.inCutsceneOrFreeze) {
+            double camNowSec = GetNowSec();
+            float camDt = (g_lock.prevPostCamSec > 0.0)
+                ? static_cast<float>(camNowSec - g_lock.prevPostCamSec)
+                : (1.0f / 60.0f);
+            g_lock.prevPostCamSec = camNowSec;
+            camDt = std::max(0.0005f, std::min(0.10f, camDt));
+
+            bool cycleTrig = g_lock.pendingCycle;
+            g_lock.pendingCycle = false;
+            AcquireOrValidateLockTarget(player, cPos, cFwd, camNowSec, cycleTrig);
+            UpdateLockOnHudState(camNowSec, camDt, lockOnHud);
+            syncLockOn = true;
+        }
         if (needHiltSync || wantHiltProbeLog) {
             hiltOk = TryGetYamatoHiltWorldPos(player, vp, cPos, cFwd, cRight, hiltW, &hiltNdc);
         }
@@ -5739,6 +5776,9 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
     g_latestSnap.hiltPosValid = hiltOk;
     g_latestSnap.hiltWorldPos = hiltW;
     g_latestSnap.scabbard     = YamatoScabbardVisual{};
+    if (syncLockOn) {
+        g_latestSnap.lockOn   = lockOnHud;
+    }
     ReleaseSRWLockExclusive(&g_snapLock);
 }
 
