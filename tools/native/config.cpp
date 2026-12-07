@@ -461,7 +461,9 @@ void LoadConfig() {
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
     g_cfg.comboA3DamageMul      = ReadIniFloat("YamatoMoves", "ComboA3DamageMul", 1.65f);
     g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.00f);
-    g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 6.8f);
+    g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 13.6f);
+    const float fileRapidCd     = ReadIniFloat("YamatoMoves", "RapidSlashCooldownSec", -1.0f);
+    g_cfg.rapidSlashCooldownSec = std::max(0.0f, std::min(10.0f, (fileRapidCd >= 0.0f) ? fileRapidCd : 1.00f));
     g_cfg.upperSlashDamageMul   = ReadIniFloat("YamatoMoves", "UpperSlashDamageMul", 1.30f);
     g_cfg.voidSlashDamageMul    = ReadIniFloat("YamatoMoves", "VoidSlashDamageMul", 1.40f);
     g_cfg.voidSlashSlowSec      = ReadIniFloat("YamatoMoves", "VoidSlashSlowSec", 3.2f);
@@ -546,6 +548,15 @@ void LoadConfig() {
         } else if (ReadIniFloat("JudgementCutEnd", "PressDelaySec", -1.0f) < 0.0f) {
             WriteIniFloat("JudgementCutEnd", "PressDelaySec", g_cfg.jcePressDelaySec);
         }
+        if (fileRapidCd < 0.0f) {
+            if (std::fabs(g_cfg.rapidSlashDashDist - 6.8f) < 1e-2f) {
+                g_cfg.rapidSlashDashDist = 13.6f;
+                WriteIniFloat("YamatoMoves", "RapidSlashDashDist", g_cfg.rapidSlashDashDist);
+            }
+            WriteIniFloat("YamatoMoves", "RapidSlashCooldownSec", g_cfg.rapidSlashCooldownSec);
+            LogMsg("Config RapidSlash migration: DashDist=%.2f CooldownSec=%.2f",
+                   g_cfg.rapidSlashDashDist, g_cfg.rapidSlashCooldownSec);
+        }
         if (!hasOrbHudSec) {
             WriteIniInt("DevilTrigger", "MaxRunes", g_cfg.dtMaxRunes);
             WriteIniFloat("DevilTrigger", "GainHitMirage", g_cfg.dtGainHitMirage);
@@ -617,6 +628,7 @@ void SaveConfig() {
     WriteIniFloat("YamatoMoves", "ComboA1DamageMul", g_cfg.comboA1DamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDamageMul", g_cfg.rapidSlashDamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDashDist", g_cfg.rapidSlashDashDist);
+    WriteIniFloat("YamatoMoves", "RapidSlashCooldownSec", g_cfg.rapidSlashCooldownSec);
 
     WriteIniFloat("LockOn", "MaxRange", g_cfg.lockOnMaxRange);
     WriteIniFloat("LockOn", "BreakRange", g_cfg.lockOnBreakRange);

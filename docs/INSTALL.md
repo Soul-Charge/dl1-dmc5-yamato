@@ -37,7 +37,7 @@
 双击 `Configure_Mod.bat` 或编辑游戏根目录 `dmc5_yamato.ini` 可随时调整（旧版 INI 首次启动会自动平滑迁移未修改的旧默认倍率至 `BalanceRevision=2`，同时保留玩家手动改项）：
 - `[Progression] PurpleOrbPreset`：紫魔魂石 DT 扩容档位（`0` 稳健 55 / `1` 耐玩 80 默认 / `2` 硬核 125，游戏内只读，永不回退已扩容格数）
 - `[UI] ReticleBlueTheme`：`0` = DMC5 原版冰青锁定环（默认），`1` = 维吉尔深蓝锁定环
-- `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul`：居合拔刀一闪与疾走居合倍率（默认 `0.65` / `1.00`）
+- `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul / RapidSlashDashDist / RapidSlashCooldownSec`：居合拔刀一闪与疾走居合倍率（默认 `0.65` / `1.00`）、疾走基准距离（默认 `13.6`，实际冲刺 `~24.5m`）与疾走冷却（默认 `1.00s`）
 - `[JudgementCut] ChargeThresholdMs / NormalDamageMul / Jjc12DamageMul / Jjc3FinisherDamageMul`：次元斩蓄力门槛与各段倍率（默认 `500.0ms` / `2.00` / `5.00` / `5.60`，三连完美总伤 `15.60×`）
 - `[DevilTrigger] InitialRunes`：进游戏初始紫色魔力格数（默认 `3.0`，上限 `10` 格）
 - `[JudgementCutEnd] HoldKeyVK / PressDelaySec / HoldDurationSec`：次元斩·绝长按触发键（默认 `90` 即 `Z` 键）、短按防误触延迟（默认 `0.22s`）与满蓄自动释放时长（默认 `1.80s`，需满 10 格 DT，旧 INI 启动自动回填）
