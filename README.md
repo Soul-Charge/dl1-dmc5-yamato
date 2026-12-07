@@ -2,10 +2,10 @@
 
 为《消逝的光芒 1》(Dying Light 1, Steam 1.55 x64) 打造的《鬼泣 5》(Devil May Cry 5) 维吉尔专属武器与战斗系统模组。与工作区既有 `dl1-mgrr-hf-blades`（`avifil32.dll` 高频刀/村雨）、`dl1-hp-damage-numbers`（`winmm.dll`）、`dl1-safezone-weapons`（`msvfw32.dll`）及全部 DLMM `.pak` 模组实现 **100% 零冲突无损共存**。
 
-## 当前版本实装特性 (`v0.3.0`)
+## 当前版本实装特性 (`v0.4.1`)
 
 1. **DMC5 原版资产提取与移植**：
-   - 从本机 DMC5 KPKA v4 档案精确解包 `wp03_000.mesh`（阎魔刀 `11,529v / 18,081t` 含真柄头/栗形/金丝柄卷双材质合并图集）、`wp03_001.mesh`（星体幻影剑 `4,096v / 7,060t`）、22 张原生 VFX/UI 贴图（含锁定环 `Noise_ALP.tex`、红/紫魔魂石图标与维吉尔原厂质感 DT 魔人槽 6 层贴图）+ `jc_prim_sphere` / 8 种 `jce_glass_debris` 网格打包为 `yamato_vfx_gpu.bin`（`YFX1`），以及 25 轨 `dmc5_yamato.csb` + 28 条 44.1kHz 立体声维吉尔原版音效库。
+   - 从本机 DMC5 KPKA v4 档案精确解包 `wp03_000.mesh`（阎魔刀 `11,529v / 18,081t` 含真柄头/栗形/金丝柄卷双材质合并图集）、`wp03_001.mesh`（星体幻影剑 `4,096v / 7,060t`）、25 张原生 VFX/UI 贴图（含锁定环 `Noise_ALP.tex`、红/紫魔魂石图标、维吉尔原厂质感 DT 魔人槽 6 层贴图及 JCE `water_caustics` / `magic_circle` / `glass_debris_nrm`）+ 12 个原生 3D 特效网格（`jc_prim_sphere` / 8 种 `jce_glass_debris` / `jce_field_pipe` / `jce_electric01..02`）打包为 `yamato_vfx_gpu.bin`（`YFX1`），以及 25 轨 `dmc5_yamato.csb` + **39 条** 44.1kHz 立体声维吉尔原版音效库（含 `pl0800_v_bst.bnk.2.x64.En` 原版语音 `"You shall die"` 与全部 11 条 JCE 6 阶段音轨）。
 2. **塔楼楼顶白色塑料椅圣坛获取与旧档无损兼容**：
    - 运行时以非序列化 `ModelObject` 在贫民窟【塔楼楼顶】面向远山与黄色塔吊边缘（玩家踏上天台扇区后）动态生成维吉尔的白色塑料椅（含原版 PBR 贴图、碰撞体与实时阴影，`rpack` Section `0xF0` 严格 160B 顶点对齐 + `IPhysicsConfig::StopPhysics` 静止锁定）及左侧斜靠收鞘阎魔刀，靠近按 `[F]` 即可直接入手（支持 `dmc5_yamato.ini` `[Shrine]` 节 1s 热重载）；
    - 停用旧版锻造/魔力共鸣蓝图并保留隐藏兼容桩 + 进图静默清理，确保旧存档读档零崩溃且不伤及已有阎魔刀本体与其他模组。
@@ -27,6 +27,10 @@
    - **独立伤害主权**：彻底抵消原版传奇近战倍率干扰，击杀掉落红魔魂石（随生存等级 `1.00× ~ 12.00×` 成长）与粉碎者专属紫魔魂石，独立持久化于 `mods\DMC5_Yamato\yamato_progression.ini`（异步防抖落盘）；
    - **ESC 暂停菜单「阎魔刀强化」**：支持 12 阶阎魔刀本体强化（`35 ~ 9,000`）与实时派生伤害预览、12 阶幻影剑基础伤害强化（`4 ~ 750`）与 4 招 1-DT 幻影剑技红魂解锁、紫魔魂石扩容 3→10 格 DT 魔人槽（安装器/配置工具三档可选：`稳健 55` / `耐玩 80 默认` / `硬核 125`，游戏内只读展示防作弊）；
    - **DMC5 原版图形 HUD**：左上角血条下方 **维吉尔原厂质感紫色 DT 魔人槽**（3D 斜角框架 + 动态等离激元流雾 + 收刀回魔脉冲高亮）、右上角 **瞬态红/紫魔魂石 HUD**，以及按住 `Shift` 硬锁定目标胸口投射的 DMC5 `ui1008` **程序化冰青锁定血量环**（自动隐藏原版头顶矩形血条）；内置主菜单 VFS 挂载自检与防毁档红框警报。
+7. **次元斩·绝（Judgement Cut End, JCE · `v0.4.1`）**：
+   - **单键长按触发**：满 10 格紫色 DT 时长按 **`V` 键**（`HoldKeyVK=0x56` 可配）启动 Phase 1 冰蓝领域蓄势并播放原版语音 `"You shall die"`；中途松键立即停音取消不扣 DT，蓄满 **`1.80s`** 自动全耗 10 格 DT 锁定进入 Phase 2–6 完整演出（演出期间 `Hook_TakeDamage` 免疫玩家受击）；
+   - **范围时空冻结与锁 1HP 延迟处决**：捕获半径 **`15.0m`** 内敌对目标并以 `SetDontApplyAnim` 冻结；Phase 3 连续 8 段空间乱斩夹紧保留 **`1 HP`** 维持悬停姿态，Phase 4 缓慢归鞘并于最后 `0.65s` 静默模组循环音，Phase 5 归鞘「咔嗒」`60ms` 后统一解冻并爆发 `20×`（总 `32×`）独立伤害与径向 `260` 力度爆碎击飞；
+   - **真 3D 视觉渲染管线（`yamato_jce_vfx.h/.cpp` · 4 套 HLSL 5.0 着色器）**：Phase 1 50 圈极坐标网格变形 5 层真 3D 冰蓝扩散波（掀地尖刺冰浪环、放射极光穹顶、双层翻涌 Boss 火焰结界墙、8×4 Flipbook 焦散阵与 3D 电弧）→ Phase 2 分形 RGB 油膜色散云与午夜暗域 → Phase 3 深度测试真 3D 空间切割风暴（8 道 3D 弯曲大弧斩、56 道 3D 透视刀带与锯齿裂隙、120 道 3D 短刃星雨）→ Phase 4 7 刀大尺度 BSP 3D 视差空间错位（局部重影）+ 18 块 3D 悬浮玻璃切面 → Phase 5 归鞘星芒后引爆 **74 块** 真 3D 厚切棱边暗钢蓝反光/折射镜片（含 16 块贴脸翻滚巨片）。
 
 ## 本地完整复现构建流水线
 
@@ -49,8 +53,8 @@ python tools/scripts/build_coexist_pak.py --game-root "<SteamLibrary>\steamapps\
 # 3. 打包 8 容器动态补丁总包 dist/dmc5_yamato_assets.ymtp 并跑共存沙盒自检（含 160B 顶点段对齐断言）
 python tools/patcher/build_ymtp_bundle.py --run-sandbox-test
 
-# 4. 组装免环境依赖一键安装发布包 release/DL1-DMC5-Yamato-v0.3.0.zip
-python tools/patcher/make_release_bundle.py --version 0.3.0
+# 4. 组装免环境依赖一键安装发布包 release/DL1-DMC5-Yamato-v0.4.1.zip
+python tools/patcher/make_release_bundle.py --version 0.4.1
 ```
 
 详细安装、卸载与参数说明见 [docs/INSTALL.md](docs/INSTALL.md)；跨会话完整设计规划、版本归档状态与后续交接清单见 [docs/HANDOFF_AND_PLAN.md](docs/HANDOFF_AND_PLAN.md)。
