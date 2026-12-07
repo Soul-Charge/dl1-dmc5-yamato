@@ -2263,7 +2263,6 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
 
     int vk = (g_cfg.jceHoldKeyVK > 0) ? g_cfg.jceHoldKeyVK : 0x56;
     bool holdDown = appActive && !menuActive && holdingYamato && ((GetAsyncKeyState(vk) & 0x8000) != 0);
-    bool pressedEdge = holdDown && !g_jce.prevHoldKeyDown;
     g_jce.prevHoldKeyDown = holdDown;
 
     // Abort Phase 1 charge cleanly if player unequipped, opened menu, or released V early
@@ -2312,10 +2311,6 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             bool maxOk = (g_cfg.dtMaxRunes >= static_cast<int>(std::round(g_cfg.jceRequiredDtRunes)));
             bool dtOk  = (g_state.dtCurrentRunes + 0.01f >= g_cfg.jceRequiredDtRunes);
             if (!maxOk || !dtOk) {
-                if (pressedEdge) {
-                    SetStatusToast("次元斩·绝需要满 10 格紫色 DT 魔人槽", 1800);
-                    PlaySfx(g_sfx.uiDeny, 0.80f);
-                }
                 return;
             }
             Vec3 pPos{};
