@@ -432,6 +432,16 @@ void LoadConfig() {
     g_cfg.jjc3Radius            = ReadIniFloat("JudgementCut", "Jjc3Radius", 3.3f);
     g_cfg.jjcFinisherForce      = ReadIniFloat("JudgementCut", "JjcFinisherForce", 195.0f);
 
+    g_cfg.jceHoldKeyVK          = ReadIniInt("JudgementCutEnd", "HoldKeyVK", 0x56);
+    g_cfg.jceChargeSec          = std::max(0.8f, std::min(3.0f, ReadIniFloat("JudgementCutEnd", "ChargeSec", 1.80f)));
+    g_cfg.jceRequiredDtRunes    = std::max(1.0f, std::min(10.0f, ReadIniFloat("JudgementCutEnd", "RequiredDtRunes", 10.0f)));
+    g_cfg.jceAttackRadius       = std::max(5.0f, std::min(40.0f, ReadIniFloat("JudgementCutEnd", "AttackRadius", 15.0f)));
+    g_cfg.jceFieldRadius        = std::max(10.0f, std::min(60.0f, ReadIniFloat("JudgementCutEnd", "FieldRadius", 30.0f)));
+    g_cfg.jceStormHits          = std::max(1, std::min(16, ReadIniInt("JudgementCutEnd", "StormHits", 8)));
+    g_cfg.jceStormTotalDmgMul   = std::max(0.5f, ReadIniFloat("JudgementCutEnd", "StormTotalDmgMul", 12.0f));
+    g_cfg.jceFinisherDmgMul     = std::max(1.0f, ReadIniFloat("JudgementCutEnd", "FinisherDmgMul", 20.0f));
+    g_cfg.jceFinisherForce      = std::max(50.0f, ReadIniFloat("JudgementCutEnd", "FinisherForce", 260.0f));
+
     g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.65f);
     // Legacy removed-move fields silently accepted for backwards INI compatibility
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
@@ -582,6 +592,16 @@ void SaveConfig() {
     WriteIniFloat("JudgementCut", "Jjc12Radius", g_cfg.jjc12Radius);
     WriteIniFloat("JudgementCut", "Jjc3Radius", g_cfg.jjc3Radius);
     WriteIniFloat("JudgementCut", "JjcFinisherForce", g_cfg.jjcFinisherForce);
+
+    WriteIniInt("JudgementCutEnd", "HoldKeyVK", g_cfg.jceHoldKeyVK);
+    WriteIniFloat("JudgementCutEnd", "ChargeSec", g_cfg.jceChargeSec);
+    WriteIniFloat("JudgementCutEnd", "RequiredDtRunes", g_cfg.jceRequiredDtRunes);
+    WriteIniFloat("JudgementCutEnd", "AttackRadius", g_cfg.jceAttackRadius);
+    WriteIniFloat("JudgementCutEnd", "FieldRadius", g_cfg.jceFieldRadius);
+    WriteIniInt("JudgementCutEnd", "StormHits", g_cfg.jceStormHits);
+    WriteIniFloat("JudgementCutEnd", "StormTotalDmgMul", g_cfg.jceStormTotalDmgMul);
+    WriteIniFloat("JudgementCutEnd", "FinisherDmgMul", g_cfg.jceFinisherDmgMul);
+    WriteIniFloat("JudgementCutEnd", "FinisherForce", g_cfg.jceFinisherForce);
 
     WriteIniFloat("YamatoMoves", "ComboA1DamageMul", g_cfg.comboA1DamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDamageMul", g_cfg.rapidSlashDamageMul);

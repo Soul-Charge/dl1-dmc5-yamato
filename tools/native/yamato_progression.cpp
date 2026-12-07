@@ -486,6 +486,9 @@ struct ExternalOrbCmd {
     bool    applyPurple = true;
     int64_t redVal      = 0;
     int64_t purpleVal   = 0;
+    bool    applyDt     = false;
+    bool    dtFillMax   = false;
+    float   dtRunesVal  = 0.0f;
 };
 
 char* TrimAsciiInPlace(char* s) {
@@ -571,6 +574,14 @@ bool ParseExternalOrbCmdFile(const char* path, ExternalOrbCmd& outCmd) {
                         char* endp = nullptr;
                         long long pv = std::strtoll(v, &endp, 10);
                         if (endp != v) outCmd.purpleVal = static_cast<int64_t>(pv);
+                    } else if (_stricmp(k, "ApplyDt") == 0) {
+                        outCmd.applyDt = (std::atoi(v) != 0);
+                    } else if (_stricmp(k, "DtFillMax") == 0) {
+                        outCmd.dtFillMax = (std::atoi(v) != 0);
+                    } else if (_stricmp(k, "DtRunes") == 0) {
+                        char* endp = nullptr;
+                        float dv = std::strtof(v, &endp);
+                        if (endp != v && std::isfinite(dv)) outCmd.dtRunesVal = dv;
                     }
                 }
             }
@@ -1470,6 +1481,9 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
     int32_t actualPurpleDelta = 0;
     int64_t finalRed          = 0;
     int32_t finalPurple       = 0;
+    float   oldDtRunes        = g_state.dtCurrentRunes;
+    float   newDtRunes        = oldDtRunes;
+    int32_t dtCapSnapshot     = kMinDtRunes;
 
     AcquireSRWLockExclusive(&g_progLock);
     g_lastCmdWriteHi = attr.ftLastWriteTime.dwHighDateTime;
@@ -1515,6 +1529,23 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
     uint64_t mutGen           = ++g_prog.mutationGen;
     finalRed                  = newRed;
     finalPurple               = newPurple;
+    dtCapSnapshot             = g_prog.dtMaxRunes;
+
+    if (cmd.applyDt) {
+        float maxDt = static_cast<float>(std::max(kMinDtRunes, std::min(kMaxDtRunes, dtCapSnapshot)));
+        g_cfg.dtMaxRunes = dtCapSnapshot;
+        if (cmd.dtFillMax) {
+            newDtRunes = maxDt;
+        } else if (cmd.isSetAction) {
+            newDtRunes = std::max(0.0f, std::min(maxDt, cmd.dtRunesVal));
+        } else {
+            newDtRunes = std::max(0.0f, std::min(maxDt, oldDtRunes + cmd.dtRunesVal));
+        }
+        g_state.dtCurrentRunes = newDtRunes;
+        if (newDtRunes > oldDtRunes + 1e-4f) {
+            g_state.dtFlashTimer = 0.65f;
+        }
+    }
 
     if (actualRedDelta != 0 || actualPurpleDelta != 0) {
         bool isSpend = (actualRedDelta <= 0 && actualPurpleDelta <= 0);
@@ -1536,13 +1567,17 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
         *outHadAnyGain = (actualRedDelta > 0) || (actualPurpleDelta > 0);
     }
 
-    LogMsg("ExternalOrbCmd applied: Seq=%lld Action=%s Red=%lld(%+lld) Purple=%d(%+d) inGameplay=%d",
+    LogMsg("ExternalOrbCmd applied: Seq=%lld Action=%s Red=%lld(%+lld) Purple=%d(%+d) Dt=%d(%.2f->%.2f/%d) inGameplay=%d",
            static_cast<long long>(cmd.seq),
            cmd.isSetAction ? "set" : "add",
            static_cast<long long>(finalRed),
            static_cast<long long>(actualRedDelta),
            static_cast<int>(finalPurple),
            static_cast<int>(actualPurpleDelta),
+           cmd.applyDt ? 1 : 0,
+           oldDtRunes,
+           newDtRunes,
+           static_cast<int>(dtCapSnapshot),
            inGameplayForHud ? 1 : 0);
     return true;
 }

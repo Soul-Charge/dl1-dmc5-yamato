@@ -252,6 +252,18 @@ def main() -> int:
         "mirage_rain_appear.wav": ("mirage_blade_heavy_rain_appear.wav", -1.2),
         "mirage_rain_volley.wav": ("mirage_blade_heavy_rain_volley.wav", -1.2),
         "mirage_rain_pin.wav": ("mirage_blade_heavy_rain_ground_pin.wav", -1.4),
+        # Judgement Cut End (JCE) full 6-phase audio suite
+        "jce_vo_you_shall_die.wav": ("yamato_jce_vo_you_shall_die.wav", -0.5),
+        "jce_charge_start.wav": ("yamato_jce_charge_start_composite.wav", -0.8),
+        "jce_charge_loop.wav": ("yamato_jce_charge_loop_composite.wav", -1.5),
+        "jce_burst_start.wav": ("yamato_jce_burst_start.wav", -0.6),
+        "jce_dash_vanish.wav": ("yamato_jce_dash_vanish.wav", -0.8),
+        "jce_dark_void.wav": ("yamato_jce_dark_void_composite.wav", -1.2),
+        "jce_slash_storm.wav": ("yamato_jce_slash_storm_composite.wav", -0.6),
+        "jce_landing_spark.wav": ("yamato_jce_landing.wav", -1.0),
+        "jce_sheath_click.wav": ("yamato_noto_jce_click.wav", -0.4),
+        "jce_glass_crack.wav": ("yamato_space_glass_crack.wav", -0.6),
+        "jce_shatter_fin.wav": ("yamato_space_shatter_burst_composite.wav", -0.4),
     }
     for dst_name, (src_name, db) in sfx_map.items():
         arr = prep_stereo_44k(cur_dir / src_name, peak_db=db)

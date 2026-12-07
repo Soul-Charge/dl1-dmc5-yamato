@@ -1,8 +1,8 @@
 # DL1 × DMC5 维吉尔【阎魔刀 & 幻影剑】完整设计规划与跨会话交接档案
 
-> **最后更新**：2026-12-07 10:02 (+08:00)  
-> **仓库路径**：`f:\DL1-ModDev\mods\dl1-dmc5-yamato`（分支 `feat/progression-iaido-scabbard` 拟 `--no-ff` 合并入 `main` 并打附注 Tag `v0.3.0`）  
-> **当前阶段**：**`v0.3.0` 全部特性与缺陷根治已完成实机全绿验收（含连续 5/5 次完整冷重启验收、分级僵尸伤害重平衡打桩验收、旧 INI 自动迁移与 ESC 强化界面验收），准备合并入 `main` 并打 Tag `v0.3.0`！** 核心里程碑涵盖：① 红/紫魔魂石独立成长体系、鬼泣风 ESC 升级界面、DMC5 原厂质感 6 层贴图紫色 DT 魔人槽与右上角瞬态魂石 HUD（`YFX1` 扩充至 22 贴图）；② 精简居合剑术（左键聚焦单发居合拔刀一闪 + 地面疾走居合 + 次元斩/完美 4 连，移除冗余连段与空中悬浮）+ 同源锁死原生 1P PBR 刀鞘（退役旧 DX11 投影刀鞘）+ 5 重游戏态渲染门禁；③ 全招式伤害重平衡（`0.65 / 1.00 / 2.00 / 5.00 / 5.60`、`kMirageDmg 4..750`、疾走归一化与撞墙去叠伤、`BalanceRevision=2` 旧 INI 无损自动迁移）；④ 原生 `Data3.pak`/`DataCn.pak` 零竞态同步 + 主菜单 VFS 挂载防毁档警报；⑤ 切图悬垂指针 `lastWmc` UAF 根治（`PurgeCrossLevelCombatState` + PE `SizeOfImage` 虚表边界硬防线）、塔楼塑料椅 `IPhysicsBind -> IPhysicsConfig` 类型混淆修复与 `rpack` Section `0xF0` 160B 顶点段对齐根治隐身问题。
+> **最后更新**：2026-12-07 15:48 (+08:00)  
+> **仓库路径**：`f:\DL1-ModDev\mods\dl1-dmc5-yamato`（`feat/judgement-cut-end` 合并入 `main` 并打附注 Tag `v0.4.1`）  
+> **当前阶段**：**`v0.4.1` 次元斩·绝（Judgement Cut End, JCE）初版与真 3D 视觉重构已合入 `main` 并打标 `v0.4.1`！** 继 `v0.3.1`（修复 VFS 守卫误判系统 `avifil32.dll`）与 `v0.4.0`（幻影剑躯干插体锚点与灵体融合渲染）后，本最小版本落地了单键长按 `V`（`1.80s` 自动释放、满 10 格 DT 全耗）、DMC5 原版 `"You shall die"` 人声与 11 条 JCE 6 阶段音轨、`YFX1` 扩充至 25 贴图 + 12 网格、`15m` 范围 `SetDontApplyAnim` 冻结与 Phase 3 残血锁 `1 HP` → Phase 5 归鞘咔嗒 `60ms` 统一爆碎处决、独立真 3D 特效模块 `yamato_jce_vfx.h/.cpp`（5 层 3D 扩散波与火焰结界、深度测试真 3D 空间切割风暴、7 刀 BSP 3D 视差空间错位 + 74 块 3D 厚切棱边暗钢蓝碎镜爆散），以及外部调试台实时增减/补满当前 DT 格数支持。
 
 ---
 
@@ -13,8 +13,10 @@
 | **`v0.1.0`（一期基线）** | 阎魔刀（`wp08_000`）高模/世界模/材质/商店图标 + 彻底截断原版轻重击与右键投掷 + 居合连段/疾走居合/上挑/虚空斩/空中兜割 + 完整纳刀「咔嗒」（Noto）回魔 + 初版次元斩（JC/JJC）+ 幻影剑（`wp08_001`）全五式 + 10 格紫色 DT 槽 + 按住 `Shift` 双层 12 等分血量瞄准环 + 多模组无损共存 | **已完成并合并入 `v0.2.0`** |
 | **`v0.2.0`** | 双轨毫秒级次元斩/完美 4 连手感重制 + Capcom 原生 13 贴图 `YFX1` 资产包 & DX11 GrabPass `REV_Z` 8 层绚丽次元斩视觉（含 Round 13 球心通透降曝与去灰盘）+ 1P 视角垂直抖动根治 + 塔楼楼顶白色塑料椅与收鞘阎魔刀圣坛实景获取 + 旧蓝图隐藏兼容桩与静默清理 | **已完成实机验收、落档、打包并打 Tag `v0.2.0`** |
 | **`v0.2.1`** | 按本机 DMC5 `ui1008.gui` + `Enemy_HP_Target.mdf2` + `Enemy_HP_Target_V2.mmtr` 1:1 逆向重制程序化冰青锁定血量环（原厂 `Noise_ALP.tex` 扩充 `YFX1` 至 14 贴图、伪 3D 半球外锐内雾、11:30 顺时针双针尖新月缺口、10f 入锁凝结 / 15f 解锁雾散、预乘混合与 DL1 外晕补偿） | **已完成实机验收、部署、打包并打 Tag `v0.2.1`** |
-| **`v0.3.0`（本里程碑）** | **红/紫魔魂石独立成长 + 鬼泣风 ESC 强化 UI + DMC5 原厂质感 DT 魔人槽与瞬态魂石 HUD + 精简居合与原生 1P PBR 刀鞘 + 全招式伤害重平衡与旧 INI 自动迁移 + 原生 `Data3/DataCn` 零竞态同步与 VFS 防毁档警报 + 切图 UAF 与塑料椅 160B 顶点对齐根治**（详见 [20261206-yamato-progression-and-orb-ui-spec.md](../research/20261206-yamato-progression-and-orb-ui-spec.md) 与 [20261206-yamato-iaido-scabbard-streamline-spec.md](../research/20261206-yamato-iaido-scabbard-streamline-spec.md)） | **已完成全部实机验收（含 5/5 冷重启），待 `--no-ff` 合并入 `main` 并打 Tag `v0.3.0`** |
-| **二期（规划 `v0.4.0`）** | **次元斩·绝（Judgement Cut End, JCE）**：满 10 格紫色 DT 消耗释放全屏时空冻结、残影瞬移收刀碎屏大招（不做 SDT 真魔人槽与专注度槽） | 待启动 |
+| **`v0.3.0`** | 红/紫魔魂石独立成长 + 鬼泣风 ESC 强化 UI + DMC5 原厂质感 DT 魔人槽与瞬态魂石 HUD + 精简居合与原生 1P PBR 刀鞘 + 全招式伤害重平衡与旧 INI 自动迁移 + 原生 `Data3/DataCn` 零竞态同步与 VFS 防毁档警报 + 切图 UAF 与塑料椅 160B 顶点对齐根治 | **已完成合并入 `main` 并打 Tag `v0.3.0`** |
+| **`v0.3.1`** | 修复未安装高频刀时 VFS 守卫误判系统目录 `System32\avifil32.dll` 导致的假阳性红框警报 | **已完成合并入 `main` 并打 Tag `v0.3.1`** |
+| **`v0.4.0`** | 幻影剑躯干活体插体锚点与灵体融合着色器 + 外晕光环视觉重制 | **已完成合并入 `main` 并打 Tag `v0.4.0`** |
+| **`v0.4.1`（本里程碑）** | **次元斩·绝（Judgement Cut End, JCE）**：长按 `V` 键 `1.80s` 自动释放（满 10 格 DT 全耗）、原版 `"You shall die"` 人声与 11 条 6 阶段音轨、`15m` 时空冻结与 Phase 3 残血锁 `1 HP` → Phase 5 归鞘爆碎处决、真 3D 扩散波/火焰结界/3D 空间切割风暴/3D 错位碎镜爆散（`yamato_jce_vfx.h/.cpp`）及外部调试台实时 DT 调控 | **已编译部署并合并入 `main` 打 Tag `v0.4.1`** |
 | **三期（规划 `v0.5.0`）** | **DMC5 连击评价系统（Style Rank D → SSS）**：实时招式多样性与无伤连段徽章，并注入 `g_cfg.styleRankMul` 动态放大 DT 回复效率 | 待启动 |
 
 ### 已锁定的核心设计铁律
@@ -39,7 +41,7 @@
 
 ---
 
-## 二、全量决策笔记索引（`.agents/notes/`，共 27 份）
+## 二、全量决策笔记索引（`.agents/notes/`，共 30 份）
 
 ### `v0.1.0` 基线与 Round 1~7 实机修复（2026-12-01 ~ 2026-12-04）
 1. [20261201-yamato-phase1-architecture.md](../.agents/notes/20261201-yamato-phase1-architecture.md) — 一期架构、资产管线与增量叠注基线。
@@ -76,9 +78,14 @@
 26. [20261207-yamato-damage-rebalance.md](../.agents/notes/20261207-yamato-damage-rebalance.md) — 全招式伤害重平衡（`0.65/1.00/2.00/5.00/5.60`、`kMirageDmg 4..750`、疾走归一化与撞墙去叠伤、`BalanceRevision=2` 旧 INI 无损自动迁移与 UI 动态倍率预览）。
 27. [20261207-fix-plastic-chair-vb-160-alignment.md](../.agents/notes/20261207-fix-plastic-chair-vb-160-alignment.md) — 实机 2×2 二分锁定并根治 `rpack` Section `0xF0` 顶点段 160B (`LCM(20,32)`) 对齐缺口导致的塑料椅隐身，5/5 冷重启实机验收全绿。
 
+### `v0.3.1` ~ `v0.4.1` VFS 守卫修正、幻影剑插体灵体化与次元斩·绝 JCE（2026-12-07）
+28. [20261207-fix-vfs-guard-avifil32.md](../.agents/notes/20261207-fix-vfs-guard-avifil32.md) — 仅当游戏目录加载本地 `avifil32.dll` 代理时检测高频刀，修复未装高频刀误判 `System32` 系统 DLL 的假阳性警报。
+29. [20261207-mirage-blade-embed-and-vfx.md](../.agents/notes/20261207-mirage-blade-embed-and-vfx.md) — 幻影剑活体脊柱插体锚点改造与灵体融合着色器 + 外晕光环重制（`v0.4.0`）。
+30. [20261207-judgement-cut-end-jce.md](../.agents/notes/20261207-judgement-cut-end-jce.md) — 次元斩·绝（JCE）单键长按 `V`、原版 `"You shall die"` 人声提取、范围冻结与残血锁 1HP 延迟处决、及对照双实录的真 3D 扩散波/空间切割/碎镜爆散重构（`v0.4.1`）。
+
 ---
 
-## 三、最新仓库关键文件与 `v0.3.0` 核心构建产物哈希（2026-12-07 校验）
+## 三、最新仓库关键文件与 `v0.4.1` 核心构建产物哈希（2026-12-07 校验）
 
 ### 1. 仓库关键文件索引
 - **逆向与规格书（`research/`）**：
@@ -91,25 +98,25 @@
   - [extract_vfx_assets.py](../tools/dmc5_extract/extract_vfx_assets.py)、[build_yamato_audio.py](../tools/scripts/build_yamato_audio.py)、[build_yamato_fx.py](../tools/fx/build_yamato_fx.py)、[build_yamato_anims.py](../tools/scripts/build_yamato_anims.py)、[build_coexist_pak.py](../tools/scripts/build_coexist_pak.py)、[sync_native_data3.py](../tools/scripts/sync_native_data3.py)
 - **原生插件（`msacm32.dll`）**：
   - [dllmain.cpp](../tools/native/dllmain.cpp)、[chain_detour.h](../tools/native/chain_detour.h)、[engine_types.h](../tools/native/engine_types.h)、[config.h](../tools/native/config.h)、[config.cpp](../tools/native/config.cpp)
-  - [yamato_combat.cpp](../tools/native/yamato_combat.cpp)（>100KB，分段读 ≤200 行）、[yamato_renderer.cpp](../tools/native/yamato_renderer.cpp)（>100KB，分段读 ≤200 行）、[yamato_scabbard.cpp](../tools/native/yamato_scabbard.cpp)、[yamato_shrine.cpp](../tools/native/yamato_shrine.cpp)、[yamato_progression.cpp](../tools/native/yamato_progression.cpp)、[yamato_hud_dmc5.cpp](../tools/native/yamato_hud_dmc5.cpp)、[yamato_upgrade_ui.cpp](../tools/native/yamato_upgrade_ui.cpp)
+  - [yamato_combat.cpp](../tools/native/yamato_combat.cpp)（>100KB，分段读 ≤200 行）、[yamato_renderer.cpp](../tools/native/yamato_renderer.cpp)（>100KB，分段读 ≤200 行）、[yamato_jce_vfx.h](../tools/native/yamato_jce_vfx.h)、[yamato_jce_vfx.cpp](../tools/native/yamato_jce_vfx.cpp)、[yamato_scabbard.cpp](../tools/native/yamato_scabbard.cpp)、[yamato_shrine.cpp](../tools/native/yamato_shrine.cpp)、[yamato_progression.cpp](../tools/native/yamato_progression.cpp)、[yamato_hud_dmc5.cpp](../tools/native/yamato_hud_dmc5.cpp)、[yamato_upgrade_ui.cpp](../tools/native/yamato_upgrade_ui.cpp)
 - **增量叠注器、发布打包与自动化验收**：
   - [yamato_patcher.cpp](../tools/patcher/yamato_patcher.cpp)（>100KB）、[build_ymtp_bundle.py](../tools/patcher/build_ymtp_bundle.py)、[make_release_bundle.py](../tools/patcher/make_release_bundle.py)、`tools/patcher/templates/{install,uninstall,configure_mod,backup_saves}.ps1`（全部 `EF BB BF` UTF-8 BOM）
   - `tools/test/{assert_jc_presets.py,play_input_preset.py,jc_feel_presets.json,tower_rooftop_spot.json}`
 
-### 2. `v0.3.0` 核心构建产物哈希（`dist/` 2026-12-07 实测）
+### 2. `v0.4.1` 核心构建产物哈希（`dist/` 2026-12-07 实测）
 | 产物路径 | 大小 | SHA-256 |
 | :--- | ---: | :--- |
-| `dist/msacm32.dll`（`v0.3.0` 全量特性 + 伤害重平衡 + 切图 UAF 根治 + 天台塑料椅静止锁） | `738,816 B` | `37467D881BF7BA034446B298F67277E2456DD7CC445D501AD1B6E21B668EC650` |
+| `dist/msacm32.dll`（`v0.4.1` 含 JCE 真 3D 视觉模块 `yamato_jce_vfx`、范围冻结锁 1HP 处决与调试台 DT 调控） | `828,928 B` | `36B63FF49ACE860F5EA74FB0B635D4ADDB7119BCCEDA1427AB832FCC66B4F88B` |
 | `dist/dmc5_yamato_assets.ymtp`（8 容器增量补丁，含 160B 对齐塑料椅 + 原生 1P PBR 刀鞘 + 新居合动画） | `4,320,789 B` | `D2DA138F57F297ED0504D682B5AED3583FAB34B53C0613D2744E717068F52FB9` |
 | `dist/yamato_patcher.exe`（支持 Section `0xF0` 160B 对齐增量叠注） | `348,672 B` | `C815C3DC1A7D1FC2F55D3FE803FF2226DEAA46D67886AF9D78FDAD046C088575` |
-| `dist/yamato_vfx_gpu.bin`（Capcom 22 贴图含锁定环/红紫魂石/DT 槽 6 贴图 + 9 网格 `YFX1`） | `9,744,008 B` | `F617B391BD4685E94E267E2FB010437BE8C97015DE3A069306018E07ABCCB2DA` |
+| `dist/yamato_vfx_gpu.bin`（Capcom 25 贴图含锁定环/红紫魂石/DT 槽/JCE 焦散法线 + 12 网格 `YFX1`） | `11,651,776 B` | `C5A9AF37E61A90B00496E822313B79F325C303BE07CF8854F6DC8E398CF8BB72` |
 | `dist/mirage_blade_gpu.bin`（星体幻影剑 GPU 网格缓存） | `435,596 B` | `8FD836D612EF63D6D985BF30434786C7E1756255799A4ACD7F9DBF3037A0DB24` |
-| `dist/dmc5_yamato.csb`（25 轨维吉尔原版音效库） | `970,020 B` | `230F3B437A3DE5B25FEF058CD26B40AFE1C95B20C0A870A7F3DAEC7CF357F314` |
+| `dist/dmc5_yamato.csb`（25 轨维吉尔原版音效库；另配 `dist/sfx/*.wav` 共 39 条含 11 条 JCE 音轨与原版 `"You shall die"` 人声） | `970,020 B` | `230F3B437A3DE5B25FEF058CD26B40AFE1C95B20C0A870A7F3DAEC7CF357F314` |
 | `dist/DMC5_Yamato.pak`（独立版，含旧蓝图隐藏兼容桩） | `59,272 B` | `3DFEC52058C62612D6138D2D662189E55B17874E0EFDE659F2BDCDE82CC3EE6C` |
 | `dist/DMC5_Yamato_text_cn.pak` | `434,602 B` | `27A3467D73DEC3459DA80653788E6EE7EBCCB9C1F080C928D4EE2DFF9A4C324B` |
 | `dist/Data3_cn.pak` / `dist/Data3_en.pak` | `493,852 B` / `570,526 B` | `B3FEAC9D...` / `6494E9E3...` |
 
-> 注：合并 `v0.3.0` 后如需产出对外压缩包，执行 `python tools/patcher/make_release_bundle.py --version 0.3.0` 即可在 `release/` 生成 `DL1-DMC5-Yamato-v0.3.0.zip`（已忽略入库）。
+> 注：合并 `v0.4.1` 后如需产出对外压缩包，执行 `python tools/patcher/make_release_bundle.py --version 0.4.1` 即可在 `release/` 生成 `DL1-DMC5-Yamato-v0.4.1.zip`（已忽略入库）。
 
 ---
 
@@ -117,8 +124,8 @@
 
 以下方向按用户指示排期至后续版本，按需择一启动：
 
-1. **【二期主线 `v0.4.0`】次元斩·绝（Judgement Cut End, JCE）**：
-   - 满 10 格紫色 DT 槽释放全屏时空冻结、角色残影瞬移、满屏裂隙与收刀碎屏终结大招（严守不加 SDT 真魔人槽与专注度槽）。
+1. **【`v0.4.x` 精调】次元斩·绝（JCE）实机视效二次精抛**：
+   - 依据实机录制回放继续微调 Phase 1 冰浪/火焰结界高度与亮度、Phase 3 3D 空间斩线密度、以及 Phase 4–5 3D 空间错位幅度与巨片翻滚速度。
 2. **【三期主线 `v0.5.0`】DMC5 Style Rank（D → SSS）纯图形连击评价系统**：
    - 实时计算招式多样性与无伤连段，驱动右上角纯图形评价徽章并联动 `g_cfg.styleRankMul` 动态加速 DT 回复。
 3. **【可选微调】中文字库缺 `阎`（`U+960E`）字模处理**：

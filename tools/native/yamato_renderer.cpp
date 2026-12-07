@@ -5,6 +5,7 @@
 #include "yamato_hud_dmc5.h"
 #include "yamato_progression.h"
 #include "yamato_upgrade_ui.h"
+#include "yamato_jce_vfx.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -59,6 +60,9 @@ enum VfxTexSlot : int {
     VFX_LOCKON_NOISE     = 13, // Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
     VFX_TEX_COUNT        = 14
 };
+constexpr int VFX_JCE_WATER_CAUSTICS = 22; // YFX1 slot 22: tex_capcom_water_caustics_0000_ALPG
+constexpr int VFX_JCE_MAGIC_CIRCLE   = 23; // YFX1 slot 23: tex_03_magic_001_0001_ALPG
+constexpr int VFX_JCE_GLASS_NRM      = 24; // YFX1 slot 24: mesh_capcom_debris_glass00_00_01_NRM
 constexpr int VFX_BASE_TEX_COUNT = 10;
 constexpr int MAX_DEBRIS_MESHES  = 8;
 
@@ -1153,6 +1157,14 @@ ID3D11VertexShader*       g_vsLockOnRing = nullptr;
 ID3D11PixelShader*        g_psLockOnRing = nullptr;
 ID3D11Buffer*             g_cbLockOnRing = nullptr;
 
+// Judgement Cut End (JCE, v0.4.0) 3D Domain + Fullscreen Voronoi Shatter pipelines
+ID3D11Buffer*             g_vbJcePipe    = nullptr;
+ID3D11Buffer*             g_ibJcePipe    = nullptr;
+UINT                      g_jcePipeIdx   = 0;
+ID3D11Buffer*             g_vbJceElec[2] = {};
+ID3D11Buffer*             g_ibJceElec[2] = {};
+UINT                      g_jceElecIdx[2]= {};
+
 struct Tex3DBatch {
     int   texSlot;
     int   mode;
@@ -1288,6 +1300,11 @@ void ReleaseAllResources() {
     SafeRelease(g_vsTex3D); SafeRelease(g_psTex3D); SafeRelease(g_ilTex3D);
     SafeRelease(g_vbTex3D); SafeRelease(g_cbTex3D);
     SafeRelease(g_vsLockOnRing); SafeRelease(g_psLockOnRing); SafeRelease(g_cbLockOnRing);
+    YamatoJceVfx::Shutdown();
+    SafeRelease(g_vbJcePipe); SafeRelease(g_ibJcePipe); g_jcePipeIdx = 0;
+    for (int i = 0; i < 2; ++i) {
+        SafeRelease(g_vbJceElec[i]); SafeRelease(g_ibJceElec[i]); g_jceElecIdx[i] = 0;
+    }
     YamatoUpgradeUI::UnbindWindow();
     YamatoHudDmc5::ResetOrbHudState();
     g_ui2D.Shutdown();
@@ -2047,7 +2064,7 @@ bool LoadYamatoVfxGpuAsset() {
     }
 
     uint32_t sphereVerts = 0;
-    for (uint32_t m = 0; m < meshCnt && m < static_cast<uint32_t>(1 + MAX_DEBRIS_MESHES); ++m) {
+    for (uint32_t m = 0; m < meshCnt && m < 12u; ++m) {
         size_t moff = 16u + size_t(texCnt) * 16u + size_t(m) * 24u;
         uint32_t vCnt = 0, iCnt = 0, vOff = 0, vBytes = 0, iOff = 0, iBytes = 0;
         std::memcpy(&vCnt,   buf.data() + moff + 0,  4);
@@ -2066,12 +2083,21 @@ bool LoadYamatoVfxGpuAsset() {
             }
             g_jcSphereIdx = iCnt;
             sphereVerts   = vCnt;
-        } else {
+        } else if (m <= static_cast<uint32_t>(MAX_DEBRIS_MESHES)) {
             uint32_t di = m - 1;
             if (!CreateImmutableMeshPair(buf.data() + vOff, vBytes, buf.data() + iOff, iBytes, &g_vbDebris[di], &g_ibDebris[di])) {
                 return false;
             }
             g_debrisIdxCnt[di] = iCnt;
+        } else if (m == 9) {
+            if (CreateImmutableMeshPair(buf.data() + vOff, vBytes, buf.data() + iOff, iBytes, &g_vbJcePipe, &g_ibJcePipe)) {
+                g_jcePipeIdx = iCnt;
+            }
+        } else if (m == 10 || m == 11) {
+            uint32_t ei = m - 10;
+            if (CreateImmutableMeshPair(buf.data() + vOff, vBytes, buf.data() + iOff, iBytes, &g_vbJceElec[ei], &g_ibJceElec[ei])) {
+                g_jceElecIdx[ei] = iCnt;
+            }
         }
     }
 
@@ -2383,6 +2409,8 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
                 LogMsg("WARNING: Failed to compile kShaderGlassShardSrc!");
             }
             if (bSh) bSh->Release();
+
+            YamatoJceVfx::Init(g_dev, g_fnCompile);
 
             float oneDepth = 1.0f;
             D3D11_TEXTURE2D_DESC ftd{};
@@ -3822,7 +3850,7 @@ void DrawTex3DBatches(const std::vector<Tex3DBatch>& batches, const float vpMtx[
         g_ctx->OMSetBlendState(wantAdd ? g_blendAdd : g_blendAlpha, zeroBF, 0xFFFFFFFF);
         for (const auto& b : batches) {
             if (b.additive != wantAdd || b.verts.empty()) continue;
-            if (b.texSlot < 0 || b.texSlot >= VFX_TEX_COUNT || !g_vfxTexSRV[b.texSlot]) continue;
+            if (b.texSlot < 0 || static_cast<size_t>(b.texSlot) >= g_vfxAllSRVs.size() || !g_vfxAllSRVs[static_cast<size_t>(b.texSlot)]) continue;
 
             Tex3DCBData cb{};
             std::memcpy(cb.viewProj, vpMtx, sizeof(cb.viewProj));
@@ -3840,7 +3868,8 @@ void DrawTex3DBatches(const std::vector<Tex3DBatch>& batches, const float vpMtx[
                 size_t cnt = std::min(b.verts.size(), MAX_TEX3D_V);
                 std::memcpy(mpV.pData, b.verts.data(), cnt * sizeof(TexVertex3D));
                 g_ctx->Unmap(g_vbTex3D, 0);
-                g_ctx->PSSetShaderResources(0, 1, &g_vfxTexSRV[b.texSlot]);
+                ID3D11ShaderResourceView* texSrv = g_vfxAllSRVs[static_cast<size_t>(b.texSlot)];
+                g_ctx->PSSetShaderResources(0, 1, &texSrv);
                 g_ctx->Draw(static_cast<UINT>(cnt), 0);
             }
         }
@@ -4022,6 +4051,62 @@ void HandleTuningMenuKeys() {
         else if (g_menuRow == 5) { SaveConfig(); SetStatusToast("SAVED TO DMC5_YAMATO.INI", 1600); }
     }
     g_upWas = up; g_dnWas = dn; g_ltWas = lt; g_rtWas = rt;
+}
+
+YamatoJceVfx::SharedResources BuildJceSharedResources(ID3D11DepthStencilView* activeDSV) {
+    YamatoJceVfx::SharedResources r{};
+    r.dev           = g_dev;
+    r.ctx           = g_ctx;
+    r.rtv           = g_rtv;
+    r.activeDSV     = activeDSV;
+    r.sceneCopySRV  = g_sceneCopySRV;
+    r.sceneDepthSRV = g_sceneDepthSRV;
+    r.fallbackDepth = g_fallbackDepthSRV;
+
+    auto srvAt = [](int idx) -> ID3D11ShaderResourceView* {
+        return (idx >= 0 && static_cast<size_t>(idx) < g_vfxAllSRVs.size()) ? g_vfxAllSRVs[static_cast<size_t>(idx)] : nullptr;
+    };
+    r.srvFractal   = srvAt(VFX_PL0300_FRACTAL);
+    r.srvSmoke     = srvAt(VFX_SMOKE_0002);
+    r.srvRing0009  = srvAt(VFX_LIGHT_RING_0009);
+    r.srvLens0042  = srvAt(VFX_LIGHT_LENS_0042);
+    r.srvGlint0005 = srvAt(VFX_LIGHT_GLINT_0005);
+    r.srvCrystal0  = srvAt(VFX_CRYSTAL_0000);
+    r.srvCrystal1  = srvAt(VFX_CRYSTAL_0001);
+    r.srvGlass0000 = srvAt(VFX_GLASS_0000);
+    r.srvElec0001  = srvAt(VFX_ELECTRICAL_0001);
+    r.srvDebrisAlb = srvAt(VFX_GLASS_DEBRIS_ALB);
+    r.srvCaustics  = srvAt(VFX_JCE_WATER_CAUSTICS);
+    r.srvMagicFog  = srvAt(VFX_JCE_MAGIC_CIRCLE);
+    r.srvGlassNrm  = srvAt(VFX_JCE_GLASS_NRM);
+
+    r.vbPipe     = g_vbJcePipe;
+    r.ibPipe     = g_ibJcePipe;
+    r.pipeIdxCnt = g_jcePipeIdx;
+    for (int i = 0; i < 2; ++i) {
+        r.vbElec[i]     = g_vbJceElec[i];
+        r.ibElec[i]     = g_ibJceElec[i];
+        r.elecIdxCnt[i] = g_jceElecIdx[i];
+    }
+    for (int i = 0; i < MAX_DEBRIS_MESHES; ++i) {
+        r.vbDebris[i]     = g_vbDebris[i];
+        r.ibDebris[i]     = g_ibDebris[i];
+        r.debrisIdxCnt[i] = g_debrisIdxCnt[i];
+    }
+    r.debrisReady   = g_debrisReady;
+    r.ilMesh3D      = g_ilBlade;
+    r.blendAlpha    = g_blendAlpha;
+    r.blendAdd      = g_blendAdd;
+    r.rsNoCull      = g_rsNoCull;
+    r.dssNoDepth    = g_dssNoDepth;
+    r.dss3DReadOnly = g_dss3DReadOnly;
+    r.sampWrap      = g_sampLinear;
+    r.sampClamp     = g_sampClamp;
+    r.screenW       = g_screenW;
+    r.screenH       = g_screenH;
+    r.rtvIsSrgb     = g_rtvIsSrgb;
+    r.hasSceneDepth = g_hasCompositedDepth;
+    return r;
 }
 
 void DrawLockOnRing2D(const RenderFrameSnapshot& snap) {
@@ -4338,6 +4423,7 @@ void RenderFrame(IDXGISwapChain* sc) {
 
     bool has3DBlades   = gameplayOk && g_bladeGpuReady && !snap.blades.empty();
     bool hasSpheres    = gameplayOk && !sortedSpheres.empty();
+    bool hasJce        = gameplayOk && (snap.jce.phase != JcePhase::Idle);
     bool hasBladeTrl   = gameplayOk && !g_verts3DAdd.empty();
     bool has3DBurst    = gameplayOk && holdingYam && g_vfxGpuReady && !g_vfx3DBatches.empty();
     bool hasTex2D      = gameplayOk && holdingYam && g_vfxGpuReady && !g_vfx2DBatches.empty();
@@ -4346,7 +4432,7 @@ void RenderFrame(IDXGISwapChain* sc) {
                          g_vsLockOnRing && g_psLockOnRing && g_cbLockOnRing && g_blendPremul;
     bool has2D         = !g_verts2D.empty();
     bool hasUi2D       = g_ui2D.IsReady() && g_ui2D.HasQueuedDraws();
-    if (!has3DBlades && !hasSpheres && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D) {
+    if (!has3DBlades && !hasSpheres && !hasJce && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D) {
         ResetFrameDepthTracking();
         g_inOurRender = false;
         return;
@@ -4414,7 +4500,8 @@ void RenderFrame(IDXGISwapChain* sc) {
     // -----------------------------------------------------------------
     // Pass 1: Real Scene + 1P Depth Occlusion -> GrabPass -> Mirage Blades -> Burst -> Per-Sphere VFX
     // -----------------------------------------------------------------
-    if (has3DBlades || hasSpheres || hasBladeTrl || has3DBurst) {
+    ID3D11DepthStencilView* frameActiveDSV = nullptr;
+    if (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst) {
         const Vec3* firstSpCenter = sortedSpheres.empty() ? nullptr : &sortedSpheres.back().sp->center;
         ID3D11DepthStencilView* activeDSV = nullptr;
         if (CompositeCapturedSceneDepth(snap, !gameplayOk, firstSpCenter) && g_workingDSV) {
@@ -4452,7 +4539,7 @@ void RenderFrame(IDXGISwapChain* sc) {
             }
         }
 
-        if (activeDSV && (has3DBlades || hasSpheres || hasBladeTrl || has3DBurst)) {
+        if (activeDSV && (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst)) {
             g_ctx->RSSetViewports(1, &vp);
             g_ctx->RSSetState(g_rsNoCull);
             g_ctx->OMSetRenderTargets(1, &g_rtv, activeDSV);
@@ -4564,6 +4651,32 @@ void RenderFrame(IDXGISwapChain* sc) {
                     }
                 }
             }
+
+            // Pass 1E: JCE Phase 1 (5-layer 3D Ice-Blue Domain) & Phase 2 (Concentric Magic Rings + Burst Cloud)
+            if (hasJce) {
+                auto jceRes = BuildJceSharedResources(activeDSV);
+                YamatoJceVfx::RenderWorldPrePost(snap, jceRes);
+            }
+            frameActiveDSV = activeDSV;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Pass 1F: JCE Fullscreen Post-Process (RGB Oil-Film, Midnight Void, Voronoi Mirror Freeze & Shatter)
+    //          + 3-Layer Spatial Slash Storm + 3D Foreground Glass Shards
+    // -----------------------------------------------------------------
+    if (hasJce && g_vfxGpuReady && g_sceneCopyTex && g_sceneCopySRV) {
+        g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11Texture2D* bb = nullptr;
+        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
+            if (g_bbSampleCnt > 1) {
+                g_ctx->ResolveSubresource(g_sceneCopyTex, 0, bb, 0, g_bbFormat);
+            } else {
+                g_ctx->CopyResource(g_sceneCopyTex, bb);
+            }
+            bb->Release();
+            auto jceRes = BuildJceSharedResources(frameActiveDSV);
+            YamatoJceVfx::RenderPostAndSpatial3D(snap, jceRes);
         }
     }
 

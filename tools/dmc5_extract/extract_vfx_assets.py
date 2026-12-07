@@ -132,6 +132,10 @@ GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("dt_plasma_noise_128", (128, 128)),
     ("dt_edge_wisps_256", (256, 256)),
     ("dt_rune_glow_128", (128, 128)),
+    # Phase 4 Judgement Cut End (JCE) native textures (slots 22..24)
+    ("water_caustics", (512, 256)),
+    ("magic_circle", (512, 512)),
+    ("glass_debris_nrm", (128, 128)),
 ]
 
 
@@ -382,6 +386,17 @@ def pack_yfx1_bundle(tex_dir: Path, mesh_dir: Path, out_bin: Path) -> Dict[str, 
             deb_nrm[vs : vs + vc],
             deb_uv[vs : vs + vc],
             sub_tris,
+        ))
+
+    # Mesh slots 9..11: JCE Boss pl0300 cylindrical domain pipe + 3D branching electric arcs
+    for extra_mname in ("jce_field_pipe", "jce_electric01", "jce_electric02"):
+        enpz = np.load(mesh_dir / f"{extra_mname}.npz")
+        mesh_blobs.append(_pack_normalized_mesh(
+            extra_mname,
+            enpz["positions"],
+            enpz["normals"],
+            enpz["uv0_dx"],
+            enpz["triangles"],
         ))
 
     tex_cnt = len(tex_blobs)
