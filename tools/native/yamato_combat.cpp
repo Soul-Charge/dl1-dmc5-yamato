@@ -454,7 +454,8 @@ void LoadAllSfx() {
     jceOk += loadOne("jce_sheath_click.wav",      g_sfx.jceSheathClick) ? 1 : 0;
     jceOk += loadOne("jce_glass_crack.wav",       g_sfx.jceGlassCrack) ? 1 : 0;
     jceOk += loadOne("jce_shatter_fin.wav",       g_sfx.jceShatterFin) ? 1 : 0;
-    LogMsg("PolyAudioPool initialized: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE WAVs)", ok, uiOptOk, jceOk);
+    LogMsg("PolyAudioPool initialized [%s]: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE WAVs)",
+           g_audio.GetBackendStatus(), ok, uiOptOk, jceOk);
 }
 
 inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, float pitch = 1.0f, int tag = 0) {
