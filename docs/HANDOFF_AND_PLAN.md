@@ -1,8 +1,8 @@
 # DL1 × DMC5 维吉尔【阎魔刀 & 幻影剑】完整设计规划与跨会话交接档案
 
-> **最后更新**：2026-12-07 15:48 (+08:00)  
-> **仓库路径**：`f:\DL1-ModDev\mods\dl1-dmc5-yamato`（`feat/judgement-cut-end` 合并入 `main` 并打附注 Tag `v0.4.1`）  
-> **当前阶段**：**`v0.4.1` 次元斩·绝（Judgement Cut End, JCE）初版与真 3D 视觉重构已合入 `main` 并打标 `v0.4.1`！** 继 `v0.3.1`（修复 VFS 守卫误判系统 `avifil32.dll`）与 `v0.4.0`（幻影剑躯干插体锚点与灵体融合渲染）后，本最小版本落地了单键长按 `V`（`1.80s` 自动释放、满 10 格 DT 全耗）、DMC5 原版 `"You shall die"` 人声与 11 条 JCE 6 阶段音轨、`YFX1` 扩充至 25 贴图 + 12 网格、`15m` 范围 `SetDontApplyAnim` 冻结与 Phase 3 残血锁 `1 HP` → Phase 5 归鞘咔嗒 `60ms` 统一爆碎处决、独立真 3D 特效模块 `yamato_jce_vfx.h/.cpp`（5 层 3D 扩散波与火焰结界、深度测试真 3D 空间切割风暴、7 刀 BSP 3D 视差空间错位 + 74 块 3D 厚切棱边暗钢蓝碎镜爆散），以及外部调试台实时增减/补满当前 DT 格数支持。
+> **最后更新**：2026-12-07 17:20 (+08:00)  
+> **仓库路径**：`f:\DL1-ModDev\mods\dl1-dmc5-yamato`（`fix/jce-3d-spatial-refract-and-wave` 合并入 `main` 并打附注 Tag `v0.4.2`）  
+> **当前阶段**：**`v0.4.2` 次元斩·绝（JCE）真 3D 世界空间错位重构与键位/防误触/霸体/锁移完善已合入 `main` 并打标 `v0.4.2`！** 继 `v0.4.1` 落地 JCE 初版后，本修订版对照实机回放与 DMC5 实录彻底重构了深度重建真 3D 世界空间切割错位（6 道世界锁定斜切平面 + 62 块 3D 透明折射切面原地碎裂为暗黑曜石镜片，消除 2D 屏幕感）与放射极光扩散波（贴地冰雾波 + 44 道 3D 射流光束 + 收紧蓝焰结界 + 干净 Phase 2 吸入）；操控层面改绑默认 `Z` 键（`HoldKeyVK=0x5A`，旧 INI 自动回填）、新增 `0.22s` 短按防误触延迟、蓄力期全段免疫 + `4.2m` 推开/`2.8m` 防抱摔霸体，以及经 `CODEPhysicsWalkFly` 与位置锚点实现的蓄力至 Phase 5 结算期安全移动锁定。
 
 ---
 
@@ -16,7 +16,8 @@
 | **`v0.3.0`** | 红/紫魔魂石独立成长 + 鬼泣风 ESC 强化 UI + DMC5 原厂质感 DT 魔人槽与瞬态魂石 HUD + 精简居合与原生 1P PBR 刀鞘 + 全招式伤害重平衡与旧 INI 自动迁移 + 原生 `Data3/DataCn` 零竞态同步与 VFS 防毁档警报 + 切图 UAF 与塑料椅 160B 顶点对齐根治 | **已完成合并入 `main` 并打 Tag `v0.3.0`** |
 | **`v0.3.1`** | 修复未安装高频刀时 VFS 守卫误判系统目录 `System32\avifil32.dll` 导致的假阳性红框警报 | **已完成合并入 `main` 并打 Tag `v0.3.1`** |
 | **`v0.4.0`** | 幻影剑躯干活体插体锚点与灵体融合着色器 + 外晕光环视觉重制 | **已完成合并入 `main` 并打 Tag `v0.4.0`** |
-| **`v0.4.1`（本里程碑）** | **次元斩·绝（Judgement Cut End, JCE）**：长按 `V` 键 `1.80s` 自动释放（满 10 格 DT 全耗）、原版 `"You shall die"` 人声与 11 条 6 阶段音轨、`15m` 时空冻结与 Phase 3 残血锁 `1 HP` → Phase 5 归鞘爆碎处决、真 3D 扩散波/火焰结界/3D 空间切割风暴/3D 错位碎镜爆散（`yamato_jce_vfx.h/.cpp`）及外部调试台实时 DT 调控 | **已编译部署并合并入 `main` 打 Tag `v0.4.1`** |
+| **`v0.4.1`** | **次元斩·绝（Judgement Cut End, JCE）初版**：单键长按蓄势、原版 `"You shall die"` 人声与 11 条 6 阶段音轨、`15m` 时空冻结与残血锁 `1 HP` → 归鞘爆碎处决、独立 `yamato_jce_vfx.h/.cpp` 渲染管线及调试台实时 DT 调控 | **已完成合并入 `main` 并打 Tag `v0.4.1`** |
+| **`v0.4.2`（本里程碑）** | **次元斩·绝真 3D 空间重构与实战操控完善**：深度重建真 3D 世界空间切割错位 + 62 块暗黑曜石碎镜与放射极光扩散波；触发键改绑 `Z` + `0.22s` 短按防误触 + 蓄力期霸体防打断（推开/防抱摔）+ 蓄力至 Phase 5 结算期安全锁定玩家移动 | **已编译部署并合并入 `main` 打 Tag `v0.4.2`** |
 | **三期（规划 `v0.5.0`）** | **DMC5 连击评价系统（Style Rank D → SSS）**：实时招式多样性与无伤连段徽章，并注入 `g_cfg.styleRankMul` 动态放大 DT 回复效率 | 待启动 |
 
 ### 已锁定的核心设计铁律
@@ -41,7 +42,7 @@
 
 ---
 
-## 二、全量决策笔记索引（`.agents/notes/`，共 30 份）
+## 二、全量决策笔记索引（`.agents/notes/`，共 31 份）
 
 ### `v0.1.0` 基线与 Round 1~7 实机修复（2026-12-01 ~ 2026-12-04）
 1. [20261201-yamato-phase1-architecture.md](../.agents/notes/20261201-yamato-phase1-architecture.md) — 一期架构、资产管线与增量叠注基线。
@@ -78,14 +79,15 @@
 26. [20261207-yamato-damage-rebalance.md](../.agents/notes/20261207-yamato-damage-rebalance.md) — 全招式伤害重平衡（`0.65/1.00/2.00/5.00/5.60`、`kMirageDmg 4..750`、疾走归一化与撞墙去叠伤、`BalanceRevision=2` 旧 INI 无损自动迁移与 UI 动态倍率预览）。
 27. [20261207-fix-plastic-chair-vb-160-alignment.md](../.agents/notes/20261207-fix-plastic-chair-vb-160-alignment.md) — 实机 2×2 二分锁定并根治 `rpack` Section `0xF0` 顶点段 160B (`LCM(20,32)`) 对齐缺口导致的塑料椅隐身，5/5 冷重启实机验收全绿。
 
-### `v0.3.1` ~ `v0.4.1` VFS 守卫修正、幻影剑插体灵体化与次元斩·绝 JCE（2026-12-07）
+### `v0.3.1` ~ `v0.4.2` VFS 守卫修正、幻影剑插体灵体化与次元斩·绝 JCE（2026-12-07）
 28. [20261207-fix-vfs-guard-avifil32.md](../.agents/notes/20261207-fix-vfs-guard-avifil32.md) — 仅当游戏目录加载本地 `avifil32.dll` 代理时检测高频刀，修复未装高频刀误判 `System32` 系统 DLL 的假阳性警报。
 29. [20261207-mirage-blade-embed-and-vfx.md](../.agents/notes/20261207-mirage-blade-embed-and-vfx.md) — 幻影剑活体脊柱插体锚点改造与灵体融合着色器 + 外晕光环重制（`v0.4.0`）。
 30. [20261207-judgement-cut-end-jce.md](../.agents/notes/20261207-judgement-cut-end-jce.md) — 次元斩·绝（JCE）单键长按 `V`、原版 `"You shall die"` 人声提取、范围冻结与残血锁 1HP 延迟处决、及对照双实录的真 3D 扩散波/空间切割/碎镜爆散重构（`v0.4.1`）。
+31. [20261207-jce-3d-spatial-and-controls-v042.md](../.agents/notes/20261207-jce-3d-spatial-and-controls-v042.md) — 次元斩·绝深度重建真 3D 世界空间切割错位与放射极光扩散波重构，及改绑 `Z` 键、`0.22s` 短按防误触、蓄力期霸体防打断与蓄力至结算期安全锁移（`v0.4.2`）。
 
 ---
 
-## 三、最新仓库关键文件与 `v0.4.1` 核心构建产物哈希（2026-12-07 校验）
+## 三、最新仓库关键文件与 `v0.4.2` 核心构建产物哈希（2026-12-07 校验）
 
 ### 1. 仓库关键文件索引
 - **逆向与规格书（`research/`）**：
@@ -103,10 +105,10 @@
   - [yamato_patcher.cpp](../tools/patcher/yamato_patcher.cpp)（>100KB）、[build_ymtp_bundle.py](../tools/patcher/build_ymtp_bundle.py)、[make_release_bundle.py](../tools/patcher/make_release_bundle.py)、`tools/patcher/templates/{install,uninstall,configure_mod,backup_saves}.ps1`（全部 `EF BB BF` UTF-8 BOM）
   - `tools/test/{assert_jc_presets.py,play_input_preset.py,jc_feel_presets.json,tower_rooftop_spot.json}`
 
-### 2. `v0.4.1` 核心构建产物哈希（`dist/` 2026-12-07 实测）
+### 2. `v0.4.2` 核心构建产物哈希（`dist/` 2026-12-07 实测）
 | 产物路径 | 大小 | SHA-256 |
 | :--- | ---: | :--- |
-| `dist/msacm32.dll`（`v0.4.1` 含 JCE 真 3D 视觉模块 `yamato_jce_vfx`、范围冻结锁 1HP 处决与调试台 DT 调控） | `828,928 B` | `36B63FF49ACE860F5EA74FB0B635D4ADDB7119BCCEDA1427AB832FCC66B4F88B` |
+| `dist/msacm32.dll`（`v0.4.2` 含 JCE 真 3D 世界空间切割错位、放射极光扩散波、`Z` 键防误触、蓄力霸体与安全锁移） | `864,256 B` | `4CAACA6CBC6D050D89B5A67E8A04885A6C9FD5E977354377893602083F3E91B4` |
 | `dist/dmc5_yamato_assets.ymtp`（8 容器增量补丁，含 160B 对齐塑料椅 + 原生 1P PBR 刀鞘 + 新居合动画） | `4,320,789 B` | `D2DA138F57F297ED0504D682B5AED3583FAB34B53C0613D2744E717068F52FB9` |
 | `dist/yamato_patcher.exe`（支持 Section `0xF0` 160B 对齐增量叠注） | `348,672 B` | `C815C3DC1A7D1FC2F55D3FE803FF2226DEAA46D67886AF9D78FDAD046C088575` |
 | `dist/yamato_vfx_gpu.bin`（Capcom 25 贴图含锁定环/红紫魂石/DT 槽/JCE 焦散法线 + 12 网格 `YFX1`） | `11,651,776 B` | `C5A9AF37E61A90B00496E822313B79F325C303BE07CF8854F6DC8E398CF8BB72` |
@@ -116,7 +118,7 @@
 | `dist/DMC5_Yamato_text_cn.pak` | `434,602 B` | `27A3467D73DEC3459DA80653788E6EE7EBCCB9C1F080C928D4EE2DFF9A4C324B` |
 | `dist/Data3_cn.pak` / `dist/Data3_en.pak` | `493,852 B` / `570,526 B` | `B3FEAC9D...` / `6494E9E3...` |
 
-> 注：合并 `v0.4.1` 后如需产出对外压缩包，执行 `python tools/patcher/make_release_bundle.py --version 0.4.1` 即可在 `release/` 生成 `DL1-DMC5-Yamato-v0.4.1.zip`（已忽略入库）。
+> 注：合并 `v0.4.2` 后如需产出对外压缩包，执行 `python tools/patcher/make_release_bundle.py --version 0.4.2` 即可在 `release/` 生成 `DL1-DMC5-Yamato-v0.4.2.zip`（已忽略入库）。
 
 ---
 
@@ -124,9 +126,9 @@
 
 以下方向按用户指示排期至后续版本，按需择一启动：
 
-1. **【`v0.4.x` 精调】次元斩·绝（JCE）实机视效二次精抛**：
-   - 依据实机录制回放继续微调 Phase 1 冰浪/火焰结界高度与亮度、Phase 3 3D 空间斩线密度、以及 Phase 4–5 3D 空间错位幅度与巨片翻滚速度。
-2. **【三期主线 `v0.5.0`】DMC5 Style Rank（D → SSS）纯图形连击评价系统**：
+1. **【三期主线 `v0.5.0`】DMC5 Style Rank（D → SSS）纯图形连击评价系统**：
    - 实时计算招式多样性与无伤连段，驱动右上角纯图形评价徽章并联动 `g_cfg.styleRankMul` 动态加速 DT 回复。
+2. **【可选发版】组装 `v0.4.2` 免依赖一键发布包**：
+   - 如有外发需求，执行 `python tools/patcher/make_release_bundle.py --version 0.4.2` 打包并视需要推送远端。
 3. **【可选微调】中文字库缺 `阎`（`U+960E`）字模处理**：
    - 若希望规避 DL1 原版中文字库缺字，可调整 `patches/texts/newtexts_cn.json` 后重跑 `build_coexist_pak.py` 与 `make_release_bundle.py`。

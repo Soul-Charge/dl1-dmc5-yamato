@@ -181,6 +181,19 @@ void WriteOrbHudAndUiSections() {
     WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
 }
 
+void WriteJceSection() {
+    WriteIniInt("JudgementCutEnd", "HoldKeyVK", g_cfg.jceHoldKeyVK);
+    WriteIniFloat("JudgementCutEnd", "PressDelaySec", g_cfg.jcePressDelaySec);
+    WriteIniFloat("JudgementCutEnd", "ChargeSec", g_cfg.jceChargeSec);
+    WriteIniFloat("JudgementCutEnd", "RequiredDtRunes", g_cfg.jceRequiredDtRunes);
+    WriteIniFloat("JudgementCutEnd", "AttackRadius", g_cfg.jceAttackRadius);
+    WriteIniFloat("JudgementCutEnd", "FieldRadius", g_cfg.jceFieldRadius);
+    WriteIniInt("JudgementCutEnd", "StormHits", g_cfg.jceStormHits);
+    WriteIniFloat("JudgementCutEnd", "StormTotalDmgMul", g_cfg.jceStormTotalDmgMul);
+    WriteIniFloat("JudgementCutEnd", "FinisherDmgMul", g_cfg.jceFinisherDmgMul);
+    WriteIniFloat("JudgementCutEnd", "FinisherForce", g_cfg.jceFinisherForce);
+}
+
 } // namespace
 
 void LogInit(const char* gameDir) {
@@ -432,7 +445,8 @@ void LoadConfig() {
     g_cfg.jjc3Radius            = ReadIniFloat("JudgementCut", "Jjc3Radius", 3.3f);
     g_cfg.jjcFinisherForce      = ReadIniFloat("JudgementCut", "JjcFinisherForce", 195.0f);
 
-    g_cfg.jceHoldKeyVK          = ReadIniInt("JudgementCutEnd", "HoldKeyVK", 0x56);
+    g_cfg.jceHoldKeyVK          = ReadIniInt("JudgementCutEnd", "HoldKeyVK", 0x5A);
+    g_cfg.jcePressDelaySec      = std::max(0.05f, std::min(0.60f, ReadIniFloat("JudgementCutEnd", "PressDelaySec", 0.22f)));
     g_cfg.jceChargeSec          = std::max(0.8f, std::min(3.0f, ReadIniFloat("JudgementCutEnd", "ChargeSec", 1.80f)));
     g_cfg.jceRequiredDtRunes    = std::max(1.0f, std::min(10.0f, ReadIniFloat("JudgementCutEnd", "RequiredDtRunes", 10.0f)));
     g_cfg.jceAttackRadius       = std::max(5.0f, std::min(40.0f, ReadIniFloat("JudgementCutEnd", "AttackRadius", 15.0f)));
@@ -527,6 +541,11 @@ void LoadConfig() {
         if (ReadIniInt("Shrine", "Enabled", -1) < 0) {
             WriteShrineSection();
         }
+        if (ReadIniInt("JudgementCutEnd", "HoldKeyVK", -1) < 0) {
+            WriteJceSection();
+        } else if (ReadIniFloat("JudgementCutEnd", "PressDelaySec", -1.0f) < 0.0f) {
+            WriteIniFloat("JudgementCutEnd", "PressDelaySec", g_cfg.jcePressDelaySec);
+        }
         if (!hasOrbHudSec) {
             WriteIniInt("DevilTrigger", "MaxRunes", g_cfg.dtMaxRunes);
             WriteIniFloat("DevilTrigger", "GainHitMirage", g_cfg.dtGainHitMirage);
@@ -593,15 +612,7 @@ void SaveConfig() {
     WriteIniFloat("JudgementCut", "Jjc3Radius", g_cfg.jjc3Radius);
     WriteIniFloat("JudgementCut", "JjcFinisherForce", g_cfg.jjcFinisherForce);
 
-    WriteIniInt("JudgementCutEnd", "HoldKeyVK", g_cfg.jceHoldKeyVK);
-    WriteIniFloat("JudgementCutEnd", "ChargeSec", g_cfg.jceChargeSec);
-    WriteIniFloat("JudgementCutEnd", "RequiredDtRunes", g_cfg.jceRequiredDtRunes);
-    WriteIniFloat("JudgementCutEnd", "AttackRadius", g_cfg.jceAttackRadius);
-    WriteIniFloat("JudgementCutEnd", "FieldRadius", g_cfg.jceFieldRadius);
-    WriteIniInt("JudgementCutEnd", "StormHits", g_cfg.jceStormHits);
-    WriteIniFloat("JudgementCutEnd", "StormTotalDmgMul", g_cfg.jceStormTotalDmgMul);
-    WriteIniFloat("JudgementCutEnd", "FinisherDmgMul", g_cfg.jceFinisherDmgMul);
-    WriteIniFloat("JudgementCutEnd", "FinisherForce", g_cfg.jceFinisherForce);
+    WriteJceSection();
 
     WriteIniFloat("YamatoMoves", "ComboA1DamageMul", g_cfg.comboA1DamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDamageMul", g_cfg.rapidSlashDamageMul);

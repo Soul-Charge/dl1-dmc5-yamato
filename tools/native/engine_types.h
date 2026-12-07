@@ -101,7 +101,7 @@ struct YamatoScabbardVisual {
 // Judgement Cut End (JCE) 6-phase cinematic state sent from game thread -> DX11 renderer
 enum class JcePhase : int32_t {
     Idle         = 0,
-    ChargeDomain = 1, // Phase 1 (0.00..1.80s): Hold V, "You shall die", expanding ice-blue domain
+    ChargeDomain = 1, // Phase 1 (0.00..1.80s): Hold Z (>0.22s filter), "You shall die", expanding ice-blue domain + super-armor
     BurstVoid    = 2, // Phase 2 (1.80..2.30s): RGB oil-film dispersion, magic circle, midnight void
     SlashStorm   = 3, // Phase 3 (2.30..3.53s): 3-layer full-screen spatial slash storm (1HP lock)
     FreezeSheath = 4, // Phase 4 (3.53..5.07s): Voronoi mirror freeze + slow 1P sheath + 0.65s silence

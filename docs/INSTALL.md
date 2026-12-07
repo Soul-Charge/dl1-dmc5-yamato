@@ -40,4 +40,5 @@
 - `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul`：居合拔刀一闪与疾走居合倍率（默认 `0.65` / `1.00`）
 - `[JudgementCut] ChargeThresholdMs / NormalDamageMul / Jjc12DamageMul / Jjc3FinisherDamageMul`：次元斩蓄力门槛与各段倍率（默认 `500.0ms` / `2.00` / `5.00` / `5.60`，三连完美总伤 `15.60×`）
 - `[DevilTrigger] InitialRunes`：进游戏初始紫色魔力格数（默认 `3.0`，上限 `10` 格）
+- `[JudgementCutEnd] HoldKeyVK / PressDelaySec / HoldDurationSec`：次元斩·绝长按触发键（默认 `90` 即 `Z` 键）、短按防误触延迟（默认 `0.22s`）与满蓄自动释放时长（默认 `1.80s`，需满 10 格 DT，旧 INI 启动自动回填）
 - `[Shrine]`：塔楼楼顶塑料椅圣坛开关（`Enabled=1`）、坐标/偏航角、收鞘刀偏移/倾角及交互键（默认 `F`，支持游戏内 1s 热重载）
