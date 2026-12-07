@@ -3180,6 +3180,7 @@ struct ActiveMirageBlade {
     Vec3       dir           = {0, 0, 1};
     Vec3       up            = {0, 1, 0};
     Vec3       localOffset   = {};
+    float      stuckSpineT   = 0.68f;
     void*      targetEnemy   = nullptr;
     void*      stuckEnemy    = nullptr;
     double     spawnSec      = 0.0;
@@ -3573,9 +3574,15 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                 g_mirage.blades.erase(g_mirage.blades.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
-            Vec3 ep{};
+            Vec3 ep{}, eh{};
             if (GetActorPos(b.stuckEnemy, ep)) {
-                b.pos = VAdd(ep, b.localOffset);
+                if (!GetEnemyHeadPos(b.stuckEnemy, eh)) eh = {ep.x, ep.y + 1.65f, ep.z};
+                Vec3 spinePt = {
+                    ep.x + (eh.x - ep.x) * b.stuckSpineT,
+                    ep.y + (eh.y - ep.y) * b.stuckSpineT,
+                    ep.z + (eh.z - ep.z) * b.stuckSpineT
+                };
+                b.pos = VAdd(spinePt, b.localOffset);
                 b.prevPos = b.pos;
             }
             ++i;
@@ -3795,17 +3802,28 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         PlaySfx(g_sfx.miragePierce, 0.85f, RandRange(0.95f, 1.06f));
                         b.state       = BladeState::StuckEnemy;
                         b.stuckEnemy  = e;
-                        // Anchor on torso surface slightly pulled back (-0.22m along flight dir) so blue hilt protrudes cleanly!
-                        Vec3 surfPt   = VSub(cand.hitPt, VMul(b.dir, 0.22f));
-                        b.localOffset = VSub(surfPt, ep);
-                        float hLen    = std::hypot(b.localOffset.x, b.localOffset.z);
-                        if (hLen > 0.42f) {
-                            float sc = 0.42f / hLen;
-                            b.localOffset.x *= sc;
-                            b.localOffset.z *= sc;
+                        // Embed deeply along live foot->head spine axis so the blade physically pierces the torso
+                        // (wp08_001 mesh spans Z=[-0.218, +0.867] with guard at Z=0).
+                        const Vec3& eh = cand.eh;
+                        float bodyH   = std::max(0.95f, eh.y - ep.y);
+                        float spineT  = std::max(0.42f, std::min(0.92f, (cand.hitPt.y - ep.y) / bodyH));
+                        b.stuckSpineT = spineT;
+                        Vec3 spinePt  = {
+                            ep.x + (eh.x - ep.x) * spineT,
+                            ep.y + (eh.y - ep.y) * spineT,
+                            ep.z + (eh.z - ep.z) * spineT
+                        };
+                        Vec3 rel      = VSub(cand.hitPt, spinePt);
+                        float along   = rel.x * b.dir.x + rel.y * b.dir.y + rel.z * b.dir.z;
+                        Vec3 lat      = VSub(rel, VMul(b.dir, along));
+                        float maxLat  = (spineT > 0.84f) ? 0.07f : 0.11f;
+                        float latLen  = VLen(lat);
+                        if (latLen > maxLat) {
+                            lat = VMul(lat, maxLat / latLen);
                         }
-                        b.localOffset.y = std::max(0.65f, std::min(1.48f, b.localOffset.y));
-                        b.pos         = VAdd(ep, b.localOffset);
+                        float guardBack = (spineT > 0.84f) ? 0.38f : 0.42f;
+                        b.localOffset = VSub(lat, VMul(b.dir, guardBack));
+                        b.pos         = VAdd(spinePt, b.localOffset);
                         b.expireAtSec = nowSec + double(g_cfg.mirageEnemyStickSec);
                         Vec3 toCam    = VNorm(VSub(camPos, b.pos), {0.0f, 1.0f, 0.0f});
                         bool occ      = !HasLineOfSight(player, camPos, VAdd(b.pos, VMul(toCam, 0.55f)));
