@@ -461,9 +461,10 @@ void LoadConfig() {
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
     g_cfg.comboA3DamageMul      = ReadIniFloat("YamatoMoves", "ComboA3DamageMul", 1.65f);
     g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.00f);
-    g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 13.6f);
+    g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 15.0f);
     const float fileRapidCd     = ReadIniFloat("YamatoMoves", "RapidSlashCooldownSec", -1.0f);
     g_cfg.rapidSlashCooldownSec = std::max(0.0f, std::min(10.0f, (fileRapidCd >= 0.0f) ? fileRapidCd : 1.00f));
+    const int   fileRapidRev    = ReadIniInt("YamatoMoves", "RapidSlashRevision", 0);
     g_cfg.upperSlashDamageMul   = ReadIniFloat("YamatoMoves", "UpperSlashDamageMul", 1.30f);
     g_cfg.voidSlashDamageMul    = ReadIniFloat("YamatoMoves", "VoidSlashDamageMul", 1.40f);
     g_cfg.voidSlashSlowSec      = ReadIniFloat("YamatoMoves", "VoidSlashSlowSec", 3.2f);
@@ -549,13 +550,21 @@ void LoadConfig() {
             WriteIniFloat("JudgementCutEnd", "PressDelaySec", g_cfg.jcePressDelaySec);
         }
         if (fileRapidCd < 0.0f) {
-            if (std::fabs(g_cfg.rapidSlashDashDist - 6.8f) < 1e-2f) {
-                g_cfg.rapidSlashDashDist = 13.6f;
-                WriteIniFloat("YamatoMoves", "RapidSlashDashDist", g_cfg.rapidSlashDashDist);
-            }
             WriteIniFloat("YamatoMoves", "RapidSlashCooldownSec", g_cfg.rapidSlashCooldownSec);
-            LogMsg("Config RapidSlash migration: DashDist=%.2f CooldownSec=%.2f",
-                   g_cfg.rapidSlashDashDist, g_cfg.rapidSlashCooldownSec);
+        }
+        if (fileRapidRev < 2) {
+            // Migrate legacy pre-multiplier RapidSlashDashDist (6.8 -> 12.2m, 13.6 -> 24.5m)
+            // to direct meters (default 15.0m); custom non-default values convert by *1.80 once.
+            const float oldDist = g_cfg.rapidSlashDashDist;
+            if (std::fabs(oldDist - 6.8f) < 0.05f || std::fabs(oldDist - 13.6f) < 0.05f) {
+                g_cfg.rapidSlashDashDist = 15.0f;
+            } else {
+                g_cfg.rapidSlashDashDist = std::max(6.0f, std::min(32.0f, oldDist * 1.80f));
+            }
+            WriteIniFloat("YamatoMoves", "RapidSlashDashDist", g_cfg.rapidSlashDashDist);
+            WriteIniInt("YamatoMoves", "RapidSlashRevision", 2);
+            LogMsg("Config RapidSlash migration rev %d -> 2: DashDist %.2f -> %.2fm CooldownSec=%.2f",
+                   fileRapidRev, oldDist, g_cfg.rapidSlashDashDist, g_cfg.rapidSlashCooldownSec);
         }
         if (!hasOrbHudSec) {
             WriteIniInt("DevilTrigger", "MaxRunes", g_cfg.dtMaxRunes);
@@ -629,6 +638,7 @@ void SaveConfig() {
     WriteIniFloat("YamatoMoves", "RapidSlashDamageMul", g_cfg.rapidSlashDamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDashDist", g_cfg.rapidSlashDashDist);
     WriteIniFloat("YamatoMoves", "RapidSlashCooldownSec", g_cfg.rapidSlashCooldownSec);
+    WriteIniInt("YamatoMoves", "RapidSlashRevision", 2);
 
     WriteIniFloat("LockOn", "MaxRange", g_cfg.lockOnMaxRange);
     WriteIniFloat("LockOn", "BreakRange", g_cfg.lockOnBreakRange);

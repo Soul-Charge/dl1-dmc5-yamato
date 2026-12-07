@@ -3296,10 +3296,12 @@ struct YamatoSm {
     Vec3       rapidDashDir          = {0.0f, 0.0f, 1.0f};
     Vec3       rapidDashStartPos          = {0.0f, 0.0f, 0.0f};
     Vec3       rapidDashPrevPos           = {0.0f, 0.0f, 0.0f};
-    float      rapidDashTargetDist        = 24.48f;
+    float      rapidDashTargetDist        = 15.0f;
     float      rapidDashStuckSec          = 0.0f;
+    int        rapidDashAirFrames         = 0;
     int        rapidWakeStage             = 0;
     double     rapidSlashCooldownUntilSec = 0.0;
+    double     lastOnGroundSec            = -10.0;
 
     // 1P coaxial scabbard drive timestamps
     double     meleeSwingStartedAtSec = -10.0;
@@ -3758,6 +3760,57 @@ void ExecuteArcSlashDamage(void* wmc, void* player, float range, float cosHalfCo
     FreeTtlVec(hits);
 }
 
+// Slope-aware true wall/barrier check for Rapid Slash:
+// - Near waist ray (+0.78m, 0.85m): atan(0.78/0.85) = 42.5 deg -> clears all walkable hills, stairs & curbs <= 42 deg
+//   while stopping cleanly on cars, concrete barriers, fences & railings.
+// - Full wall ray (+1.40m, 0.95..1.45m): stops ahead of full-height walls/pillars at high dash speed without clipping.
+bool IsRapidDashPathClear(void* player, const Vec3& pPos, const Vec3& dir, float fullWallProbeLen) {
+    const float nearLen = std::min(0.85f, fullWallProbeLen);
+    Vec3 waist = {pPos.x, pPos.y + 0.78f, pPos.z};
+    if (!HasLineOfSight(player, waist, VAdd(waist, VMul(dir, nearLen)))) {
+        return false;
+    }
+    Vec3 chest = {pPos.x, pPos.y + 1.40f, pPos.z};
+    if (!HasLineOfSight(player, chest, VAdd(chest, VMul(dir, fullWallProbeLen)))) {
+        return false;
+    }
+    return true;
+}
+
+// Nudges live hostile enemies directly blocking the narrow center corridor when player speed drops mid-dash,
+// keeping them well inside Rapid Slash's 3.8m arc & 2.4m delayed wakes while preventing capsule dead-stops.
+void PartBlockingEnemiesInRapidDash(void* player, const Vec3& pPos, const Vec3& dashDir) {
+    void* sm = GetSpatialMgr();
+    if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
+    Vec3 rightDir = VNorm({dashDir.z, 0.0f, -dashDir.x}, {1.0f, 0.0f, 0.0f});
+    Vec3 probeCenter = VAdd(pPos, VMul(dashDir, 1.05f));
+    float sph[4] = {probeCenter.x, pPos.y + 0.8f, probeCenter.z, 1.95f * 1.95f};
+    TtlPtrVec hits{};
+    g_fnSpatialSphere(sm, 0, sph, &hits);
+    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 512) {
+        for (uint32_t i = 0; i < hits.count; ++i) {
+            void* e = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(hits.data[i]));
+            if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) continue;
+            Vec3 ep{};
+            if (!GetActorPos(e, ep)) continue;
+            if (std::fabs(ep.y - pPos.y) > 1.6f) continue;
+            float rx = ep.x - pPos.x;
+            float rz = ep.z - pPos.z;
+            float fwdDist  = rx * dashDir.x + rz * dashDir.z;
+            float sideDist = rx * rightDir.x + rz * rightDir.z;
+            if (fwdDist >= -0.25f && fwdDist <= 1.85f && std::fabs(sideDist) <= 0.90f) {
+                float sideSign = (sideDist >= 0.0f) ? 1.0f : -1.0f;
+                ApplyActorImpulse(e, {
+                    rightDir.x * sideSign * 10.5f + dashDir.x * 3.0f,
+                    0.8f,
+                    rightDir.z * sideSign * 10.5f + dashDir.z * 3.0f
+                });
+            }
+        }
+    }
+    FreeTtlVec(hits);
+}
+
 void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
                     bool shiftDown, bool fromBuffer, double prevElapsedMs) {
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
@@ -3795,12 +3848,14 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     flatFwd.y = 0.0f;
 
     bool onGround = IsPlayerOnGround(player);
+    const bool recentJump = (nowSec - g_ymt.spacePressedAtSec) < 0.25;
+    const bool onGroundCoyote = onGround || (!recentJump && (nowSec - g_ymt.lastOnGroundSec) <= 0.10);
 
-    // 1. Ground Rapid Slash (Shift + W + LMB on ground ONLY, gated by cooldown):
-    //    ~24.5m closed-loop horizontal dash (2x v0.4.2) + velocity-scaled dual-height stop-on-wall raycast +
-    //    path-dropped delayed multi-hit wakes + 1.0s post-dash cooldown; falls back to IaiSlash while on CD.
+    // 1. Ground Rapid Slash (Shift + W + LMB on ground or <=100ms uneven-terrain coyote window, gated by cooldown):
+    //    15.0m default closed-loop all-terrain terrain-hugging surge + slope-aware wall detection +
+    //    natural ledge carry-off + path-dropped delayed multi-hit wakes + 1.0s post-dash cooldown.
     const bool rapidReady = (nowSec >= g_ymt.rapidSlashCooldownUntilSec);
-    if (onGround && shiftDown && wDown && rapidReady) {
+    if (onGroundCoyote && shiftDown && wDown && rapidReady) {
         const MoveSpec& sp = GetMoveSpec(YamatoMove::RapidSlash);
         g_ymt.move         = YamatoMove::RapidSlash;
         g_ymt.moveStartSec = nowSec;
@@ -3808,43 +3863,42 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
         TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
         PlaySfx(g_sfx.rapidSlash, 1.0f);
 
-        constexpr double kMaxRapidDashSec = 0.62;
-        float targetDist = std::min(32.0f, std::max(8.0f, g_cfg.rapidSlashDashDist * 1.80f));
+        constexpr double kMaxRapidDashSec = 0.58;
+        float targetDist = std::min(32.0f, std::max(6.0f, g_cfg.rapidSlashDashDist));
         g_ymt.rapidDashDir          = flatFwd;
         g_ymt.rapidDashTargetDist   = targetDist;
         g_ymt.rapidDashStartedAtSec = nowSec;
         g_ymt.rapidDashUntilSec     = nowSec + kMaxRapidDashSec;
         g_ymt.rapidDashStuckSec     = 0.0f;
+        g_ymt.rapidDashAirFrames    = 0;
         g_ymt.rapidWakeStage        = 0;
         g_ymt.rapidSlashCooldownUntilSec = (g_cfg.rapidSlashCooldownSec > 0.0f)
             ? (nowSec + kMaxRapidDashSec + double(g_cfg.rapidSlashCooldownSec))
             : 0.0;
 
-        LogMsg("YamatoAttack: move=%s step=0 onGnd=1 buffered=%d elapsed=%.1fms",
-               sp.name, fromBuffer ? 1 : 0, prevElapsedMs);
+        LogMsg("YamatoAttack: move=%s step=0 onGnd=%d coyote=%d buffered=%d elapsed=%.1fms",
+               sp.name, onGround ? 1 : 0, onGroundCoyote ? 1 : 0, fromBuffer ? 1 : 0, prevElapsedMs);
         Vec3 pPos{};
         if (GetActorPos(player, pPos)) {
             g_ymt.rapidDashStartPos = pPos;
             g_ymt.rapidDashPrevPos  = pPos;
-            Vec3 knee  = {pPos.x, pPos.y + 0.45f, pPos.z};
-            Vec3 chest = {pPos.x, pPos.y + 1.10f, pPos.z};
-            if (HasLineOfSight(player, knee, VAdd(knee, VMul(flatFwd, 1.45f))) &&
-                HasLineOfSight(player, chest, VAdd(chest, VMul(flatFwd, 1.45f)))) {
-                ApplyActorImpulse(player, VMul(flatFwd, 44.0f));
+            if (IsRapidDashPathClear(player, pPos, flatFwd, 1.10f)) {
+                ApplyActorImpulse(player, VMul(flatFwd, 40.0f));
             } else {
                 g_ymt.rapidDashUntilSec = 0.0;
                 if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                     g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
                 }
             }
-            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1 targetDist=%.1fm cd=%.2fs pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
-                   targetDist, g_cfg.rapidSlashCooldownSec, pPos.x, pPos.y, pPos.z, flatFwd.x, flatFwd.z);
+            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=%d targetDist=%.1fm cd=%.2fs pos=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f))",
+                   onGround ? 1 : 0, targetDist, g_cfg.rapidSlashCooldownSec,
+                   pPos.x, pPos.y, pPos.z, flatFwd.x, flatFwd.z);
         } else {
             g_ymt.rapidDashUntilSec = 0.0;
             if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                 g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
             }
-            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=1 cd=%.2fs)", g_cfg.rapidSlashCooldownSec);
+            LogMsg("Yamato move: RapidSlash (slot=1 onGnd=%d cd=%.2fs)", onGround ? 1 : 0, g_cfg.rapidSlashCooldownSec);
         }
 
         g_ymt.hit1Pending        = true;
@@ -5105,7 +5159,9 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     g_ymt.hit1Pending                = false;
     g_ymt.rapidMidCutPending         = false;
     g_ymt.rapidDashUntilSec          = 0.0;
+    g_ymt.rapidDashAirFrames         = 0;
     g_ymt.rapidSlashCooldownUntilSec = 0.0;
+    g_ymt.lastOnGroundSec            = -10.0;
     g_ymt.meleeSwingStartedAtSec = -10.0;
     g_ymt.jcAnimFiredAtSec       = -10.0;
     CancelPendingNoto();
@@ -5342,6 +5398,9 @@ void TickCombatFrame() {
 
         // 2. Landing Reset & Space Jump_Startup / Jump Cancel tracking (strictly vanilla gravity, zero air lift)
         bool onGndNow = IsPlayerOnGround(player);
+        if (onGndNow) {
+            g_ymt.lastOnGroundSec = nowSec;
+        }
         double sinceSpaceSec = nowSec - g_ymt.spacePressedAtSec;
         if (onGndNow && (!g_ymt.lmbHeld || sinceSpaceSec > 0.85)) {
             g_ymt.silentAirPreCharge = false;
@@ -5355,6 +5414,21 @@ void TickCombatFrame() {
                                         : ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
         if (spaceDown && !g_ymt.prevSpaceDown) {
             g_ymt.spacePressedAtSec = nowSec;
+            g_ymt.lastOnGroundSec   = -10.0;
+            if (g_ymt.rapidDashUntilSec > 0.0) {
+                Vec3 pPos{};
+                float traveled = 0.0f;
+                if (GetActorPos(player, pPos)) {
+                    Vec3 d = VSub(pPos, g_ymt.rapidDashStartPos);
+                    traveled = VDot({d.x, 0.0f, d.z}, g_ymt.rapidDashDir);
+                }
+                LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=jump onGnd=%d airFrames=%d",
+                       traveled, g_ymt.rapidDashTargetDist, onGndNow ? 1 : 0, g_ymt.rapidDashAirFrames);
+                g_ymt.rapidDashUntilSec = 0.0;
+                if (g_cfg.rapidSlashCooldownSec > 0.0f) {
+                    g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
+                }
+            }
             if (presetOverride && onGndNow) {
                 ApplyActorImpulse(player, {0.0f, 7.6f, 0.0f});
             }
@@ -5523,10 +5597,17 @@ void TickCombatFrame() {
             }
         }
 
-        // Sustain Ground Rapid Slash ~24.5m closed-loop horizontal surge cleanly while clear of obstacles
-        if (g_ymt.rapidDashUntilSec > 0.0 && nowSec < g_ymt.rapidDashUntilSec && IsPlayerOnGround(player)) {
+        // Sustain All-Terrain Rapid Slash closed-loop surge (default 15.0m):
+        // - Never aborts on 1-frame micro-airborne detachment over uneven roofs, curbs, or slopes!
+        // - Hugs downhill slopes/stairs when terrain is within 1.35m below feet (capped at safe non-lethal -7.5 m/s).
+        // - Carries full horizontal surge naturally off short rooftops/ledges while vanilla gravity pulls downward.
+        if (g_ymt.rapidDashUntilSec > 0.0 && nowSec < g_ymt.rapidDashUntilSec) {
             Vec3 pPos{};
             if (GetActorPos(player, pPos)) {
+                const bool dashOnGnd = IsPlayerOnGround(player);
+                if (!dashOnGnd) {
+                    ++g_ymt.rapidDashAirFrames;
+                }
                 Vec3 deltaFromStart = VSub(pPos, g_ymt.rapidDashStartPos);
                 float traveled = VDot({deltaFromStart.x, 0.0f, deltaFromStart.z}, g_ymt.rapidDashDir);
                 Vec3 deltaStep = VSub(pPos, g_ymt.rapidDashPrevPos);
@@ -5543,20 +5624,18 @@ void TickCombatFrame() {
                     ++g_ymt.rapidWakeStage;
                 }
 
-                float stopDist = std::max(1.0f, g_ymt.rapidDashTargetDist - 0.85f);
-                float probeLen = std::min(3.20f, std::max(1.45f, curSpeed * std::max(dt, 0.025f) + 0.65f));
-                Vec3 knee  = {pPos.x, pPos.y + 0.45f, pPos.z};
-                Vec3 chest = {pPos.x, pPos.y + 1.10f, pPos.z};
-                bool pathClear = HasLineOfSight(player, knee, VAdd(knee, VMul(g_ymt.rapidDashDir, probeLen))) &&
-                                 HasLineOfSight(player, chest, VAdd(chest, VMul(g_ymt.rapidDashDir, probeLen)));
+                float stopDist = std::max(1.0f, g_ymt.rapidDashTargetDist - 0.75f);
+                float wallProbeLen = std::min(1.45f, std::max(0.95f, curSpeed * std::max(dt, 0.018f) + 0.55f));
+                bool pathClear = IsRapidDashPathClear(player, pPos, g_ymt.rapidDashDir, wallProbeLen);
 
-                if ((nowSec - g_ymt.rapidDashStartedAtSec) > 0.045 && curSpeed < 3.0f) {
+                if ((nowSec - g_ymt.rapidDashStartedAtSec) > 0.070 && curSpeed < 3.0f) {
                     g_ymt.rapidDashStuckSec += dt;
                 } else {
                     g_ymt.rapidDashStuckSec = 0.0f;
                 }
 
-                if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.045f) {
+                if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.110f) {
+                    const char* endReason = (traveled >= stopDist) ? "dist" : (!pathClear ? "wall" : "stuck");
                     if (!pathClear && traveled >= 0.35f && g_ymt.rapidMidCutPending) {
                         g_ymt.rapidMidCutPending = false;
                         ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.30f);
@@ -5565,23 +5644,67 @@ void TickCombatFrame() {
                         g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.25f});
                         g_ymt.rapidWakeStage = 1;
                     }
+                    LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=%s onGnd=%d airFrames=%d",
+                           traveled, g_ymt.rapidDashTargetDist, endReason,
+                           dashOnGnd ? 1 : 0, g_ymt.rapidDashAirFrames);
                     g_ymt.rapidDashUntilSec = 0.0;
                     if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                         g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
                     }
                 } else {
                     float prog = std::max(0.0f, std::min(1.0f, traveled / std::max(1.0f, g_ymt.rapidDashTargetDist)));
-                    float desiredSpeed = (prog < 0.75f)
-                        ? (68.0f - 8.0f * (prog / 0.75f))
-                        : (60.0f - 32.0f * ((prog - 0.75f) / 0.25f));
+                    float desiredSpeed = (prog < 0.72f)
+                        ? (52.0f - 6.0f * (prog / 0.72f))
+                        : (46.0f - 24.0f * ((prog - 0.72f) / 0.28f));
+
+                    // If dynamic zombie capsules are slowing the dash despite clear static path, part blocking enemies sideways
+                    if (curSpeed < desiredSpeed * 0.55f) {
+                        PartBlockingEnemiesInRapidDash(player, pPos, g_ymt.rapidDashDir);
+                    }
+
+                    // Terrain-hugging vertical control:
+                    // - If ground/downhill slope/stairs exist within 1.35m below feet and capsule momentarily detached,
+                    //   clamp downward velocity to gentle non-lethal -7.5 m/s so player hugs bumps/slopes cleanly.
+                    // - If off a true rooftop/ledge (>1.35m drop), leave natural gravity untouched so player flies off cleanly.
+                    void* pw = GetActorPhysicsWalk(player);
+                    if (pw) {
+                        void* fnGetImp = nullptr;
+                        if (ReadValidEngineOrGameVfn(pw, 0x3E0, 0x420, fnGetImp)) {
+                            using FnGetVecMut = Vec3* (__fastcall*)(void*);
+                            Vec3* imp = reinterpret_cast<FnGetVecMut>(fnGetImp)(pw);
+                            if (IsReadablePtr(imp, sizeof(Vec3))) {
+                                if (imp->y > 1.5f) {
+                                    imp->y = 1.5f; // Prevent unintentional ramp ski-jump launch on small bumps
+                                }
+                                if (!dashOnGnd) {
+                                    const bool groundCloseBelow = !HasLineOfSight(
+                                        player,
+                                        {pPos.x, pPos.y + 0.50f, pPos.z},
+                                        {pPos.x, pPos.y - 1.35f, pPos.z});
+                                    if (groundCloseBelow && imp->y > -7.5f) {
+                                        imp->y = -7.5f;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     float deficit = std::max(0.0f, desiredSpeed - std::max(0.0f, curSpeed));
-                    float addVel = std::min(40.0f, deficit * 0.90f);
+                    float addVel = std::min(34.0f, deficit * 0.90f);
                     if (addVel > 0.05f) {
                         ApplyActorImpulse(player, VMul(g_ymt.rapidDashDir, addVel));
                     }
                 }
             }
         } else if (g_ymt.rapidDashUntilSec > 0.0) {
+            Vec3 pPos{};
+            float traveled = 0.0f;
+            if (GetActorPos(player, pPos)) {
+                Vec3 d = VSub(pPos, g_ymt.rapidDashStartPos);
+                traveled = VDot({d.x, 0.0f, d.z}, g_ymt.rapidDashDir);
+            }
+            LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=timeout onGnd=%d airFrames=%d",
+                   traveled, g_ymt.rapidDashTargetDist, IsPlayerOnGround(player) ? 1 : 0, g_ymt.rapidDashAirFrames);
             g_ymt.rapidDashUntilSec = 0.0;
             if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                 g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
