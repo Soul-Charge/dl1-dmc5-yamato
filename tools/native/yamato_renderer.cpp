@@ -70,6 +70,8 @@ struct alignas(16) BladeCBData {
     float viewProj[16];
     float camPosAndAlpha[4]; // xyz = camPos, w = alpha
     float tintAndGlow[4];    // rgb = tint, w = glow
+    float fxParams0[4];      // x = timeSec, y = passMode (0=body, 1=outer bloom halo), z = hasSceneDepth, w = rtvIsSrgb
+    float screenParams[4];   // x = 1/W, y = 1/H, z = bladeSeed, w = hullExpand (m)
 };
 
 struct alignas(16) World3DCBData {
@@ -328,6 +330,8 @@ cbuffer CBBlade : register(b0) {
     row_major float4x4 uViewProj;
     float4 uCamAndAlpha;
     float4 uTintAndGlow;
+    float4 uFxParams0;    // x=timeSec, y=passMode, z=hasSceneDepth, w=rtvIsSrgb
+    float4 uScreenParams; // x=1/W, y=1/H, z=bladeSeed, w=hullExpand
 };
 struct VS_IN {
     float3 pos : POSITION;
@@ -335,35 +339,101 @@ struct VS_IN {
     float2 uv  : TEXCOORD0;
 };
 struct PS_IN {
-    float4 pos  : SV_POSITION;
-    float3 wpos : TEXCOORD0;
-    float3 wnrm : TEXCOORD1;
-    float2 uv   : TEXCOORD2;
+    float4 pos   : SV_POSITION;
+    float3 wpos  : TEXCOORD0;
+    float3 wnrm  : TEXCOORD1;
+    float2 uv    : TEXCOORD2;
+    float3 lpos  : TEXCOORD3;
 };
 PS_IN VS_Blade(VS_IN i) {
     PS_IN o;
-    float4 wp = mul(float4(i.pos, 1.0f), uWorld);
-    float3 wn = normalize(mul(float4(i.nrm, 0.0f), uWorld).xyz);
+    float3 nLoc = normalize(i.nrm);
+    float3 pLoc = i.pos + nLoc * uScreenParams.w;
+    float4 wp = mul(float4(pLoc, 1.0f), uWorld);
+    float3 wn = normalize(mul(float4(nLoc, 0.0f), uWorld).xyz);
     o.pos  = mul(uViewProj, wp);
     o.wpos = wp.xyz;
     o.wnrm = wn;
     o.uv   = i.uv;
+    o.lpos = i.pos;
     return o;
 }
-Texture2D texAstral : register(t0);
-SamplerState sampLin : register(s0);
+Texture2D texAstral     : register(t0);
+Texture2D texSceneDepth : register(t1);
+Texture2D texNoise      : register(t2);
+SamplerState sampWrap   : register(s0);
+SamplerState sampClamp  : register(s1);
+float3 BladeToOutSpace(float3 c) {
+    return (uFxParams0.w > 0.5f) ? pow(max(c, 0.0f), 2.2f) : c;
+}
 float4 PS_Blade(PS_IN i) : SV_TARGET {
-    float4 msk = texAstral.Sample(sampLin, i.uv);
-    float3 V = normalize(uCamAndAlpha.xyz - i.wpos);
-    float ndv = saturate(abs(dot(normalize(i.wnrm), V)));
-    float fres = pow(1.0f - ndv, 2.1f);
-    float core = saturate(0.38f + 0.62f * max(msk.r, msk.g));
-    float3 cDeep = float3(0.06f, 0.42f, 0.92f);
+    float3 N = normalize(i.wnrm);
+    float3 toCam = uCamAndAlpha.xyz - i.wpos;
+    float dist = max(0.05f, length(toCam));
+    float3 V = toCam / dist;
+    float ndv = saturate(abs(dot(N, V)));
+    float fres = pow(1.0f - ndv, 2.35f);
+
+    float t = uFxParams0.x;
+    float seed = uScreenParams.z;
+    float4 msk = texAstral.Sample(sampWrap, i.uv);
+
+    // Dual-layer flowing ethereal energy along the blade shaft (Z in [-0.218, +0.867])
+    float bladeZ = saturate((i.lpos.z + 0.22f) / 1.09f);
+    float2 nUv1 = float2(i.uv.x * 1.6f + seed * 0.37f, bladeZ * 2.4f - t * 2.15f + seed * 0.19f);
+    float2 nUv2 = float2(i.uv.x * 2.8f - t * 0.55f - seed * 0.23f, bladeZ * 3.8f - t * 1.35f);
+    float n1 = texNoise.Sample(sampWrap, nUv1).r;
+    float n2 = texNoise.Sample(sampWrap, nUv2).r;
+    float energyFlow = saturate(n1 * 0.62f + n2 * 0.38f);
+    float energyRidge = smoothstep(0.32f, 0.88f, energyFlow);
+
+    // Center fuller/spine hot core + tip accent
+    float spineCore = exp(-pow(abs(i.lpos.x) / 0.022f, 1.8f)) * smoothstep(0.08f, 0.30f, bladeZ);
+    float tipAccent = smoothstep(0.55f, 0.98f, bladeZ);
+    float texDetail = max(msk.r, msk.g);
+
+    // Soft-Depth scene intersection contact glow (meters-scale approx via dz / (1 - z_ndc) * dist)
+    float contactGlow = 0.0f;
+    float softEdge = 1.0f;
+    if (uFxParams0.z > 0.5f) {
+        float2 suv = clamp(i.pos.xy * uScreenParams.xy, float2(0.001f, 0.001f), float2(0.999f, 0.999f));
+        float dScene = texSceneDepth.SampleLevel(sampClamp, suv, 0.0f).r;
+        float dz = max(0.0f, dScene - i.pos.z);
+        float approxWorldDz = (dz / max(1e-5f, 1.0f - i.pos.z)) * dist;
+        contactGlow = pow(saturate(1.0f - approxWorldDz / 0.15f), 2.1f);
+        softEdge = smoothstep(0.0f, 0.022f, approxWorldDz);
+    }
+
+    // Distance atmospheric integration so far blades blend into Harran haze instead of floating neon
+    float distAtten = lerp(1.0f, 0.60f, saturate((dist - 9.0f) / 36.0f));
+    float glow = uTintAndGlow.w * distAtten;
+
+    // Pass 1: Soft outer Additive bloom halo (replaces missing engine post-process bloom & softens silhouette)
+    if (uFxParams0.y > 0.5f) {
+        float rimFeather = pow(ndv, 1.55f);
+        float haloMask = rimFeather * (0.48f + 0.52f * energyFlow) * (0.72f + 0.28f * tipAccent);
+        float3 haloCol = lerp(float3(0.08f, 0.52f, 1.00f), float3(0.56f, 0.93f, 1.00f), energyRidge * 0.55f + contactGlow * 0.45f);
+        float haloStrength = (haloMask * 0.34f + contactGlow * rimFeather * 0.52f) * glow * uCamAndAlpha.w;
+        return float4(BladeToOutSpace(haloCol * haloStrength), 1.0f);
+    }
+
+    // Pass 0: Translucent ethereal crystal-energy blade body
+    float3 cDeep = float3(0.03f, 0.24f, 0.68f);
     float3 cMid  = uTintAndGlow.rgb;
-    float3 cRim  = float3(0.86f, 0.98f, 1.00f);
-    float3 rgb = lerp(cDeep, cMid, core) + cRim * (fres * 0.95f * uTintAndGlow.w);
-    float alpha = saturate((0.56f + 0.38f * fres + 0.22f * core) * uCamAndAlpha.w);
-    return float4(rgb * uTintAndGlow.w, alpha);
+    float3 cRim  = float3(0.76f, 0.96f, 1.00f);
+    float3 cHot  = float3(0.94f, 0.99f, 1.00f);
+
+    float bodyMix = saturate(0.26f + 0.44f * texDetail + 0.36f * energyRidge);
+    float3 rgb = lerp(cDeep, cMid, bodyMix);
+    rgb += cRim * (fres * (0.78f + 0.40f * energyFlow));
+    rgb += cHot * (spineCore * (0.42f + 0.38f * energyRidge) + contactGlow * 0.95f);
+    rgb *= glow;
+
+    // More translucent interior, crisp glowing edges & contact seam -> reads as summoned energy, not solid plastic
+    float alpha = (0.24f + 0.30f * texDetail + 0.18f * spineCore + 0.46f * fres + 0.38f * contactGlow) * uCamAndAlpha.w;
+    alpha *= lerp(0.55f, 1.0f, softEdge);
+    alpha = saturate(alpha);
+    return float4(BladeToOutSpace(rgb), alpha);
 }
 )";
 
@@ -4387,7 +4457,7 @@ void RenderFrame(IDXGISwapChain* sc) {
             g_ctx->RSSetState(g_rsNoCull);
             g_ctx->OMSetRenderTargets(1, &g_rtv, activeDSV);
 
-            // Pass 1A: 3D Mirage Blades + Wake Trails
+            // Pass 1A: 3D Mirage Blades (Pass 0: Ethereal Core + Soft-Depth Seam, Pass 1: Outer Additive Bloom Halo)
             if (has3DBlades && g_vsBlade && g_psBlade && g_ilBlade && g_cbBlade && g_srvBladeTex) {
                 g_ctx->VSSetShader(g_vsBlade, nullptr, 0);
                 g_ctx->PSSetShader(g_psBlade, nullptr, 0);
@@ -4398,40 +4468,68 @@ void RenderFrame(IDXGISwapChain* sc) {
                 g_ctx->IASetIndexBuffer(g_ibBladeMesh, DXGI_FORMAT_R16_UINT, 0);
                 g_ctx->VSSetConstantBuffers(0, 1, &g_cbBlade);
                 g_ctx->PSSetConstantBuffers(0, 1, &g_cbBlade);
-                g_ctx->PSSetShaderResources(0, 1, &g_srvBladeTex);
-                g_ctx->PSSetSamplers(0, 1, &g_sampLinear);
-                g_ctx->OMSetBlendState(g_blendAlpha, zeroBF, 0xFFFFFFFF);
-                g_ctx->OMSetDepthStencilState(g_dss3DReadWrite, 0);
 
-                for (const auto& b : snap.blades) {
-                    if (b.occluded || b.alpha <= 0.01f) continue;
-                    Vec3 f = b.fwd;
-                    Vec3 u = b.up;
-                    if (std::fabs(f.x * u.x + f.y * u.y + f.z * u.z) > 0.92f) {
-                        u = {1.0f, 0.0f, 0.0f};
+                const bool hasDepthSrv = (g_hasCompositedDepth && g_sceneDepthSRV != nullptr);
+                ID3D11ShaderResourceView* bladeNoiseSrv =
+                    g_vfxTexSRV[VFX_LOCKON_NOISE] ? g_vfxTexSRV[VFX_LOCKON_NOISE] : g_srvBladeTex;
+                ID3D11ShaderResourceView* bladeSrvs[3] = {
+                    g_srvBladeTex,
+                    hasDepthSrv ? g_sceneDepthSRV : g_srvBladeTex,
+                    bladeNoiseSrv
+                };
+                ID3D11SamplerState* bladeSamps[2] = {g_sampLinear, g_sampClamp};
+                g_ctx->PSSetShaderResources(0, 3, bladeSrvs);
+                g_ctx->PSSetSamplers(0, 2, bladeSamps);
+
+                auto drawBladeList = [&](bool haloPass) {
+                    g_ctx->OMSetBlendState(haloPass ? g_blendAdd : g_blendAlpha, zeroBF, 0xFFFFFFFF);
+                    g_ctx->OMSetDepthStencilState(haloPass ? g_dss3DReadOnly : g_dss3DReadWrite, 0);
+
+                    for (size_t bi = 0; bi < snap.blades.size(); ++bi) {
+                        const auto& b = snap.blades[bi];
+                        if (b.occluded || b.alpha <= 0.01f) continue;
+                        Vec3 f = b.fwd;
+                        Vec3 u = b.up;
+                        if (std::fabs(f.x * u.x + f.y * u.y + f.z * u.z) > 0.92f) {
+                            u = {1.0f, 0.0f, 0.0f};
+                        }
+                        Vec3 rx = {u.y * f.z - u.z * f.y, u.z * f.x - u.x * f.z, u.x * f.y - u.y * f.x};
+                        float rl = std::max(1e-5f, std::sqrt(rx.x * rx.x + rx.y * rx.y + rx.z * rx.z));
+                        rx = {rx.x / rl, rx.y / rl, rx.z / rl};
+                        Vec3 uy = {f.y * rx.z - f.z * rx.y, f.z * rx.x - f.x * rx.z, f.x * rx.y - f.y * rx.x};
+
+                        BladeCBData cb{};
+                        cb.worldRow0[0] = rx.x * b.scale; cb.worldRow0[1] = rx.y * b.scale; cb.worldRow0[2] = rx.z * b.scale; cb.worldRow0[3] = 0.0f;
+                        cb.worldRow1[0] = uy.x * b.scale; cb.worldRow1[1] = uy.y * b.scale; cb.worldRow1[2] = uy.z * b.scale; cb.worldRow1[3] = 0.0f;
+                        cb.worldRow2[0] = f.x  * b.scale; cb.worldRow2[1] = f.y  * b.scale; cb.worldRow2[2] = f.z  * b.scale; cb.worldRow2[3] = 0.0f;
+                        cb.worldRow3[0] = b.pos.x;        cb.worldRow3[1] = b.pos.y;        cb.worldRow3[2] = b.pos.z;        cb.worldRow3[3] = 1.0f;
+                        std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
+                        cb.camPosAndAlpha[0] = snap.camPos.x; cb.camPosAndAlpha[1] = snap.camPos.y;
+                        cb.camPosAndAlpha[2] = snap.camPos.z; cb.camPosAndAlpha[3] = b.alpha;
+                        cb.tintAndGlow[0] = 0.16f; cb.tintAndGlow[1] = 0.76f; cb.tintAndGlow[2] = 1.00f; cb.tintAndGlow[3] = b.glow;
+                        cb.fxParams0[0]   = g_hudAnimTimeSec;
+                        cb.fxParams0[1]   = haloPass ? 1.0f : 0.0f;
+                        cb.fxParams0[2]   = hasDepthSrv ? 1.0f : 0.0f;
+                        cb.fxParams0[3]   = g_rtvIsSrgb ? 1.0f : 0.0f;
+                        cb.screenParams[0] = (g_screenW > 1.0f) ? (1.0f / g_screenW) : 0.0f;
+                        cb.screenParams[1] = (g_screenH > 1.0f) ? (1.0f / g_screenH) : 0.0f;
+                        cb.screenParams[2] = static_cast<float>(bi) * 0.73f;
+                        cb.screenParams[3] = haloPass ? 0.018f : 0.0f;
+
+                        D3D11_MAPPED_SUBRESOURCE mp{};
+                        if (SUCCEEDED(g_ctx->Map(g_cbBlade, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+                            std::memcpy(mp.pData, &cb, sizeof(cb));
+                            g_ctx->Unmap(g_cbBlade, 0);
+                            g_ctx->DrawIndexed(g_bladeIdxCnt, 0, 0);
+                        }
                     }
-                    Vec3 rx = {u.y * f.z - u.z * f.y, u.z * f.x - u.x * f.z, u.x * f.y - u.y * f.x};
-                    float rl = std::max(1e-5f, std::sqrt(rx.x * rx.x + rx.y * rx.y + rx.z * rx.z));
-                    rx = {rx.x / rl, rx.y / rl, rx.z / rl};
-                    Vec3 uy = {f.y * rx.z - f.z * rx.y, f.z * rx.x - f.x * rx.z, f.x * rx.y - f.y * rx.x};
+                };
 
-                    BladeCBData cb{};
-                    cb.worldRow0[0] = rx.x * b.scale; cb.worldRow0[1] = rx.y * b.scale; cb.worldRow0[2] = rx.z * b.scale; cb.worldRow0[3] = 0.0f;
-                    cb.worldRow1[0] = uy.x * b.scale; cb.worldRow1[1] = uy.y * b.scale; cb.worldRow1[2] = uy.z * b.scale; cb.worldRow1[3] = 0.0f;
-                    cb.worldRow2[0] = f.x  * b.scale; cb.worldRow2[1] = f.y  * b.scale; cb.worldRow2[2] = f.z  * b.scale; cb.worldRow2[3] = 0.0f;
-                    cb.worldRow3[0] = b.pos.x;        cb.worldRow3[1] = b.pos.y;        cb.worldRow3[2] = b.pos.z;        cb.worldRow3[3] = 1.0f;
-                    std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
-                    cb.camPosAndAlpha[0] = snap.camPos.x; cb.camPosAndAlpha[1] = snap.camPos.y;
-                    cb.camPosAndAlpha[2] = snap.camPos.z; cb.camPosAndAlpha[3] = b.alpha;
-                    cb.tintAndGlow[0] = 0.24f; cb.tintAndGlow[1] = 0.82f; cb.tintAndGlow[2] = 1.00f; cb.tintAndGlow[3] = b.glow;
+                drawBladeList(false);
+                drawBladeList(true);
 
-                    D3D11_MAPPED_SUBRESOURCE mp{};
-                    if (SUCCEEDED(g_ctx->Map(g_cbBlade, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
-                        std::memcpy(mp.pData, &cb, sizeof(cb));
-                        g_ctx->Unmap(g_cbBlade, 0);
-                        g_ctx->DrawIndexed(g_bladeIdxCnt, 0, 0);
-                    }
-                }
+                ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+                g_ctx->PSSetShaderResources(0, 3, nullSrvs);
             }
             if (has3DBurst) {
                 float vpFlatBurst[16];
