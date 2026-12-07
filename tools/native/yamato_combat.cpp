@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -149,6 +150,54 @@ bool                  g_vfsLocked          = false;
 bool                  g_vfsLogged          = false;
 int                   g_vfsProbeAttempts   = 0;
 ULONGLONG             g_vfsLastProbeMs     = 0;
+
+// Return true ONLY when a local proxy avifil32.dll is loaded from the game root directory
+// (same folder as DyingLightGame.exe), NOT Windows' system C:\Windows\System32\avifil32.dll
+// which engine_x64_rwdi.dll always imports on vanilla installations.
+bool IsLocalMgrrProxyDllLoaded() {
+    wchar_t exePath[1024] = {};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, 1024);
+    if (exeLen == 0 || exeLen >= 1024) {
+        return false;
+    }
+
+    auto extractNormDir = [](wchar_t* path) -> const wchar_t* {
+        for (wchar_t* p = path; *p; ++p) {
+            if (*p == L'/') *p = L'\\';
+        }
+        wchar_t* slash = wcsrchr(path, L'\\');
+        if (!slash) return nullptr;
+        *slash = L'\0';
+        const wchar_t* s = path;
+        if (wcsncmp(s, L"\\\\?\\", 4) == 0) {
+            s += 4;
+        }
+        return (*s != L'\0') ? s : nullptr;
+    };
+
+    const wchar_t* exeDir = extractNormDir(exePath);
+    if (!exeDir) {
+        return false;
+    }
+
+    std::wstring localAviPath(exeDir);
+    localAviPath += L"\\avifil32.dll";
+    if (GetModuleHandleW(localAviPath.c_str()) != nullptr) {
+        return true;
+    }
+
+    HMODULE hAvi = GetModuleHandleW(L"avifil32.dll");
+    if (!hAvi) {
+        return false;
+    }
+    wchar_t aviPath[1024] = {};
+    const DWORD aviLen = GetModuleFileNameW(hAvi, aviPath, 1024);
+    if (aviLen == 0 || aviLen >= 1024) {
+        return false;
+    }
+    const wchar_t* aviDir = extractNormDir(aviPath);
+    return (aviDir != nullptr && _wcsicmp(exeDir, aviDir) == 0);
+}
 
 FnLevelGetFXManager   g_fnGetFXManager     = nullptr;
 FnGetActiveCamera     g_fnGetActiveCamera  = nullptr;
@@ -5480,7 +5529,7 @@ void CopyRenderSnapshot(RenderFrameSnapshot& outSnap) {
                     g_vfsLastProbeMs = nowMs;
 
                     const bool yamatoMounted = g_fnFsExists("data/scripts/audio/dmc5_snd_groups.scr");
-                    const bool mgrrLoaded    = (GetModuleHandleA("avifil32.dll") != nullptr);
+                    const bool mgrrLoaded    = IsLocalMgrrProxyDllLoaded();
                     const bool mgrrMounted   = mgrrLoaded
                         ? g_fnFsExists("data/scripts/audio/mgrr_snd_groups.scr")
                         : false;
