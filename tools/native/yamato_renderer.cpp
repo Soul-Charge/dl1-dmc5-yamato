@@ -6,6 +6,7 @@
 #include "yamato_progression.h"
 #include "yamato_upgrade_ui.h"
 #include "yamato_jce_vfx.h"
+#include "yamato_portal_vfx.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -1301,6 +1302,7 @@ void ReleaseAllResources() {
     SafeRelease(g_vbTex3D); SafeRelease(g_cbTex3D);
     SafeRelease(g_vsLockOnRing); SafeRelease(g_psLockOnRing); SafeRelease(g_cbLockOnRing);
     YamatoJceVfx::Shutdown();
+    YamatoPortalVfx::Shutdown();
     SafeRelease(g_vbJcePipe); SafeRelease(g_ibJcePipe); g_jcePipeIdx = 0;
     for (int i = 0; i < 2; ++i) {
         SafeRelease(g_vbJceElec[i]); SafeRelease(g_ibJceElec[i]); g_jceElecIdx[i] = 0;
@@ -2411,6 +2413,7 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
             if (bSh) bSh->Release();
 
             YamatoJceVfx::Init(g_dev, g_fnCompile);
+            YamatoPortalVfx::Init(g_dev, g_fnCompile);
 
             float oneDepth = 1.0f;
             D3D11_TEXTURE2D_DESC ftd{};
@@ -4432,7 +4435,8 @@ void RenderFrame(IDXGISwapChain* sc) {
                          g_vsLockOnRing && g_psLockOnRing && g_cbLockOnRing && g_blendPremul;
     bool has2D         = !g_verts2D.empty();
     bool hasUi2D       = g_ui2D.IsReady() && g_ui2D.HasQueuedDraws();
-    if (!has3DBlades && !hasSpheres && !hasJce && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D) {
+    bool hasPortal     = snap.portal.active;
+    if (!has3DBlades && !hasSpheres && !hasJce && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D && !hasPortal) {
         ResetFrameDepthTracking();
         g_inOurRender = false;
         return;
@@ -4501,7 +4505,7 @@ void RenderFrame(IDXGISwapChain* sc) {
     // Pass 1: Real Scene + 1P Depth Occlusion -> GrabPass -> Mirage Blades -> Burst -> Per-Sphere VFX
     // -----------------------------------------------------------------
     ID3D11DepthStencilView* frameActiveDSV = nullptr;
-    if (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst) {
+    if (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst || snap.portal.active) {
         const Vec3* firstSpCenter = sortedSpheres.empty() ? nullptr : &sortedSpheres.back().sp->center;
         ID3D11DepthStencilView* activeDSV = nullptr;
         if (CompositeCapturedSceneDepth(snap, !gameplayOk, firstSpCenter) && g_workingDSV) {
@@ -4675,8 +4679,53 @@ void RenderFrame(IDXGISwapChain* sc) {
                 g_ctx->CopyResource(g_sceneCopyTex, bb);
             }
             bb->Release();
+            g_ctx->OMSetRenderTargets(1, &g_rtv, frameActiveDSV);
             auto jceRes = BuildJceSharedResources(frameActiveDSV);
             YamatoJceVfx::RenderPostAndSpatial3D(snap, jceRes);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Pass 1G: DMC5 Spatial Portal (world quad + ground projection, fullscreen overlay, HUD toast)
+    // -----------------------------------------------------------------
+    if (snap.portal.active) {
+        if (g_sceneCopyTex && g_sceneCopySRV && sc) {
+            ID3D11Texture2D* bbP = nullptr;
+            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bbP))) && bbP) {
+                if (g_bbSampleCnt > 1) {
+                    g_ctx->ResolveSubresource(g_sceneCopyTex, 0, bbP, 0, g_bbFormat);
+                } else {
+                    g_ctx->CopyResource(g_sceneCopyTex, bbP);
+                }
+                bbP->Release();
+                g_ctx->OMSetRenderTargets(1, &g_rtv, frameActiveDSV);
+            }
+        }
+        auto portalRes = BuildJceSharedResources(frameActiveDSV);
+        if (snap.hasCamera) {
+            g_ctx->OMSetRenderTargets(1, &g_rtv, frameActiveDSV);
+            Vec3 camUpP = Norm3(Cross3(snap.camRight, snap.camFwd), {0.0f, 1.0f, 0.0f});
+            YamatoPortalVfx::RenderWorld(portalRes, snap.portal, &snap.viewProj.m[0][0],
+                                         &snap.camPos.x, &snap.camRight.x, &camUpP.x);
+        }
+        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+        YamatoPortalVfx::RenderScreenOverlay(portalRes, snap.portal);
+        if (snap.portal.hudToastAlpha > 0.01f && snap.portal.hudToastId != 0 && g_ui2D.IsReady()) {
+            const wchar_t* toastMsg = nullptr;
+            switch (snap.portal.hudToastId) {
+                case 1:  toastMsg = L"未设置地图标记"; break;
+                case 2:  toastMsg = L"前方空间不足"; break;
+                case 3:  toastMsg = L"请在升级界面「其他」解锁空间传送门"; break;
+                default: break;
+            }
+            if (toastMsg) {
+                float uiScale = g_screenH / 1080.0f;
+                float pxH = 22.0f * uiScale;
+                float tw = g_ui2D.MeasureTextW(toastMsg, pxH, true, false);
+                g_ui2D.DrawTextShadowW((g_screenW - tw) * 0.5f, g_screenH * 0.82f, pxH, toastMsg,
+                                       YamatoHudDmc5::UiColor::FromHex(0xE8F4FF, snap.portal.hudToastAlpha),
+                                       true, false);
+            }
         }
     }
 
@@ -4726,7 +4775,7 @@ void RenderFrame(IDXGISwapChain* sc) {
     // -----------------------------------------------------------------
     // Pass 2C: Authentic DMC5 Vergil DT Gauge, Transient Orb HUD, ESC Pause Entry & Upgrade UI
     // -----------------------------------------------------------------
-    if (hasUi2D) {
+    if (g_ui2D.IsReady() && g_ui2D.HasQueuedDraws()) { // re-check: Pass 1G portal toast may queue after hasUi2D was computed
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
         g_ui2D.Flush();
     }

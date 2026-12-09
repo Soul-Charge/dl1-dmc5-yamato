@@ -82,7 +82,9 @@ inline int32_t ClampInt(int32_t v, int32_t lo, int32_t hi) {
     return std::max(lo, std::min(hi, v));
 }
 
-int32_t CountBits4(uint32_t mask) {
+// Counts ONLY the Mirage Blade family bits (0..3). The Spatial Portal (bit 4) is a
+// separate "其他" category entry and is deliberately NOT counted here.
+int32_t CountMirageSkillBits(uint32_t mask) {
     int32_t n = 0;
     for (int i = 0; i < kMirageSkillCount; ++i) {
         if ((mask & (1u << i)) != 0u) ++n;
@@ -150,6 +152,10 @@ int64_t ComputeTotalSpentRedLocked() {
             total += kSkillUnlockCost[i];
         }
     }
+    // Spatial Portal ("其他" category) — 500,000 Red Orbs, refunded exactly like any other purchase
+    if ((g_prog.unlockedSkillsMask & kSkillBitPortal) != 0u) {
+        total += kPortalUnlockCost;
+    }
     return total;
 }
 
@@ -184,7 +190,9 @@ ProgressionSnapshot BuildSnapshotLocked() {
     s.nextMirageCost      = GetMirageUpgradeCostForNextLevel(s.mirageDamageLevel);
 
     s.nextDtExpandCost    = GetDtExpandCostForNextRune(s.dtMaxRunes, s.purpleOrbPreset);
-    s.unlockedSkillCount  = CountBits4(s.unlockedSkillsMask);
+    s.unlockedSkillCount  = CountMirageSkillBits(s.unlockedSkillsMask);
+    s.portalUnlocked      = ((s.unlockedSkillsMask & kSkillBitPortal) != 0u);
+    s.lastPortalRefundCost = s.portalUnlocked ? kPortalUnlockCost : 0;
 
     s.totalSpentRedOrbs    = ComputeTotalSpentRedLocked();
     s.totalSpentPurpleOrbs = ComputeTotalSpentPurpleLocked();
@@ -1344,6 +1352,106 @@ bool IsSkillUnlocked(int idx) {
     if (idx < 0 || idx >= kMirageSkillCount) return false;
     uint32_t mask = g_fastSkillMask.load(std::memory_order_acquire);
     return (mask & (1u << idx)) != 0u;
+}
+
+bool IsPortalUnlocked() {
+    // Lock-free fast path (bit4 of the mirrored skill mask)
+    uint32_t mask = g_fastSkillMask.load(std::memory_order_acquire);
+    return (mask & kSkillBitPortal) != 0u;
+}
+
+int64_t GetPortalUnlockCost() {
+    return kPortalUnlockCost;
+}
+
+// =========================================================================
+// Spatial Portal ("其他" category) — one-off 500,000 Red Orb unlock
+// =========================================================================
+// The unlock state is bit4 (kSkillBitPortal) of unlockedSkillsMask, so it rides on the
+// very same "UnlockedSkillsMask" INI key as the Mirage skills (legacy saves => bit4 = 0).
+// totalSpentRedOrbs / full-reset refunds pick the 500,000 up automatically through
+// ComputeTotalSpentRedLocked().
+UpgradeResult TryUnlockPortal() {
+    if (!HasActiveSaveSlot()) return UpgradeResult::InvalidArgument;
+
+    AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InvalidArgument;
+    }
+    if ((g_prog.unlockedSkillsMask & kSkillBitPortal) != 0u) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::AlreadyMaxOrUnlocked;
+    }
+    if (g_prog.redOrbs < kPortalUnlockCost) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InsufficientRedOrbs;
+    }
+
+    g_prog.redOrbs -= kPortalUnlockCost;
+    g_prog.unlockedSkillsMask |= kSkillBitPortal;
+    const uint64_t mutGen = ++g_prog.mutationGen;
+    RecordOrbDeltaLocked(-kPortalUnlockCost, 0, true, true);
+    SyncFastMirrorsLocked(); // g_fastSkillMask |= kSkillBitPortal
+
+    const int64_t remRed = g_prog.redOrbs;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    // Atomic persist: UnlockedSkillsMask bit4 + the reduced Red Orb balance
+    ScheduleProgressionSave(mutGen, true);
+    LogMsg("Unlock Spatial Portal (bit4, mask=0x%X), spent %lld Red Orbs (rem=%lld)",
+           static_cast<unsigned>(g_fastSkillMask.load(std::memory_order_acquire)),
+           static_cast<long long>(kPortalUnlockCost), static_cast<long long>(remRed));
+    return UpgradeResult::Ok;
+}
+
+UpgradeResult TryRefundPortal() {
+    if (!HasActiveSaveSlot()) return UpgradeResult::InvalidArgument;
+
+    AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InvalidArgument;
+    }
+    if ((g_prog.unlockedSkillsMask & kSkillBitPortal) == 0u) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::NothingToRefund;
+    }
+
+    g_prog.unlockedSkillsMask &= ~kSkillBitPortal;
+    g_prog.redOrbs += kPortalUnlockCost;
+    const uint64_t mutGen = ++g_prog.mutationGen;
+    RecordOrbDeltaLocked(kPortalUnlockCost, 0, false, true);
+    SyncFastMirrorsLocked(); // g_fastSkillMask &= ~kSkillBitPortal
+
+    const int64_t newRed = g_prog.redOrbs;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    ScheduleProgressionSave(mutGen, true);
+    LogMsg("Refund Spatial Portal (bit4 cleared), refunded +%lld Red Orbs (bal=%lld)",
+           static_cast<long long>(kPortalUnlockCost), static_cast<long long>(newRed));
+    return UpgradeResult::Ok;
+}
+
+// Out-param compatibility overloads (identical semantics). The first parameter carries
+// NO default value, so the zero-argument overloads above remain unambiguous.
+bool TryUnlockPortal(UpgradeResult* outResult, int64_t* outDeficit) {
+    if (outDeficit) *outDeficit = 0;
+    const UpgradeResult res = TryUnlockPortal();
+    if (outResult) *outResult = res;
+    if (res == UpgradeResult::InsufficientRedOrbs && outDeficit) {
+        const int64_t bal = GetProgressionSnapshot().redOrbs;
+        *outDeficit = (kPortalUnlockCost > bal) ? (kPortalUnlockCost - bal) : 0;
+    }
+    return (res == UpgradeResult::Ok);
+}
+
+bool TryRefundPortal(UpgradeResult* outRes, int64_t* outRefunded) {
+    if (outRefunded) *outRefunded = 0;
+    const UpgradeResult res = TryRefundPortal();
+    if (outRes) *outRes = res;
+    if (outRefunded && res == UpgradeResult::Ok) *outRefunded = kPortalUnlockCost;
+    return (res == UpgradeResult::Ok);
 }
 
 bool TryUpgradeBodyDamage(UpgradeResult* outResult, int64_t* outDeficit) {

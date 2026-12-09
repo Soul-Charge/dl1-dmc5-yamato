@@ -88,9 +88,9 @@ float             g_mouseY            = 540.0f;
 std::vector<InputEvt> g_inputQueue;
 
 // Unified GetAsyncKeyState edge poller state (Render thread only; immune to DI8 DISCL_EXCLUSIVE & Chinese IME VK_PROCESSKEY!)
-constexpr int kNumPolledNavKeys = 16;
+constexpr int kNumPolledNavKeys = 17;
 const uint32_t kPolledNavVKs[kNumPolledNavKeys] = {
-    '1', '2', '3', '4',
+    '1', '2', '3', '4', '5',
     VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT,
     'W', 'S', 'A', 'D',
     'R', VK_RETURN, VK_SPACE, VK_BACK
@@ -102,7 +102,12 @@ bool g_prevNavKeys[kNumPolledNavKeys] = {};
 bool g_wasUiOpenPrevFrame = false;
 
 // Upgrade UI state (Render thread only)
-int               g_selectedCategory  = 0;     // 0=Body, 1=MirageDmg, 2=MirageSkills, 3=DT
+// Left sidebar categories: 0=Body, 1=MirageDmg, 2=MirageSkills, 3=DT, 4=Other (Spatial Portal)
+constexpr int     kCategoryCount     = 5;
+constexpr int     kCatOther          = 4;
+// Local alias for the Spatial Portal unlock bit (bit4 of unlockedSkillsMask).
+constexpr uint32_t kSkillMaskPortal  = YamatoProgression::kSkillBitPortal;
+int               g_selectedCategory  = 0;
 int               g_selectedSkill     = 0;     // 0..3 within Category 2
 int               g_focusColumn       = 0;     // 0=Left sidebar, 1=Right panel
 float             g_animClockSec      = 0.0f;
@@ -730,6 +735,15 @@ void ExecuteCurrentAction() {
         } else if (res == UpgradeResult::AlreadyMaxOrUnlocked) {
             TriggerPurchaseDeny(L"魔人槽已扩容至满级 10 格");
         }
+    } else if (g_selectedCategory == kCatOther) {
+        int64_t deficit = 0;
+        if (TryUnlockPortal(&res, &deficit)) {
+            TriggerPurchaseSuccess(L"已解锁空间传送门：在地图上设置标记后，长按 X 开启传送门");
+        } else if (res == UpgradeResult::InsufficientRedOrbs) {
+            TriggerPurchaseDeny(L"红魔魂石不足，还差 " + FormatCommaInt64(deficit));
+        } else if (res == UpgradeResult::AlreadyMaxOrUnlocked) {
+            TriggerPurchaseDeny(L"空间传送门已解锁");
+        }
     }
 }
 
@@ -782,6 +796,13 @@ void ExecuteCurrentUndo() {
             TriggerPurchaseSuccess(buf);
         } else {
             TriggerPurchaseDeny(L"魔人槽已处于初始 3 格，无可撤销格数");
+        }
+    } else if (g_selectedCategory == kCatOther) {
+        int64_t refunded = 0;
+        if (TryRefundPortal(&res, &refunded)) {
+            TriggerPurchaseSuccess(L"已撤销空间传送门，退还 " + FormatCommaInt64(refunded) + L" 红魔魂石！");
+        } else {
+            TriggerPurchaseDeny(L"空间传送门尚未解锁，无需撤销");
         }
     }
 }
@@ -1139,21 +1160,25 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
 
     const float resetBtnH = std::round(56.0f * sc);
     const float catGap    = std::round(10.0f * sc);
-    RectF rCatBtns[4]{};
-    {
-        float cy = bodyY + pad;
-        float availCatH = bodyH - pad * 2.0f - resetBtnH - catGap * 4.0f;
-        float ch = std::round(availCatH / 4.0f);
-        for (int i = 0; i < 4; ++i) {
-            rCatBtns[i] = {winX + pad, cy + i * (ch + catGap), sideW - pad * 2.0f, ch};
-        }
-    }
     RectF rResetAllBtn{
         winX + pad,
         bodyY + bodyH - pad - resetBtnH,
         sideW - pad * 2.0f,
         resetBtnH
     };
+    // 5 category cards share the column between the body top padding and the Reset All button.
+    // availCatH already excludes the catGap that separates the last card from the Reset button;
+    // the card height is floored so rounding can never push the stack past the panel bottom.
+    RectF rCatBtns[kCategoryCount]{};
+    {
+        float cy         = bodyY + pad;
+        float availCatH  = (rResetAllBtn.y - catGap) - cy;
+        float catPitch   = (availCatH + catGap) / static_cast<float>(kCategoryCount);
+        float ch         = std::floor(catPitch - catGap);
+        for (int i = 0; i < kCategoryCount; ++i) {
+            rCatBtns[i] = {winX + pad, std::round(cy + i * catPitch), sideW - pad * 2.0f, ch};
+        }
+    }
 
     const float upperH = std::round(bodyH * 0.56f);
     const float detailY = bodyY + upperH + std::round(12.0f * sc);
@@ -1194,7 +1219,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                 continue;
             }
             DisarmResetAll();
-            if (k >= '1' && k <= '4') {
+            if (k >= '1' && k < '1' + kCategoryCount) {
                 int target = static_cast<int>(k - '1');
                 if (g_selectedCategory != target) {
                     g_selectedCategory = target;
@@ -1205,14 +1230,14 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                 if (g_selectedCategory == 2 && g_focusColumn == 1) {
                     g_selectedSkill = (g_selectedSkill + 3) % 4;
                 } else {
-                    g_selectedCategory = (g_selectedCategory + 3) % 4;
+                    g_selectedCategory = (g_selectedCategory + kCategoryCount - 1) % kCategoryCount;
                 }
                 YamatoCombat::PlayUiMoveSfx();
             } else if (k == VK_DOWN || k == 'S') {
                 if (g_selectedCategory == 2 && g_focusColumn == 1) {
                     g_selectedSkill = (g_selectedSkill + 1) % 4;
                 } else {
-                    g_selectedCategory = (g_selectedCategory + 1) % 4;
+                    g_selectedCategory = (g_selectedCategory + 1) % kCategoryCount;
                 }
                 YamatoCombat::PlayUiMoveSfx();
             } else if (k == VK_LEFT || k == 'A') {
@@ -1236,7 +1261,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             if (g_selectedCategory == 2) {
                 g_selectedSkill = (g_selectedSkill + dir + 4) % 4;
             } else {
-                g_selectedCategory = (g_selectedCategory + dir + 4) % 4;
+                g_selectedCategory = (g_selectedCategory + dir + kCategoryCount) % kCategoryCount;
             }
             YamatoCombat::PlayUiMoveSfx();
         } else if (ev.kind == InputEvtKind::LeftClick) {
@@ -1252,7 +1277,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             }
             bool handled = false;
             if (!handled) {
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < kCategoryCount; ++i) {
                     if (rCatBtns[i].Contains(ev.mx, ev.my)) {
                         if (g_selectedCategory != i) {
                             g_selectedCategory = i;
@@ -1379,7 +1404,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
     }
 
     // =====================================================================
-    // 4. LEFT SIDEBAR: 4 Categories
+    // 4. LEFT SIDEBAR: 5 Categories (Body / Mirage Damage / Mirage Skills / DT / Other)
     // =====================================================================
     ui.DrawAngularPanel(winX, bodyY, sideW, bodyH, 12.0f * sc,
                         UiColor::FromHex(0x0B1322, 0.92f * a),
@@ -1387,28 +1412,36 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                         UiColor::FromHex(0x366494, 0.62f * a),
                         UiColor::FromHex(0x4CC8FF, 0.72f * a));
 
-    static const wchar_t* kCatTitles[4] = {
+    static const wchar_t* kCatTitles[kCategoryCount] = {
         L"[1] 阎魔刀本体",
         L"[2] 幻影剑伤害",
         L"[3] 幻影剑技",
-        L"[4] 魔人槽 (DT)"
+        L"[4] 魔人槽 (DT)",
+        L"[5] 其他"
     };
-    wchar_t catSubs[4][64];
+    wchar_t catSubs[kCategoryCount][64];
     std::swprintf(catSubs[0], 64, L"Lv.%d / 12   ·  面板 %ls",
                   prog.yamatoDamageLevel, FormatCommaInt64(static_cast<int64_t>(std::llround(prog.currentBodyDamage))).c_str());
     std::swprintf(catSubs[1], 64, L"Lv.%d / 12   ·  M = %ls",
                   prog.mirageDamageLevel, FormatCommaInt64(static_cast<int64_t>(std::llround(prog.currentMirageDamage))).c_str());
     std::swprintf(catSubs[2], 64, L"%d / 4 已解锁", prog.unlockedSkillCount);
-    std::swprintf(catSubs[3], 64, L"%d / 10 格   ·  %d,000 DT", prog.dtMaxRunes, prog.dtMaxRunes);
+    std::swprintf(catSubs[3], 64, L"%d / %d 格", prog.dtMaxRunes, kMaxDtRunes);
+    std::swprintf(catSubs[kCatOther], 64, L"%d / 1 已解锁", prog.portalUnlocked ? 1 : 0);
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kCategoryCount; ++i) {
         const RectF& rc = rCatBtns[i];
         bool sel = (g_selectedCategory == i);
         bool hov = rc.Contains(mx, my);
-        bool isDtCat = (i == 3);
+        bool isDtCat    = (i == 3);
+        bool isOtherCat = (i == kCatOther);
 
-        UiColor accent = isDtCat ? UiColor::FromHex(0xB86BFF, a) : UiColor::FromHex(0x4EE0FF, a);
-        UiColor fTop = sel ? (isDtCat ? UiColor::FromHex(0x261646, 0.96f * a) : UiColor::FromHex(0x142A48, 0.96f * a))
+        // DT keeps its purple accent; the "Other" category uses a warm gold accent.
+        UiColor accent = isDtCat    ? UiColor::FromHex(0xB86BFF, a)
+                      : isOtherCat ? UiColor::FromHex(0xFFC866, a)
+                                   : UiColor::FromHex(0x4EE0FF, a);
+        UiColor fTop = sel ? (isDtCat    ? UiColor::FromHex(0x261646, 0.96f * a)
+                             : isOtherCat ? UiColor::FromHex(0x3A2A12, 0.96f * a)
+                                          : UiColor::FromHex(0x142A48, 0.96f * a))
                      : hov ? UiColor::FromHex(0x111E33, 0.92f * a)
                            : UiColor::FromHex(0x0B1322, 0.84f * a);
         UiColor fBot = sel ? (isDtCat ? UiColor::FromHex(0x180E30, 0.96f * a) : UiColor::FromHex(0x0D1D34, 0.96f * a))
@@ -1435,11 +1468,12 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         float barX = rc.x + 18.0f * sc;
         float barY = rc.y + rc.h - 22.0f * sc;
         float barW = rc.w - 36.0f * sc;
-        int totalTicks = (i == 0 || i == 1) ? 12 : (i == 2 ? 4 : 10);
+        int totalTicks = (i == 0 || i == 1) ? 12 : (i == 2 ? 4 : (i == 3 ? 10 : 1));
         int filledTicks = (i == 0) ? prog.yamatoDamageLevel
                         : (i == 1) ? prog.mirageDamageLevel
                         : (i == 2) ? prog.unlockedSkillCount
-                                   : prog.dtMaxRunes;
+                        : (i == 3) ? prog.dtMaxRunes
+                                   : (prog.portalUnlocked ? 1 : 0);
         float tgap = 3.0f * sc;
         float tw = (barW - tgap * static_cast<float>(totalTicks - 1)) / static_cast<float>(totalTicks);
         for (int t = 0; t < totalTicks; ++t) {
@@ -1728,7 +1762,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                 DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 7.0f * sc, rc.y + (rc.h - isz) * 0.5f, isz, false, a);
             }
         }
-    } else {
+    } else if (g_selectedCategory == 3) {
         // Category 3: DT Gauge Expansion (3..10 Runes + Authentic DMC5 DT Visual Preview + 3-Preset Table)
         const bool isMax  = (prog.dtMaxRunes >= kMaxDtRunes);
         const int32_t cost = prog.nextDtExpandCost;
@@ -1863,6 +1897,54 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         ui.DrawTextShadowW(rx, hintY, 15.0f * sc,
                            L"如需变更紫魂档位，请重新运行安装/配置脚本（Install_Mod.bat / Configure_Mod.bat，仅影响未解锁阶梯）。",
                            UiColor::FromHex(0x9AA8C4, a), false, false);
+    } else {
+        // Category 4: Other - Yamato Portal
+        const bool unlocked = ((prog.unlockedSkillsMask & kSkillMaskPortal) != 0);
+        actionIsMaxed   = unlocked;
+        actionCanAfford = (!unlocked && prog.redOrbs >= kPortalUnlockCost);
+        actionBtnLabel  = unlocked ? L"空间传送门已解锁" : L"解锁空间传送门  (Enter / 点击)";
+        if (!unlocked && !actionCanAfford) {
+            autoDeficitHint = L"红魔魂石不足，还差 " + FormatCommaInt64(kPortalUnlockCost - prog.redOrbs) + L" 颗";
+        }
+
+        ui.DrawTextShadowW(rx, bodyY + pad - 2.0f * sc, 16.0f * sc,
+                           L"其他",
+                           UiColor::FromHex(0x7FE0FF, a), true, false);
+
+        // Main portal card: title + price / unlocked badge
+        float pCardY = bodyY + pad + 26.0f * sc;
+        float pCardH = 66.0f * sc;
+        ui.DrawAngularPanel(rx, pCardY, rw, pCardH, 10.0f * sc,
+                            UiColor::FromHex(0x0E2036, 0.95f * a),
+                            UiColor::FromHex(0x081120, 0.96f * a),
+                            UiColor::FromHex(0x4FB8FF, (0.78f + 0.22f * g_purchasePulseT) * a),
+                            UiColor::FromHex(0x8CE4FF, a));
+
+        if (g_purchasePulseT > 0.01f) {
+            ui.DrawRect(rx + 2.0f, pCardY + 2.0f, rw - 4.0f, pCardH - 4.0f,
+                        UiColor::FromHex(0x8CF4FF, 0.20f * g_purchasePulseT * a));
+        }
+
+        const float pTitlePx = 22.0f * sc;
+        ui.DrawTextShadowW(rx + 18.0f * sc, pCardY + 20.0f * sc, pTitlePx, L"空间传送门",
+                           UiColor::FromHex(0xFFFFFF, a), true, true);
+        float pTitleW = ui.MeasureTextW(L"空间传送门", pTitlePx, true, true);
+        ui.DrawTextShadowW(rx + 18.0f * sc + pTitleW + 10.0f * sc, pCardY + 24.0f * sc, 16.0f * sc,
+                           L"YAMATO PORTAL", UiColor::FromHex(0x7FB6E0, a), false, false);
+
+        float pRightEdge = rx + rw - 18.0f * sc;
+        if (unlocked) {
+            ui.DrawTextRightShadowW(pRightEdge, pCardY + 22.0f * sc, 20.0f * sc,
+                                    L"已解锁", UiColor::FromHex(0x6EF2B4, a), true, false);
+        } else {
+            std::wstring cStr = FormatCommaInt64(kPortalUnlockCost);
+            float cpx = 22.0f * sc;
+            float cw  = ui.MeasureTextW(cStr.c_str(), cpx, true, true);
+            float isz = 26.0f * sc;
+            UiColor cCol = actionCanAfford ? UiColor::FromHex(0xFFE2E8, a) : UiColor::FromHex(0xFF5C6E, a);
+            ui.DrawTextShadowW(pRightEdge - cw, pCardY + 20.0f * sc, cpx, cStr.c_str(), cCol, true, true);
+            DrawSmallOrbIcon(ui, tex, pRightEdge - cw - isz - 7.0f * sc, pCardY + 18.0f * sc, isz, false, a);
+        }
     }
 
     // =====================================================================
@@ -1946,7 +2028,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                       (idx == 3) ? L"单体10把参考" : L"理论全中总伤",
                       FormatCommaInt64(static_cast<int64_t>(std::llround(m * fullMul))).c_str());
         ui.DrawTextShadowW(rx, dy, 17.5f * sc, dmgLine, UiColor::FromHex(0x88F2C8, a), true, true);
-    } else {
+    } else if (g_selectedCategory == 3) {
         ui.DrawTextShadowW(rx, dy, 18.5f * sc,
                            L"紫魔魂石获取规则（仅阎魔刀击杀粉碎者必掉 · 无幸存者等级乘数）",
                            UiColor::FromHex(0xD29EFF, a), true, false);
@@ -1960,6 +2042,15 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         ui.DrawTextShadowW(rx, dy + 56.0f * sc, 16.0f * sc,
                            L"· 严禁逃课：越野车撞死、尖刺摔落、枪械/爆炸物/燃烧瓶/NPC 击杀均不计入阎魔刀掉落。",
                            UiColor::FromHex(0x9CB4D0, a), false, false);
+    } else {
+        // Category 4: Other - Yamato Portal usage note
+        ui.DrawTextShadowW(rx, dy, 18.5f * sc,
+                           L"空间传送门",
+                           UiColor::FromHex(0x78DCFF, a), true, false);
+        dy += 34.0f * sc;
+        ui.DrawTextShadowW(rx, dy, 17.0f * sc,
+                           L"在地图上设置标记后，长按 X 开启传送门",
+                           UiColor::FromHex(0xDCE8F8, a), false, false);
     }
 
     // Bottom Status / Deficit Hint banner (clean full-width line right above the action buttons)
@@ -2000,11 +2091,16 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             undoLabel = canUndo
                 ? (L"撤销解锁 (+" + FormatCommaInt64(kSkillUnlockCost[sIdx]) + L" 红魂)")
                 : L"撤销解锁 (尚未解锁)";
-        } else {
+        } else if (g_selectedCategory == 3) {
             canUndo = (prog.dtMaxRunes > kMinDtRunes && prog.lastDtRefundCost > 0);
             undoLabel = canUndo
                 ? (L"撤销一格 (+" + FormatCommaInt64(prog.lastDtRefundCost) + L" 紫魂)")
                 : L"撤销一格 (初始 3 格)";
+        } else {
+            canUndo = ((prog.unlockedSkillsMask & kSkillMaskPortal) != 0);
+            undoLabel = canUndo
+                ? (L"撤销解锁 (+" + FormatCommaInt64(kPortalUnlockCost) + L" 红魂)")
+                : L"撤销解锁 (尚未解锁)";
         }
 
         bool undoHov = rUndoBtn.Contains(mx, my);

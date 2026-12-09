@@ -6,9 +6,11 @@
 #include "yamato_renderer.h"
 #include "yamato_scabbard.h"
 #include "yamato_shrine.h"
+#include "yamato_portal.h"
 
 #include <algorithm>
 #include <atomic>
+#include <type_traits>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -533,6 +535,11 @@ void LoadAllSfx() {
     jceOk += loadOne("jce_shatter_fin.wav",       g_sfx.jceShatterFin) ? 1 : 0;
     LogMsg("PolyAudioPool initialized [%s]: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE WAVs)",
            g_audio.GetBackendStatus(), ok, uiOptOk, jceOk);
+
+    // YamatoPortal runtime: reuse the exact same "<g_modDir>\sfx" narrow-char directory.
+    char sfxDir[MAX_PATH] = {};
+    std::snprintf(sfxDir, sizeof(sfxDir), "%s\\sfx", g_modDir);
+    YamatoPortal::Init(&g_audio, sfxDir);
 }
 
 inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, float pitch = 1.0f, int tag = 0) {
@@ -5315,6 +5322,7 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     // CRITICAL: drop pinned enemy map directly without calling SetDontApplyAnim on freed old-level actors!
     g_pinnedEnemies.clear();
     ResetJceStateForLevelChange();
+    YamatoPortal::ResetCrossLevel();
 
     g_mirage.rmbHeld                 = false;
     g_mirage.rmbPressedWithBackToFwd = false;
@@ -5343,6 +5351,11 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
 
     LogMsg("CombatStateReset [%s]: player=%p->%p level=%p->%p (all cross-level pointers purged)",
            reason ? reason : "transition", prevPlayer, newPlayer, prevLevel, newLevel);
+}
+
+// YamatoPortal FnTriggerWmc adapter (slot 2 = vertical, 1 = horizontal).
+static void PortalTriggerWmc(void* wmc, int slot, float durSec, float animSpeed) {
+    TriggerWmcSlot(wmc, slot, durSec, animSpeed);
 }
 
 void TickCombatFrame() {
@@ -5516,6 +5529,21 @@ void TickCombatFrame() {
     }
     bool appActive = (fgOk || (g_cfg.enableTestPresetPlayback && g_presetPlayer.active)) && !menuBlocked;
 
+    // YamatoPortal drive: camPos doubles as the player eye position (pure 1P, never 3P).
+    {
+        Mtx44 portalVp{};
+        Vec3 portalPos{}, portalFwd{0.0f, 0.0f, 1.0f}, portalRight{1.0f, 0.0f, 0.0f};
+        if (!QueryActiveCamera(portalVp, portalPos, portalFwd, portalRight) && IsValidPtr(player)) {
+            GetActorPos(player, portalPos);
+            portalPos.y += 1.6f;
+        }
+        const float pCamPos[3]   = { portalPos.x,   portalPos.y,   portalPos.z   };
+        const float pCamFwd[3]   = { portalFwd.x,   portalFwd.y,   portalFwd.z   };
+        const float pCamRight[3] = { portalRight.x, portalRight.y, portalRight.z };
+        YamatoPortal::Tick(player, wmc, g_state.holdingYamato, menuActive, appActive,
+                           pCamPos, pCamFwd, pCamRight, dt, nowSec, &PortalTriggerWmc);
+    }
+
     if (holding) {
         int gateNow = (appActive && readOk) ? 1 : 0;
         if (gateNow != g_prevInputGateLog) {
@@ -5671,8 +5699,10 @@ void TickCombatFrame() {
             }
         }
 
-        // Exact LMB / RMB press & release edge dispatch (blocked during JCE Phase 1 charge & Phase 2..5 cinematic lock)
-        if (!IsJceActionLocked() && g_jce.phase != JcePhase::ChargeDomain) {
+        // Exact LMB / RMB press & release edge dispatch (blocked during JCE Phase 1 charge & Phase 2..5 cinematic lock,
+        // and during the YamatoPortal ritual / warp; OpenStable releases the player automatically)
+        if (!IsJceActionLocked() && g_jce.phase != JcePhase::ChargeDomain &&
+            !YamatoPortal::IsInputLocked()) {
             if (lmbDown && !g_prevWinLmb) {
                 OnYamatoMeleePress(wmc, player, nowSec, wDown);
             } else if (!lmbDown && g_prevWinLmb) {
@@ -6746,6 +6776,25 @@ void PlayOrbGainSfx(bool hasPurple) {
     }
 }
 
+// YamatoPortal render snapshot glue: RenderFrameSnapshot::portal is added to engine_types.h by a
+// concurrent task; until that member exists keep a file-local mirror so this TU compiles either way.
+namespace {
+template <typename S, typename = void>
+struct SnapHasPortal : std::false_type {};
+template <typename S>
+struct SnapHasPortal<S, std::void_t<decltype(S::portal)>> : std::true_type {};
+
+template <typename S>
+void FillPortalSnap(S& s) {
+    if constexpr (SnapHasPortal<S>::value) {
+        YamatoPortal::FillRenderState(s.portal);
+    } else {
+        static YamatoPortalVfx::PortalRenderState s_portalFallback{};
+        YamatoPortal::FillRenderState(s_portalFallback);
+    }
+}
+} // namespace
+
 void CopyRenderSnapshot(RenderFrameSnapshot& outSnap) {
     // TickCombatFrame() runs strictly on the main game thread via Hook_AnimTrackInstance_Update;
     // DX11 Hook_Present only reads the latest snapshot under shared SRWLOCK!
@@ -6803,6 +6852,7 @@ void CopyRenderSnapshot(RenderFrameSnapshot& outSnap) {
     outSnap.dtMaxRunes          = dtMax;
     outSnap.dtCurrentRunes      = std::max(0.0f, std::min(static_cast<float>(dtMax), g_state.dtCurrentRunes));
     outSnap.dtFlashTimer        = g_state.dtFlashTimer;
+    FillPortalSnap(outSnap);
 
     // Plan C Read-Only VFS Mount Self-Check (never runs in DllMain; waits >2.5s after Install()
     // AND until CMenuLevel menuState >= 1 or LocalPlayer is valid so InitializeGameScript is done).
@@ -7202,6 +7252,7 @@ void Uninstall() {
     g_vfsProbeAttempts = 0;
     g_vfsLastProbeMs   = 0;
     ReleaseSRWLockExclusive(&g_vfsProbeLock);
+    YamatoPortal::Shutdown();
     g_audio.Shutdown();
 
     if (g_ragdollGuardInstalled && g_engineBase != 0) {

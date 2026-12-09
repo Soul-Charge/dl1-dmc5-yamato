@@ -110,6 +110,20 @@ public:
         WAVEFORMATEX fmt{};
     };
 
+    // Extended playback options for PlayEx(): looping, smooth fades and 3D spatialization.
+    // Defaults reproduce the classic Play() behaviour (one shot, no fade, centred, full gain).
+    struct PlayOptions {
+        float volume    = 1.0f;
+        float pitch     = 1.0f;
+        int   tag       = 0;
+        bool  loop      = false;              // wrap back to frame 0 when the clip ends
+        float fadeInSec = 0.0f;               // smooth fade-in applied at voice start
+        bool  spatial3D = false;              // distance attenuation + horizontal pan
+        float worldPos[3] = { 0.0f, 0.0f, 0.0f };
+        float refDist   = 6.0f;               // distance where the attenuation reaches 0.5
+        float maxDist   = 28.0f;              // beyond this range the voice is silent
+    };
+
     void SetLogCallback(LogCallback cb) {
         logCb_.store(cb, std::memory_order_release);
     }
@@ -288,7 +302,17 @@ public:
 
     // Play a clip with volume (0..2.0) and pitch (0.45..2.20) on the next free (or oldest) voice.
     int Play(const SoundClip& clip, float volume = 1.0f, float pitch = 1.0f, int tag = 0) {
-        if (!inited_ || volume <= 0.001f) return -1;
+        PlayOptions opt;
+        opt.volume = volume;
+        opt.pitch  = pitch;
+        opt.tag    = tag;
+        return PlayEx(clip, opt);
+    }
+
+    // Extended play entry point: adds looping, smooth fade-in and 3D spatialization.
+    // Returns the voice index, or -1 when the mixer is not initialized or the clip is empty.
+    int PlayEx(const SoundClip& clip, const PlayOptions& opt) {
+        if (!inited_ || opt.volume <= 0.001f) return -1;
 
         std::shared_ptr<const std::vector<int16_t>> pcm = clip.sharedPcm;
         if (!pcm) {
@@ -298,8 +322,8 @@ public:
         const size_t totalFrames = pcm->size() / 2;
         if (totalFrames == 0) return -1;
 
-        pitch  = std::max(0.45f, std::min(2.20f, pitch));
-        volume = std::max(0.0f,  std::min(2.0f,  volume));
+        float pitch  = std::max(0.45f, std::min(2.20f, opt.pitch));
+        float volume = std::max(0.0f,  std::min(2.0f,  opt.volume));
 
         EnterCriticalSection(&cs_);
         int chosen = -1;
@@ -326,14 +350,46 @@ public:
             v.totalFrames = totalFrames;
             v.volume      = volume;
             v.pitch       = pitch;
-            v.tag         = tag;
+            v.tag         = opt.tag;
             v.startTick   = GetTickCount64();
             v.fadeOutLeft = 0;
             v.fadeOutInit = 0;
             v.active      = true;
+
+            // extended features
+            v.loop          = opt.loop;
+            v.fadeInSec     = std::max(0.0f, opt.fadeInSec);
+            v.fadeInInit    = 0;
+            v.fadeInLeft    = 0;
+            v.fadeInPending = (v.fadeInSec > 0.0f);
+            v.fadeOutSec    = 0.0f;
+            v.fadeOutPending = false;
+            v.fadeOutSmooth = false;
+            v.spatial3D     = opt.spatial3D;
+            v.worldPos[0]   = opt.worldPos[0];
+            v.worldPos[1]   = opt.worldPos[1];
+            v.worldPos[2]   = opt.worldPos[2];
+            v.refDist       = (opt.refDist > 0.01f) ? opt.refDist : 6.0f;
+            v.maxDist       = (opt.maxDist > v.refDist) ? opt.maxDist : (v.refDist + 1.0f);
         }
         LeaveCriticalSection(&cs_);
         return chosen;
+    }
+
+    // Thread-safe listener update (may be called from the game thread every frame).
+    // Six floats are stored atomically; a seqlock guarantees the mixer thread always
+    // observes a consistent (camera position, camera right axis) pair.
+    void SetListener(float camX, float camY, float camZ, float rightX, float rightY, float rightZ) {
+        listenerSeq_.fetch_add(1u, std::memory_order_acq_rel);   // odd -> write in progress
+        std::atomic_thread_fence(std::memory_order_release);
+        lisCamX_.store(camX,     std::memory_order_relaxed);
+        lisCamY_.store(camY,     std::memory_order_relaxed);
+        lisCamZ_.store(camZ,     std::memory_order_relaxed);
+        lisRightX_.store(rightX, std::memory_order_relaxed);
+        lisRightY_.store(rightY, std::memory_order_relaxed);
+        lisRightZ_.store(rightZ, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        listenerSeq_.fetch_add(1u, std::memory_order_acq_rel);   // even -> write done
     }
 
     void StopByTag(int tag) {
@@ -344,6 +400,37 @@ public:
                 // ~2.5 ms ramp-down avoids hard-cut click while stopping immediately
                 v.fadeOutInit = 112;
                 v.fadeOutLeft = 112;
+            }
+        }
+        LeaveCriticalSection(&cs_);
+    }
+
+    // Smoothly fade out every active voice carrying `tag` over `fadeOutSec` seconds.
+    // The voice is released once the ramp reaches zero (no abrupt truncation).
+    void StopByTagFade(int tag, float fadeOutSec) {
+        if (!inited_ || tag == 0) return;
+        const float sec = std::max(0.001f, fadeOutSec);
+        EnterCriticalSection(&cs_);
+        for (auto& v : voices_) {
+            if (v.active && v.tag == tag && v.fadeOutLeft == 0 && !v.fadeOutPending) {
+                // resolved into device-frame counters inside the mix loop (device rate is known there)
+                v.fadeOutSec     = sec;
+                v.fadeOutPending = true;
+                v.fadeOutSmooth  = true;
+            }
+        }
+        LeaveCriticalSection(&cs_);
+    }
+
+    // Live-update the world position of every active voice carrying `tag` (3D sources).
+    void UpdateVoicePosByTag(int tag, float wx, float wy, float wz) {
+        if (!inited_ || tag == 0) return;
+        EnterCriticalSection(&cs_);
+        for (auto& v : voices_) {
+            if (v.active && v.tag == tag) {
+                v.worldPos[0] = wx;
+                v.worldPos[1] = wy;
+                v.worldPos[2] = wz;
             }
         }
         LeaveCriticalSection(&cs_);
@@ -463,6 +550,32 @@ private:
         bool useEventDriven = false;
     };
 
+    // Listener pose used by the 3D spatialization stage.
+    struct ListenerState {
+        float camX = 0.0f, camY = 0.0f, camZ = 0.0f;
+        float rightX = 1.0f, rightY = 0.0f, rightZ = 0.0f;
+    };
+
+    // Lock-free snapshot of the listener: the six floats are stored atomically and the
+    // seqlock counter guarantees position + right axis always belong to the same update.
+    ListenerState GetListenerSnapshot() const {
+        ListenerState s{};
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const uint32_t s0 = listenerSeq_.load(std::memory_order_acquire);
+            if (s0 & 1u) continue;                            // writer in progress -> retry
+            s.camX   = lisCamX_.load(std::memory_order_relaxed);
+            s.camY   = lisCamY_.load(std::memory_order_relaxed);
+            s.camZ   = lisCamZ_.load(std::memory_order_relaxed);
+            s.rightX = lisRightX_.load(std::memory_order_relaxed);
+            s.rightY = lisRightY_.load(std::memory_order_relaxed);
+            s.rightZ = lisRightZ_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t s1 = listenerSeq_.load(std::memory_order_acquire);
+            if (s0 == s1) return s;                           // consistent snapshot
+        }
+        return s;
+    }
+
     struct ActiveVoice {
         std::shared_ptr<const std::vector<int16_t>> pcm;
         double    srcFrame    = 0.0;
@@ -474,6 +587,19 @@ private:
         int       fadeOutInit = 0;
         int       fadeOutLeft = 0;
         bool      active      = false;
+        // --- extended features: loop / fades / 3D spatialization ---
+        bool      loop          = false;
+        int       fadeInInit    = 0;
+        int       fadeInLeft    = 0;
+        float     fadeInSec     = 0.0f;
+        bool      fadeInPending = false;
+        float     fadeOutSec    = 0.0f;
+        bool      fadeOutPending = false;
+        bool      fadeOutSmooth = false;
+        bool      spatial3D     = false;
+        float     worldPos[3]   = { 0.0f, 0.0f, 0.0f };
+        float     refDist       = 6.0f;
+        float     maxDist       = 28.0f;
     };
 
     void CleanupEvents() {
@@ -574,26 +700,86 @@ private:
     bool MixFramesIntoBuffer(BYTE* dst, UINT32 numFrames, const OutputSpec& spec) {
         if (!dst || numFrames == 0) return false;
         const double invDevRate = 44100.0 / double(spec.sampleRate);
+        const double devRate     = double(spec.sampleRate);
 
         mixL_.assign(numFrames, 0.0f);
         mixR_.assign(numFrames, 0.0f);
 
         bool anyAudio = false;
+        const ListenerState listener = GetListenerSnapshot();
         EnterCriticalSection(&cs_);
         for (auto& v : voices_) {
             if (!v.active || !v.pcm || v.totalFrames == 0) continue;
             const int16_t* samples = v.pcm->data();
             const size_t maxIdx = v.totalFrames - 1;
             const double step = double(v.pitch) * invDevRate;
-            const float gain = v.volume * (1.0f / 32768.0f);
+
+            // Resolve duration based fades into device-frame counters (device rate is known here).
+            if (v.fadeOutPending) {
+                v.fadeOutInit    = std::max(1, static_cast<int>(std::lround(double(v.fadeOutSec) * devRate)));
+                v.fadeOutLeft    = v.fadeOutInit;
+                v.fadeOutPending = false;
+                v.fadeOutSmooth  = true;
+            }
+            if (v.fadeInPending) {
+                v.fadeInInit    = std::max(1, static_cast<int>(std::lround(double(v.fadeInSec) * devRate)));
+                v.fadeInLeft    = v.fadeInInit;
+                v.fadeInPending = false;
+            }
+
+            // 3D spatialization: distance attenuation + horizontal pan against the live listener.
+            float spatialGain = 1.0f;
+            float panL = 1.0f;
+            float panR = 1.0f;
+            if (v.spatial3D) {
+                const float dx = v.worldPos[0] - listener.camX;
+                const float dy = v.worldPos[1] - listener.camY;
+                const float dz = v.worldPos[2] - listener.camZ;
+                const float d  = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float maxDist = (v.maxDist > 0.0f) ? v.maxDist : 1.0f;
+                const float refDist  = (v.refDist  > 0.0f) ? v.refDist  : 1.0f;
+                if (d >= maxDist) {
+                    spatialGain = 0.0f;                  // fully out of range
+                } else {
+                    const float x = d / refDist;
+                    float distGain = 1.0f / (1.0f + x * x);
+                    // smooth roll-off over the last quarter of the range so it never hard cuts
+                    const float edge = std::max(1.0f, maxDist * 0.25f);
+                    const float t = std::max(0.0f, std::min(1.0f, (maxDist - d) / edge));
+                    distGain *= t * t * (3.0f - 2.0f * t);
+                    spatialGain = distGain;
+
+                    float pan = 0.0f;
+                    if (d > 1e-4f) {
+                        float rx = listener.rightX, ry = listener.rightY, rz = listener.rightZ;
+                        const float rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+                        if (rl > 1e-6f) { rx /= rl; ry /= rl; rz /= rl; }
+                        pan = (dx * rx + dy * ry + dz * rz) / d;
+                        pan = std::max(-1.0f, std::min(1.0f, pan));
+                    }
+                    // mild equal-power pan: at least ~35% cross-feed, never a single dead ear
+                    constexpr float kPanWidth = 0.65f;
+                    panL = std::sqrt(0.5f * (1.0f - kPanWidth * pan));
+                    panR = std::sqrt(0.5f * (1.0f + kPanWidth * pan));
+                }
+            }
+            const float gain = v.volume * (1.0f / 32768.0f) * spatialGain;
 
             for (UINT32 f = 0; f < numFrames; ++f) {
                 if (v.srcFrame >= double(v.totalFrames)) {
-                    v.active = false;
-                    v.pcm.reset();
-                    break;
+                    if (!v.loop) {
+                        v.active = false;
+                        v.pcm.reset();
+                        break;
+                    }
+                    // seamless loop wrap-around: rewind into the clip, never read out of bounds
+                    v.srcFrame -= double(v.totalFrames);
+                    if (v.srcFrame < 0.0 || v.srcFrame >= double(v.totalFrames))
+                        v.srcFrame = std::fmod(v.srcFrame, double(v.totalFrames));
+                    if (v.srcFrame < 0.0) v.srcFrame = 0.0;
                 }
                 size_t i0 = static_cast<size_t>(v.srcFrame);
+                if (i0 > maxIdx) i0 = maxIdx;                       // boundary safe interpolation
                 size_t i1 = (i0 < maxIdx) ? (i0 + 1) : maxIdx;
                 float frac = static_cast<float>(v.srcFrame - double(i0));
 
@@ -601,12 +787,21 @@ private:
                 float sR = float(samples[i0 * 2 + 1]) * (1.0f - frac) + float(samples[i1 * 2 + 1]) * frac;
 
                 float env = gain;
+                if (v.fadeInInit > 0 && v.fadeInLeft > 0) {
+                    --v.fadeInLeft;
+                    const float t = 1.0f - float(v.fadeInLeft) / float(v.fadeInInit);
+                    env *= 0.5f * (1.0f - std::cos(3.14159265358979f * t));   // smooth fade-in
+                }
                 if (v.fadeOutLeft > 0) {
-                    env *= float(v.fadeOutLeft) / float(std::max(1, v.fadeOutInit));
+                    const float rem = float(v.fadeOutLeft) / float(std::max(1, v.fadeOutInit));
+                    const float shape = v.fadeOutSmooth
+                        ? (0.5f * (1.0f + std::cos(3.14159265358979f * (1.0f - rem))))
+                        : rem;
+                    env *= shape;
                     --v.fadeOutLeft;
                     if (v.fadeOutLeft == 0) {
-                        mixL_[f] += sL * env;
-                        mixR_[f] += sR * env;
+                        mixL_[f] += sL * env * panL;
+                        mixR_[f] += sR * env * panR;
                         anyAudio = true;
                         v.active = false;
                         v.pcm.reset();
@@ -614,9 +809,9 @@ private:
                     }
                 }
 
-                mixL_[f] += sL * env;
-                mixR_[f] += sR * env;
-                anyAudio = true;
+                mixL_[f] += sL * env * panL;
+                mixR_[f] += sR * env * panR;
+                if (env != 0.0f) anyAudio = true;
                 v.srcFrame += step;
             }
         }
@@ -996,6 +1191,14 @@ private:
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> defaultChanged_{false};
     std::atomic<LogCallback> logCb_{nullptr};
+    // Listener pose: six atomic floats guarded by a seqlock (see SetListener / GetListenerSnapshot).
+    std::atomic<uint32_t> listenerSeq_{0};
+    std::atomic<float> lisCamX_{0.0f};
+    std::atomic<float> lisCamY_{0.0f};
+    std::atomic<float> lisCamZ_{0.0f};
+    std::atomic<float> lisRightX_{1.0f};
+    std::atomic<float> lisRightY_{0.0f};
+    std::atomic<float> lisRightZ_{0.0f};
     char backendStatus_[256] = "WASAPI(uninit)";
     bool csInited_ = false;
     bool inited_   = false;
