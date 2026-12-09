@@ -4102,7 +4102,7 @@ void OnYamatoMeleeRelease(void* wmc, void* player, double nowSec) {
 // =========================================================================
 enum class BladeState {
     Condensing = 0, // Hovering before launch (Single 50ms / Blistering 220ms+stagger / Storm 520ms)
-    SpiralOrbit,    // Orbiting player waist (6 blades, 3 hits durability each, max 9s)
+    SpiralOrbit,    // Orbiting player waist (8 blades, 3 hits durability each, max 9s)
     Flying,         // High-speed linear flight with Raytest wall check + enemy sphere check
     StuckEnemy,     // Embedded in zombie, moves with zombie, vanishes on timeout OR IsDead()!
     StuckWall       // Embedded in wall/ground, vanishes strictly after 2.0s!
@@ -4214,14 +4214,14 @@ void CastSpiralBlades(void* wmc, void* player, double nowSec) {
     Vec3 pPos{};
     if (!GetActorPos(player, pPos)) return;
     const float spiralMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillSpiral);
-    for (int i = 0; i < 6; ++i) {
-        float ang = (float(i) / 6.0f) * 6.2831853f;
+    for (int i = 0; i < 8; ++i) {
+        float ang = (float(i) / 8.0f) * 6.2831853f;
         ActiveMirageBlade b{};
         b.state       = BladeState::SpiralOrbit;
         b.orbitAngle  = ang;
         b.pos         = {pPos.x + std::cos(ang) * g_cfg.spiralRadius, pPos.y + 1.02f, pPos.z + std::sin(ang) * g_cfg.spiralRadius};
         b.prevPos     = b.pos;
-        b.dir         = {-std::sin(ang), 0.0f, std::cos(ang)}; // clockwise tangent!
+        b.dir         = {std::cos(ang), 0.0f, std::sin(ang)}; // radial outward (tip at +Z)
         b.up          = {0.0f, 1.0f, 0.0f};
         b.spawnSec    = nowSec;
         b.expireAtSec = nowSec + double(g_cfg.spiralDurationSec);
@@ -4231,7 +4231,7 @@ void CastSpiralBlades(void* wmc, void* player, double nowSec) {
         g_mirage.blades.push_back(b);
     }
     PlaySfx(g_sfx.spiralAppear, 1.0f);
-    LogMsg("Mirage cast: SpiralBlades (6 blades, mul=%.1fx, remDT=%.2f)", spiralMul, g_state.dtCurrentRunes);
+    LogMsg("Mirage cast: SpiralBlades (8 blades, mul=%.1fx, remDT=%.2f)", spiralMul, g_state.dtCurrentRunes);
 
     // Initial close-range knockback stagger on adjacent zombies within 1.85m
     // Strictly scaled from Mirage Blade damage (0.5x M) with 0 DT gain per Spec §1.3 & §5.2
@@ -4267,27 +4267,38 @@ void CastBlisteringBlades(void* player, double nowSec) {
     Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
     Mtx44 vp{};
     if (!QueryActiveCamera(vp, camPos, camFwd, camRight)) return;
+
+    // Anchor the formation to the PLAYER BODY (not the camera) so it keeps its shape while strafing.
+    Vec3 pPos{};
+    if (!GetActorPos(player, pPos)) return;
+
+    // Horizontal camera basis: pitching the view up/down must never flip the formation upside down.
+    const Vec3 fwdFlat  = VNorm({camFwd.x, 0.0f, camFwd.z}, {0.0f, 0.0f, 1.0f});
+    const Vec3 rightFlat = VNorm({camRight.x, 0.0f, camRight.z}, {1.0f, 0.0f, 0.0f});
+
     void* tgt = GetActiveOrRecentLockTarget(nowSec);
+    Vec3 head{};
+    const bool hasHead = (tgt != nullptr) && GetEnemyHeadPos(tgt, head);
 
-    Vec3 aimPt = VAdd(camPos, VMul(camFwd, 25.0f));
-    if (tgt) {
-        Vec3 head{};
-        if (GetEnemyHeadPos(tgt, head)) aimPt = {head.x, head.y - 0.35f, head.z};
-    }
-
-    // 8 symmetric blades (4 left + 4 right, NO center 0.0f crosshair-blocking blade!), firing every 50ms
-    const float archAngles[8] = {-1.22f, 1.22f, -0.90f, 0.90f, -0.58f, 0.58f, -0.26f, 0.26f};
+    // 8 blades in a 4x2 "/ \" diagonal formation (narrow at top, wide at bottom),
+    // fired strictly top -> bottom and left -> right (i=0 top-left .. i=7 bottom-right).
     const float blisterMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillBlistering);
     for (int i = 0; i < 8; ++i) {
-        float a = archAngles[i];
-        Vec3 off = VAdd(VAdd(VMul(camFwd, 0.68f), VMul(camRight, std::sin(a) * 0.72f)),
-                        {0.0f, std::cos(a) * 0.38f - 0.08f, 0.0f});
+        int   row  = i / 2;                       // 0 = top row .. 3 = bottom row
+        float side = (i % 2 == 0) ? -1.0f : 1.0f; // even = left, odd = right
+        float t      = float(row) / 3.0f;         // 0 (top) .. 1 (bottom)
+        float sideX  = 0.52f + t * 0.98f;         // 0.52m -> 1.50m lateral spread
+        float heightY = 2.05f - t * 1.50f;        // 2.05m -> 0.55m above the feet
+        Vec3 off = VAdd(VAdd(VMul(fwdFlat, 0.20f), VMul(rightFlat, side * sideX)),
+                        {0.0f, heightY, 0.0f});
         ActiveMirageBlade b{};
         b.state       = BladeState::Condensing;
         b.localOffset = off;
-        b.pos         = VAdd(camPos, off);
+        b.pos         = VAdd(pPos, off);
         b.prevPos     = b.pos;
-        b.dir           = VNorm(VSub(aimPt, b.pos), camFwd);
+        // Locked target -> aim at its head; otherwise all 8 blades stay parallel & forward (no vanishing-point pinch).
+        b.dir           = hasHead ? VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd)
+                                : VNorm(camFwd, fwdFlat);
         b.up            = {0.0f, 1.0f, 0.0f};
         b.targetEnemy   = tgt;
         b.targetEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
@@ -4300,7 +4311,7 @@ void CastBlisteringBlades(void* player, double nowSec) {
         g_mirage.blades.push_back(b);
     }
     PlaySfx(g_sfx.blisterAppear, 1.0f);
-    LogMsg("Mirage cast: BlisteringBlades (8 symmetric blades, mul=%.1fx, remDT=%.2f)",
+    LogMsg("Mirage cast: BlisteringBlades (8 blades /\\ formation, mul=%.1fx, remDT=%.2f)",
            blisterMul, g_state.dtCurrentRunes);
 }
 
@@ -4546,7 +4557,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
             b.pos = {pPos.x + std::cos(b.orbitAngle) * g_cfg.spiralRadius,
                      pPos.y + 1.02f,
                      pPos.z + std::sin(b.orbitAngle) * g_cfg.spiralRadius};
-            b.dir = {-std::sin(b.orbitAngle), 0.0f, std::cos(b.orbitAngle)};
+            b.dir = {std::cos(b.orbitAngle), 0.0f, std::sin(b.orbitAngle)}; // radial outward (tip at +Z)
 
             // Check enemy contact around blade (query centered at feet-level pPos.y+0.5f with generous radius
             // because SpatialMgr indexes actors by feet origin ep.y!)
@@ -4619,20 +4630,37 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                     }
                 }
             } else {
-                // Single or Blistering shoulder-anchored condense
-                if (VLen(b.localOffset) > 0.01f) {
-                    b.pos = VAdd(camPos, b.localOffset);
-                }
-                if (liveTgt && !IsEnemyDead(liveTgt)) {
-                    Vec3 head{};
-                    if (GetEnemyHeadPos(liveTgt, head)) {
-                        b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                const bool isBlistering = (b.skillIdx == YamatoProgression::kSkillBlistering);
+                if (isBlistering) {
+                    // Blistering: keep the 4x2 "/ \" formation glued to the PLAYER BODY (NOT the camera!)
+                    // so strafing keeps the volley shape intact.
+                    if (hasPlayer) {
+                        b.pos = VAdd(pPos, b.localOffset);
+                    }
+                    if (liveTgt && !IsEnemyDead(liveTgt)) {
+                        Vec3 head{};
+                        if (GetEnemyHeadPos(liveTgt, head)) {
+                            b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                        }
+                    } else {
+                        b.dir = VNorm(camFwd, b.dir); // no lock target -> keep all 8 blades parallel & forward
+                    }
+                } else {
+                    // Single: original camera-anchored condense + lock-on aim (unchanged)
+                    if (VLen(b.localOffset) > 0.01f) {
+                        b.pos = VAdd(camPos, b.localOffset);
+                    }
+                    if (liveTgt && !IsEnemyDead(liveTgt)) {
+                        Vec3 head{};
+                        if (GetEnemyHeadPos(liveTgt, head)) {
+                            b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                        }
                     }
                 }
                 b.prevPos = b.pos;
                 if (nowSec >= b.launchAtSec) {
                     b.state = BladeState::Flying;
-                    if (VLen(b.localOffset) > 0.01f && !blisterSfxPlayed) {
+                    if (isBlistering && VLen(b.localOffset) > 0.01f && !blisterSfxPlayed) {
                         blisterSfxPlayed = true;
                         PlaySfx(g_sfx.blisterVolley, 0.92f);
                     }
