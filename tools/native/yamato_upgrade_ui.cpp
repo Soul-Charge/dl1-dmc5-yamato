@@ -903,7 +903,7 @@ const wchar_t* GetSkillInputW(int idx) {
 
 const wchar_t* GetSkillSummaryW(int idx) {
     switch (idx) {
-        case 0: return L"6把环绕护盾 · 最多18段 · 1.8x M/段";
+        case 0: return L"8把环绕护盾 · 最多24段 · 1.8x M/段";
         case 1: return L"8把左右对称齐射（无中轴挡准星）· 4.0x M/把";
         case 2: return L"6把环绕众剑齐发 + 强力击飞 · 3.5x M/把";
         case 3: return L"17把高空剑雨 + 2.8s 封在原地 · 2.0x M/把";
@@ -913,7 +913,7 @@ const wchar_t* GetSkillSummaryW(int idx) {
 
 const wchar_t* GetSkillDetailW(int idx) {
     switch (idx) {
-        case 0: return L"在自身周围形成 6 把幻影剑作为护盾高速旋转 9 秒，每把最多命中 3 次（满 18 段总计 32.4x M）。";
+        case 0: return L"在自身周围形成 8 把幻影剑作为护盾高速旋转 9 秒，每把最多命中 3 次（满 24 段总计 43.2x M）。";
         case 1: return L"在身侧左右各 4 把对称形成众多幻影剑（无中轴挡准星），逐一高速射向敌人，单剑 4.0x M（全中 32.0x M）。";
         case 2: return L"令 6 把幻影剑环绕锁定目标，蓄势后众剑齐发向心穿刺并强力击飞敌人，全中总倍率 21.0x M。";
         case 3: return L"在目标上方制造 17 把致命剑雨，暂时将敌封在原地 2.8 秒，单体常规吃满 8~12 把（16.0~24.0x M）。";
@@ -2001,7 +2001,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         float col2X = rx + rw * 0.50f;
         drawMPreview(rx,    dy,              L"· 幻影剑单发 (1.0x M)", 1.0f);
         drawMPreview(col2X, dy,              L"· 幻影剑极限 DPS (5.5发/s)", 5.5f);
-        drawMPreview(rx,    dy + 30.0f * sc, L"· 环形幻剑阵满 18 段 (32.4x M)", 32.4f);
+        drawMPreview(rx,    dy + 30.0f * sc, L"· 环形幻剑阵满 24 段 (43.2x M)", 43.2f);
         drawMPreview(col2X, dy + 30.0f * sc, L"· 急袭幻剑阵 8 把全中 (32.0x M)", 32.0f);
         drawMPreview(rx,    dy + 60.0f * sc, L"· 怒风幻剑阵 6 把全中 (21.0x M)", 21.0f);
         drawMPreview(col2X, dy + 60.0f * sc, L"· 暴雨幻剑阵单体 10 把 (20.0x M)", 20.0f);
@@ -2009,7 +2009,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         int idx = std::max(0, std::min(3, g_selectedSkill));
         float m = prog.currentMirageDamage;
         float perMul = kMirageSkillDmgMul[idx];
-        float fullMul = (idx == 0) ? 32.4f : (idx == 1) ? 32.0f : (idx == 2) ? 21.0f : 20.0f;
+        float fullMul = (idx == 0) ? 43.2f : (idx == 1) ? 32.0f : (idx == 2) ? 21.0f : 20.0f;
 
         std::wstring hdr = std::wstring(GetSkillNameZhW(idx)) + L" (" + GetSkillNameEnW(idx) + L")  ·  " + GetSkillInputW(idx);
         ui.DrawTextShadowW(rx, dy, 19.0f * sc, hdr.c_str(), UiColor::FromHex(0x78DCFF, a), true, false);

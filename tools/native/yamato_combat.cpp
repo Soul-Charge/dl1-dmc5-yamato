@@ -4102,7 +4102,7 @@ void OnYamatoMeleeRelease(void* wmc, void* player, double nowSec) {
 // =========================================================================
 enum class BladeState {
     Condensing = 0, // Hovering before launch (Single 50ms / Blistering 220ms+stagger / Storm 520ms)
-    SpiralOrbit,    // Orbiting player waist (6 blades, 3 hits durability each, max 9s)
+    SpiralOrbit,    // Orbiting player waist (8 blades, 3 hits durability each, max 9s)
     Flying,         // High-speed linear flight with Raytest wall check + enemy sphere check
     StuckEnemy,     // Embedded in zombie, moves with zombie, vanishes on timeout OR IsDead()!
     StuckWall       // Embedded in wall/ground, vanishes strictly after 2.0s!
@@ -4128,6 +4128,11 @@ struct ActiveMirageBlade {
     int        hitsLeft      = 1;
     bool       isStormBlade  = false;
     bool       isRainBlade   = false;
+    // STANDBY: RMB is still held -> the blade hovers in formation, deals NO damage and does not
+    // launch until the RMB release edge fires (see OnMirageFireHoldTick / OnMirageFireRelease).
+    bool       waitForRmbRelease = false;
+    // Blistering "/ \" formation slot index 0..7 (row 0 = top .. row 3 = bottom, even = left, odd = right).
+    int        formationSlot = -1;
     float      dmgMul        = YamatoProgression::kMirageNormalDmgMul;
     int        skillIdx      = -1; // -1=normal shot, 0=Spiral, 1=Blistering, 2=Storm, 3=HeavyRain
     std::unordered_map<uintptr_t, double> hitCooldowns;
@@ -4149,6 +4154,12 @@ struct MirageCtrl {
     double rmbPressedAtSec         = 0.0;
     int    shoulderSide            = 0; // 0 = left, 1 = right
     double lastSingleSec           = 0.0;
+    // -1 = nothing charged; kSkillSpiral / kSkillBlistering = blades materialized as STANDBY and
+    // waiting for the RMB release edge to actually launch them.
+    int    chargedSkill            = -1;
+    // One-shot guard: the charge check runs every frame, so this stops repeated DT spend attempts
+    // (and repeated "NEED 1 DT RUNE" toasts) when the skill is unlearned or the DT pool is empty.
+    bool   chargeAttempted         = false;
     HeavyRainEmitter rain{};
     std::vector<ActiveMirageBlade> blades;
 } g_mirage;
@@ -4204,104 +4215,140 @@ void ClearExistingSpiralBlades() {
         g_mirage.blades.end());
 }
 
-void CastSpiralBlades(void* wmc, void* player, double nowSec) {
-    if (!YamatoProgression::IsSkillUnlocked(YamatoProgression::kSkillSpiral)) {
-        return; // Silent no-op when unlearned (no screen toast, no deny SFX, no DT spent)
+// Initial close-range knockback stagger on adjacent zombies within 1.85m
+// Strictly scaled from Mirage Blade damage (0.5x M) with 0 DT gain per Spec 1.3 / 5.2
+// Shared by the direct cast AND by the RMB-release start of a STANDBY Spiral formation.
+void TriggerSpiralInitialStagger(void* wmc, void* player, const Vec3& pPos) {
+    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
+    void* sm = GetSpatialMgr();
+    if (!sm || !g_fnSpatialSphere) return;
+    const float staggerDmg = std::max(1.0f, YamatoProgression::GetCurrentMirageBaseDamage() * 0.5f);
+    float sph[4] = {pPos.x, pPos.y + 0.9f, pPos.z, 1.85f * 1.85f};
+    TtlPtrVec hits{};
+    g_fnSpatialSphere(sm, 0, sph, &hits);
+    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 512) {
+        for (uint32_t i = 0; i < hits.count; ++i) {
+            void* e = hits.data[i];
+            if (!IsValidPtr(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) continue;
+            Vec3 ep{};
+            if (!GetActorPos(e, ep)) continue;
+            if (std::fabs(ep.y - pPos.y) > 2.4f) continue;
+            if (std::hypot(ep.x - pPos.x, ep.z - pPos.z) > 1.85f) continue;
+            ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, staggerDmg,
+                                  false, 24.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
+        }
     }
-    if (!TrySpendDevilTrigger(1.0f)) return;
+    FreeTtlVec(hits);
+}
+
+// holdUntilRelease = true -> the 8 blades are materialized as a STANDBY formation (hovering,
+// NO rotation, NO damage) that only starts orbiting on the RMB release edge.
+bool CastSpiralBlades(void* wmc, void* player, double nowSec, bool holdUntilRelease = false) {
+    if (!YamatoProgression::IsSkillUnlocked(YamatoProgression::kSkillSpiral)) {
+        return false; // Silent no-op when unlearned (no screen toast, no deny SFX, no DT spent)
+    }
+    if (!TrySpendDevilTrigger(1.0f)) return false;
     ClearExistingSpiralBlades();
 
     Vec3 pPos{};
-    if (!GetActorPos(player, pPos)) return;
+    if (!GetActorPos(player, pPos)) return false;
     const float spiralMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillSpiral);
-    for (int i = 0; i < 6; ++i) {
-        float ang = (float(i) / 6.0f) * 6.2831853f;
+    for (int i = 0; i < 8; ++i) {
+        float ang = (float(i) / 8.0f) * 6.2831853f;
         ActiveMirageBlade b{};
         b.state       = BladeState::SpiralOrbit;
         b.orbitAngle  = ang;
         b.pos         = {pPos.x + std::cos(ang) * g_cfg.spiralRadius, pPos.y + 1.02f, pPos.z + std::sin(ang) * g_cfg.spiralRadius};
         b.prevPos     = b.pos;
-        b.dir         = {-std::sin(ang), 0.0f, std::cos(ang)}; // clockwise tangent!
+        b.dir         = {std::cos(ang), 0.0f, std::sin(ang)}; // radial outward (tip at +Z)
         b.up          = {0.0f, 1.0f, 0.0f};
         b.spawnSec    = nowSec;
-        b.expireAtSec = nowSec + double(g_cfg.spiralDurationSec);
+        // STANDBY: hover far past any sane lifetime so the formation never expires while RMB is held.
+        b.expireAtSec = holdUntilRelease ? (nowSec + 3600.0)
+                                         : (nowSec + double(g_cfg.spiralDurationSec));
         b.hitsLeft    = std::max(1, g_cfg.spiralHitsPerBlade);
         b.dmgMul      = spiralMul;
         b.skillIdx    = YamatoProgression::kSkillSpiral;
+        b.waitForRmbRelease = holdUntilRelease;
         g_mirage.blades.push_back(b);
     }
     PlaySfx(g_sfx.spiralAppear, 1.0f);
-    LogMsg("Mirage cast: SpiralBlades (6 blades, mul=%.1fx, remDT=%.2f)", spiralMul, g_state.dtCurrentRunes);
+    LogMsg("Mirage cast: SpiralBlades (8 blades, mul=%.1fx, remDT=%.2f, standby=%d)",
+           spiralMul, g_state.dtCurrentRunes, holdUntilRelease ? 1 : 0);
 
-    // Initial close-range knockback stagger on adjacent zombies within 1.85m
-    // Strictly scaled from Mirage Blade damage (0.5x M) with 0 DT gain per Spec §1.3 & §5.2
-    void* sm = GetSpatialMgr();
-    if (IsValidPtr(wmc) && sm && g_fnSpatialSphere) {
-        const float staggerDmg = std::max(1.0f, YamatoProgression::GetCurrentMirageBaseDamage() * 0.5f);
-        float sph[4] = {pPos.x, pPos.y + 0.9f, pPos.z, 1.85f * 1.85f};
-        TtlPtrVec hits{};
-        g_fnSpatialSphere(sm, 0, sph, &hits);
-        if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 512) {
-            for (uint32_t i = 0; i < hits.count; ++i) {
-                void* e = hits.data[i];
-                if (!IsValidPtr(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) continue;
-                Vec3 ep{};
-                if (!GetActorPos(e, ep)) continue;
-                if (std::fabs(ep.y - pPos.y) > 2.4f) continue;
-                if (std::hypot(ep.x - pPos.x, ep.z - pPos.z) > 1.85f) continue;
-                ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, staggerDmg,
-                                      false, 24.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
-            }
-        }
-        FreeTtlVec(hits);
+    if (!holdUntilRelease) {
+        TriggerSpiralInitialStagger(wmc, player, pPos);
     }
+    return true;
 }
 
-void CastBlisteringBlades(void* player, double nowSec) {
+// holdUntilRelease = true -> the 8 blades are materialized as a STANDBY "/ \" formation that hovers
+// (re-anchored to the live camera heading every frame) and only launches on the RMB release edge.
+bool CastBlisteringBlades(void* player, double nowSec, bool holdUntilRelease = false) {
     if (!YamatoProgression::IsSkillUnlocked(YamatoProgression::kSkillBlistering)) {
-        return; // Silent no-op when unlearned
+        return false; // Silent no-op when unlearned
     }
-    if (!TrySpendDevilTrigger(1.0f)) return;
+    if (!TrySpendDevilTrigger(1.0f)) return false;
     ClearExistingSpiralBlades();
 
     Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
     Mtx44 vp{};
-    if (!QueryActiveCamera(vp, camPos, camFwd, camRight)) return;
+    if (!QueryActiveCamera(vp, camPos, camFwd, camRight)) return false;
+
+    // Anchor the formation to the PLAYER BODY (not the camera) so it keeps its shape while strafing.
+    Vec3 pPos{};
+    if (!GetActorPos(player, pPos)) return false;
+
+    // Horizontal camera basis: pitching the view up/down must never flip the formation upside down.
+    const Vec3 fwdFlat  = VNorm({camFwd.x, 0.0f, camFwd.z}, {0.0f, 0.0f, 1.0f});
+    const Vec3 rightFlat = VNorm({camRight.x, 0.0f, camRight.z}, {1.0f, 0.0f, 0.0f});
+
     void* tgt = GetActiveOrRecentLockTarget(nowSec);
+    Vec3 head{};
+    const bool hasHead = (tgt != nullptr) && GetEnemyHeadPos(tgt, head);
 
-    Vec3 aimPt = VAdd(camPos, VMul(camFwd, 25.0f));
-    if (tgt) {
-        Vec3 head{};
-        if (GetEnemyHeadPos(tgt, head)) aimPt = {head.x, head.y - 0.35f, head.z};
-    }
-
-    // 8 symmetric blades (4 left + 4 right, NO center 0.0f crosshair-blocking blade!), firing every 50ms
-    const float archAngles[8] = {-1.22f, 1.22f, -0.90f, 0.90f, -0.58f, 0.58f, -0.26f, 0.26f};
+    // 8 blades in a 4x2 "/ \" diagonal formation (narrow at top, wide at bottom),
+    // fired strictly top -> bottom and left -> right (i=0 top-left .. i=7 bottom-right).
     const float blisterMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillBlistering);
     for (int i = 0; i < 8; ++i) {
-        float a = archAngles[i];
-        Vec3 off = VAdd(VAdd(VMul(camFwd, 0.68f), VMul(camRight, std::sin(a) * 0.72f)),
-                        {0.0f, std::cos(a) * 0.38f - 0.08f, 0.0f});
+        int   row  = i / 2;                       // 0 = top row .. 3 = bottom row
+        float side = (i % 2 == 0) ? -1.0f : 1.0f; // even = left, odd = right
+        float t      = float(row) / 3.0f;         // 0 (top) .. 1 (bottom)
+        float sideX  = 0.36f + t * 0.52f;         // 0.36m -> 0.88m tight lateral spread
+        float heightY = 1.88f - t * 1.11f;        // 1.88m -> 0.77m above the feet
+        Vec3 off = VAdd(VAdd(VMul(fwdFlat, 0.72f), VMul(rightFlat, side * sideX)),
+                        {0.0f, heightY, 0.0f});
         ActiveMirageBlade b{};
         b.state       = BladeState::Condensing;
         b.localOffset = off;
-        b.pos         = VAdd(camPos, off);
+        b.pos         = VAdd(pPos, off);
         b.prevPos     = b.pos;
-        b.dir           = VNorm(VSub(aimPt, b.pos), camFwd);
+        // Locked target -> aim at its head; otherwise all 8 blades stay parallel & forward (no vanishing-point pinch).
+        b.dir           = hasHead ? VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd)
+                                : VNorm(camFwd, fwdFlat);
         b.up            = {0.0f, 1.0f, 0.0f};
         b.targetEnemy   = tgt;
         b.targetEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
         b.spawnSec      = nowSec;
-        b.launchAtSec = nowSec + 0.22 + double(i) * 0.050;
-        b.expireAtSec = b.launchAtSec + 1.80;
+        b.formationSlot = i; // "/ \" slot 0..7 (top->bottom, left->right)
+        if (holdUntilRelease) {
+            // STANDBY: never launches while RMB is held, and never expires early.
+            b.launchAtSec = nowSec + 3600.0;
+            b.expireAtSec = nowSec + 3610.0;
+        } else {
+            b.launchAtSec = nowSec + 0.22 + double(i) * 0.050;
+            b.expireAtSec = b.launchAtSec + 1.80;
+        }
         b.speed       = g_cfg.mirageProjectileSpeed * 1.12f;
         b.dmgMul      = blisterMul;
         b.skillIdx    = YamatoProgression::kSkillBlistering;
+        b.waitForRmbRelease = holdUntilRelease;
         g_mirage.blades.push_back(b);
     }
     PlaySfx(g_sfx.blisterAppear, 1.0f);
-    LogMsg("Mirage cast: BlisteringBlades (8 symmetric blades, mul=%.1fx, remDT=%.2f)",
-           blisterMul, g_state.dtCurrentRunes);
+    LogMsg("Mirage cast: BlisteringBlades (8 blades /\\ formation, mul=%.1fx, remDT=%.2f, standby=%d)",
+           blisterMul, g_state.dtCurrentRunes, holdUntilRelease ? 1 : 0);
+    return true;
 }
 
 void CastStormBlades(void* player, double nowSec) {
@@ -4388,8 +4435,68 @@ void OnMirageFirePress(void* player, double nowSec) {
     g_mirage.rmbHeld                 = true;
     g_mirage.rmbPressedAtSec         = nowSec;
     g_mirage.rmbPressedWithBackToFwd = (g_lock.shiftHeld && nowSec <= g_ymt.backToFwdUntilSec);
+    // A fresh press always starts from a clean charge state (no stale standby from a previous hold).
+    g_mirage.chargedSkill            = -1;
+    g_mirage.chargeAttempted         = false;
     // 0ms instant free single Mirage Blade on press (100% concurrent, never interrupts Yamato or Noto!)
     SpawnSingleMirageBlade(player, nowSec);
+}
+
+// Per-frame RMB hold detection.
+// Once the hold threshold is reached the Blistering / Spiral blades are materialized as a STANDBY
+// formation (hovering, harmless) and only actually launch when the RMB is RELEASED.
+// Heavy Rain (S -> W motion) and Storm (Shift + S) keep their release-time dispatch behavior:
+// they are never materialized early, chargedSkill stays -1 until the release edge.
+void OnMirageFireHoldTick(void* wmc, void* player, double nowSec, bool wDown, bool sDown) {
+    if (!g_mirage.rmbHeld) return;
+    if (g_mirage.chargedSkill != -1) return;      // already charging a standby formation
+    if (g_mirage.chargeAttempted) return;          // one-shot guard: never re-spend DT every frame
+
+    const double heldMs = (nowSec - g_mirage.rmbPressedAtSec) * 1000.0;
+    if (heldMs < double(g_cfg.mirageHoldThresholdMs)) return;
+
+    // Heavy Rain (Shift + S->W back-to-forward) -> dispatched on release, no early materialization.
+    const bool rainCond = g_lock.shiftHeld &&
+                          (g_mirage.rmbPressedWithBackToFwd || nowSec <= g_ymt.backToFwdUntilSec);
+    if (rainCond) return;
+
+    // Storm (Shift + S) -> dispatched on release, no early materialization.
+    const bool stormCond = g_lock.shiftHeld && sDown &&
+                           (!wDown || g_ymt.shiftSLastDownSec > g_ymt.shiftWLastDownSec);
+    if (stormCond) return;
+
+    // Blistering (Shift + W) -> materialize the standby "/ \" formation now.
+    const bool blisterCond = g_lock.shiftHeld && wDown;
+    if (blisterCond) {
+        g_mirage.chargeAttempted = true;
+        if (CastBlisteringBlades(player, nowSec, /*holdUntilRelease=*/true)) {
+            g_mirage.chargedSkill = YamatoProgression::kSkillBlistering;
+            LogMsg("Mirage charge: Blistering STANDBY armed (RMB held %.0fms)", heldMs);
+        } else {
+            LogMsg("Mirage charge aborted: Blistering (skill locked or not enough DT)");
+        }
+        return;
+    }
+
+    // Plain long RMB hold -> Spiral formation standby.
+    // Guard: never arm the Spiral standby while the release path would still pick Storm / Heavy
+    // Rain (Shift released inside the 120ms grace window) -- otherwise the Spiral standby would
+    // swallow a Storm that the player is still holding the modifier for.
+    {
+        const bool shiftGrace = g_lock.shiftHeld || ((nowSec - g_ymt.shiftLastDownSec) <= 0.12);
+        const bool wGrace     = wDown || ((nowSec - g_ymt.shiftWLastDownSec) <= 0.12);
+        const bool sGrace     = sDown || ((nowSec - g_ymt.shiftSLastDownSec) <= 0.12);
+        if (shiftGrace && (g_mirage.rmbPressedWithBackToFwd || nowSec <= g_ymt.backToFwdUntilSec)) return;
+        if (shiftGrace && sGrace && (!wGrace || g_ymt.shiftWLastDownSec >= g_ymt.shiftSLastDownSec)) return;
+    }
+
+    g_mirage.chargeAttempted = true;
+    if (CastSpiralBlades(wmc, player, nowSec, /*holdUntilRelease=*/true)) {
+        g_mirage.chargedSkill = YamatoProgression::kSkillSpiral;
+        LogMsg("Mirage charge: Spiral STANDBY armed (RMB held %.0fms)", heldMs);
+    } else {
+        LogMsg("Mirage charge aborted: Spiral (skill locked or not enough DT)");
+    }
 }
 
 void OnMirageFireRelease(void* wmc, void* player, double nowSec, bool wDown, bool sDown) {
@@ -4397,7 +4504,51 @@ void OnMirageFireRelease(void* wmc, void* player, double nowSec, bool wDown, boo
     bool hadBackToFwd = g_mirage.rmbPressedWithBackToFwd;
     g_mirage.rmbHeld                 = false;
     g_mirage.rmbPressedWithBackToFwd = false;
+    g_mirage.chargeAttempted         = false;
 
+    // ---- STANDBY LAUNCH (RMB released) -------------------------------------
+    if (g_mirage.chargedSkill == YamatoProgression::kSkillBlistering) {
+        g_mirage.chargedSkill = -1;
+        Vec3 pPos{};
+        const bool hasPlayer = IsValidPtr(player) && GetActorPos(player, pPos);
+        int armed = 0;
+        for (auto& b : g_mirage.blades) {
+            if (b.skillIdx != YamatoProgression::kSkillBlistering) continue;
+            if (b.state != BladeState::Condensing || !b.waitForRmbRelease) continue;
+            b.waitForRmbRelease = false;
+            const int slot = (b.formationSlot >= 0) ? b.formationSlot : armed;
+            // Slot 0 fires on the release frame, the remaining 7 follow at 50ms intervals.
+            b.launchAtSec = nowSec + double(std::max(0, slot)) * 0.050;
+            b.expireAtSec = b.launchAtSec + 1.80;
+            // Freeze the offset so the not-yet-fired blades keep hugging the player for the next 0.35s.
+            if (hasPlayer) b.localOffset = VSub(b.pos, pPos);
+            ++armed;
+        }
+        LogMsg("Mirage release: Blistering STANDBY launched (%d blades, 50ms stagger)", armed);
+        return;
+    }
+
+    if (g_mirage.chargedSkill == YamatoProgression::kSkillSpiral) {
+        g_mirage.chargedSkill = -1;
+        int armed = 0;
+        for (auto& b : g_mirage.blades) {
+            if (b.skillIdx != YamatoProgression::kSkillSpiral) continue;
+            if (b.state != BladeState::SpiralOrbit || !b.waitForRmbRelease) continue;
+            b.waitForRmbRelease = false;
+            // The 9s orbit lifetime only starts counting NOW (on release).
+            b.expireAtSec = nowSec + double(g_cfg.spiralDurationSec);
+            ++armed;
+        }
+        Vec3 pPos{};
+        if (IsValidPtr(player) && GetActorPos(player, pPos)) {
+            TriggerSpiralInitialStagger(wmc, player, pPos);
+        }
+        LogMsg("Mirage release: Spiral STANDBY started (%d blades, dur=%.1fs)",
+               armed, static_cast<double>(g_cfg.spiralDurationSec));
+        return;
+    }
+
+    // ---- ORIGINAL RELEASE DISPATCH (short tap / Heavy Rain / Storm / plain cast) ----
     double heldMs = (nowSec - g_mirage.rmbPressedAtSec) * 1000.0;
     if (heldMs < double(g_cfg.mirageHoldThresholdMs)) {
         return; // Short tap -> already fired free single Mirage Blade!
@@ -4539,14 +4690,90 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
             continue;
         }
 
+        // =========================================================================
+        // STANDBY (RMB still held): hover in formation, NO launch / NO rotation /
+        // NO damage. The blades are released by OnMirageFireRelease (or by the
+        // ghost-standby failsafe below when the RMB state was lost).
+        // =========================================================================
+        if (b.waitForRmbRelease) {
+            if (!g_mirage.rmbHeld) {
+                // Failsafe: the RMB was released (or the input state was lost) without the
+                // release edge ever reaching us -> auto-arm the formation so no blade can
+                // stay stuck in standby forever (level change / menu / focus loss / sheath).
+                b.waitForRmbRelease = false;
+                if (b.state == BladeState::Condensing && b.skillIdx == YamatoProgression::kSkillBlistering) {
+                    const int slot = (b.formationSlot >= 0) ? b.formationSlot : 0;
+                    b.launchAtSec = nowSec + double(std::max(0, slot)) * 0.050;
+                    b.expireAtSec = b.launchAtSec + 1.80;
+                } else if (b.state == BladeState::SpiralOrbit && b.skillIdx == YamatoProgression::kSkillSpiral) {
+                    b.expireAtSec = nowSec + double(g_cfg.spiralDurationSec);
+                }
+                g_mirage.chargedSkill    = -1;
+                g_mirage.chargeAttempted = false;
+                continue; // re-processed by the normal path below (no ++i on purpose)
+            }
+
+            if (b.state == BladeState::Condensing && b.skillIdx == YamatoProgression::kSkillBlistering) {
+                // Blistering STANDBY: re-anchor the 4x2 "/ \" formation to the LIVE camera
+                // heading every frame so the 8 blades stay neatly ranked beside the player
+                // while the RMB is held (turning the camera or strafing keeps the shape).
+                const int   slot = (b.formationSlot >= 0) ? b.formationSlot : 0;
+                const int   row  = slot / 2;                       // 0 = top row .. 3 = bottom row
+                const float side = (slot % 2 == 0) ? -1.0f : 1.0f; // even = left, odd = right
+                const float t      = float(row) / 3.0f;
+                const float sideX  = 0.36f + t * 0.52f;
+                const float heightY = 1.88f - t * 1.11f;
+                const Vec3 fwdFlat  = VNorm({camFwd.x, 0.0f, camFwd.z}, {0.0f, 0.0f, 1.0f});
+                const Vec3 rightFlat = VNorm({camRight.x, 0.0f, camRight.z}, {1.0f, 0.0f, 0.0f});
+                Vec3 off = VAdd(VAdd(VMul(fwdFlat, 0.72f), VMul(rightFlat, side * sideX)),
+                                {0.0f, heightY, 0.0f});
+                if (hasPlayer) {
+                    b.pos         = VAdd(pPos, off);
+                    b.localOffset = off;
+                }
+                b.prevPos = b.pos;
+                void* liveTgt = ResolveLiveRegisteredHumanAi(
+                    reinterpret_cast<uintptr_t>(b.targetEnemy), b.targetEnemyHm);
+                if (liveTgt && !IsEnemyDead(liveTgt)) {
+                    Vec3 head{};
+                    if (GetEnemyHeadPos(liveTgt, head)) {
+                        b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                    }
+                } else {
+                    b.dir = VNorm(camFwd, b.dir); // no lock target -> keep all 8 blades parallel & forward
+                }
+                ++i;
+                continue; // NO launch while the RMB is held
+            }
+
+            if (b.state == BladeState::SpiralOrbit && b.skillIdx == YamatoProgression::kSkillSpiral) {
+                // Spiral STANDBY: the 8 blades hover on their 8 radial angles around the player.
+                // b.orbitAngle is NOT advanced and the enemy contact loop is skipped entirely.
+                if (hasPlayer) {
+                    b.pos = {pPos.x + std::cos(b.orbitAngle) * g_cfg.spiralRadius,
+                             pPos.y + 1.02f,
+                             pPos.z + std::sin(b.orbitAngle) * g_cfg.spiralRadius};
+                    b.dir = {std::cos(b.orbitAngle), 0.0f, std::sin(b.orbitAngle)}; // radial outward
+                }
+                b.prevPos = b.pos;
+                ++i;
+                continue; // NO rotation / NO damage while the RMB is held
+            }
+
+            // Any other standby blade state: just drop the flag and let the normal path run.
+            b.waitForRmbRelease = false;
+            ++i;
+            continue;
+        }
+
         if (b.state == BladeState::SpiralOrbit) {
             if (!hasPlayer) { ++i; continue; }
             b.prevPos     = b.pos;
-            b.orbitAngle -= dt * 11.2f; // ~1.8 rev/sec clockwise
+            b.orbitAngle -= dt * 2.8f; // ~0.45 rev/sec clockwise (0.25x of original 11.2)
             b.pos = {pPos.x + std::cos(b.orbitAngle) * g_cfg.spiralRadius,
                      pPos.y + 1.02f,
                      pPos.z + std::sin(b.orbitAngle) * g_cfg.spiralRadius};
-            b.dir = {-std::sin(b.orbitAngle), 0.0f, std::cos(b.orbitAngle)};
+            b.dir = {std::cos(b.orbitAngle), 0.0f, std::sin(b.orbitAngle)}; // radial outward (tip at +Z)
 
             // Check enemy contact around blade (query centered at feet-level pPos.y+0.5f with generous radius
             // because SpatialMgr indexes actors by feet origin ep.y!)
@@ -4619,20 +4846,37 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                     }
                 }
             } else {
-                // Single or Blistering shoulder-anchored condense
-                if (VLen(b.localOffset) > 0.01f) {
-                    b.pos = VAdd(camPos, b.localOffset);
-                }
-                if (liveTgt && !IsEnemyDead(liveTgt)) {
-                    Vec3 head{};
-                    if (GetEnemyHeadPos(liveTgt, head)) {
-                        b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                const bool isBlistering = (b.skillIdx == YamatoProgression::kSkillBlistering);
+                if (isBlistering) {
+                    // Blistering: keep the 4x2 "/ \" formation glued to the PLAYER BODY (NOT the camera!)
+                    // so strafing keeps the volley shape intact.
+                    if (hasPlayer) {
+                        b.pos = VAdd(pPos, b.localOffset);
+                    }
+                    if (liveTgt && !IsEnemyDead(liveTgt)) {
+                        Vec3 head{};
+                        if (GetEnemyHeadPos(liveTgt, head)) {
+                            b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                        }
+                    } else {
+                        b.dir = VNorm(camFwd, b.dir); // no lock target -> keep all 8 blades parallel & forward
+                    }
+                } else {
+                    // Single: original camera-anchored condense + lock-on aim (unchanged)
+                    if (VLen(b.localOffset) > 0.01f) {
+                        b.pos = VAdd(camPos, b.localOffset);
+                    }
+                    if (liveTgt && !IsEnemyDead(liveTgt)) {
+                        Vec3 head{};
+                        if (GetEnemyHeadPos(liveTgt, head)) {
+                            b.dir = VNorm(VSub({head.x, head.y - 0.35f, head.z}, b.pos), camFwd);
+                        }
                     }
                 }
                 b.prevPos = b.pos;
                 if (nowSec >= b.launchAtSec) {
                     b.state = BladeState::Flying;
-                    if (VLen(b.localOffset) > 0.01f && !blisterSfxPlayed) {
+                    if (isBlistering && VLen(b.localOffset) > 0.01f && !blisterSfxPlayed) {
                         blisterSfxPlayed = true;
                         PlaySfx(g_sfx.blisterVolley, 0.92f);
                     }
@@ -5326,6 +5570,8 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
 
     g_mirage.rmbHeld                 = false;
     g_mirage.rmbPressedWithBackToFwd = false;
+    g_mirage.chargedSkill            = -1;
+    g_mirage.chargeAttempted         = false;
     g_mirage.rain.active             = false;
     g_mirage.rain.primaryEnemy       = nullptr;
     g_mirage.rain.primaryEnemyHm     = 0;
@@ -5714,6 +5960,17 @@ void TickCombatFrame() {
             } else if (!rmbDown && g_prevWinRmb) {
                 OnMirageFireRelease(wmc, player, nowSec, wDown, sDown);
             }
+
+            // Per-frame RMB hold check: once the hold threshold is reached the Blistering /
+            // Spiral blades are materialized as a STANDBY formation that only launches on release.
+            OnMirageFireHoldTick(wmc, player, nowSec, wDown, sDown);
+        }
+
+        // Safety net: the RMB was physically released while the input was locked (JCE charge /
+        // portal ritual / weapon switch), so the release edge above never ran. Force the release
+        // so no STANDBY formation can stay stuck waiting for a key that is already up.
+        if (g_mirage.rmbHeld && !rmbDown) {
+            OnMirageFireRelease(wmc, player, nowSec, wDown, sDown);
         }
 
         g_prevWinLmb = lmbDown;
@@ -5966,6 +6223,8 @@ void TickCombatFrame() {
         }
         g_mirage.rmbHeld                = false;
         g_mirage.rmbPressedWithBackToFwd = false;
+        g_mirage.chargedSkill           = -1;
+        g_mirage.chargeAttempted        = false;
         g_prevWinLmb                    = false;
         g_prevWinRmb                    = false;
         g_ymt.prevSpaceDown             = false;
