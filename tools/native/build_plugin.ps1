@@ -14,6 +14,9 @@ $srcs = @(
     (Join-Path $here "yamato_upgrade_ui.cpp"),
     (Join-Path $here "yamato_renderer.cpp"),
     (Join-Path $here "yamato_jce_vfx.cpp"),
+    (Join-Path $here "yamato_portal_engine.cpp"),
+    (Join-Path $here "yamato_portal_vfx.cpp"),
+    (Join-Path $here "yamato_portal.cpp"),
     (Join-Path $here "yamato_shrine.cpp"),
     (Join-Path $here "yamato_scabbard.cpp"),
     (Join-Path $here "msacm32.def")

@@ -17,7 +17,11 @@ inline constexpr int kMinDtRunes       = 3;
 inline constexpr int kMaxDtRunes       = 10;
 inline constexpr int kDtExpandTiers    = kMaxDtRunes - kMinDtRunes; // 7 tiers (3->4 .. 9->10)
 inline constexpr int kDtPresetCount    = 3;
-inline constexpr int kMirageSkillCount = 4;
+inline constexpr int kMirageSkillCount = 4;   // Mirage Blade family ONLY (index 0..3 / mask bit 0..3)
+// Total number of skill-tree unlockable entries across ALL categories.
+// kMirageSkillCount (4) covers the "幻影剑招式" category ONLY; index 4 belongs to the
+// "其他" (Other) category (Spatial Portal) and MUST NOT be listed under the Mirage category.
+inline constexpr int kTotalSkillCount   = 5;
 
 enum MirageSkillIndex : int32_t {
     kSkillSpiral     = 0, // Hold RMB (1 DT)         — 环形幻剑阵 (Spiral Blades)
@@ -26,11 +30,18 @@ enum MirageSkillIndex : int32_t {
     kSkillHeavyRain  = 3, // Shift + S->W + RMB (1 DT) — 暴雨幻剑阵 (Heavy Rain Blades)
 };
 
+// Skills OUTSIDE the Mirage Blade family (own index space + own mask bit).
+enum PortalSkillIndex : int32_t {
+    kSkillYamatoPortal = 4, // Hold X 3s with Yamato -> open spatial portal -> teleport to map marker
+};
+
 inline constexpr uint32_t kSkillBitSpiral     = (1u << 0);
 inline constexpr uint32_t kSkillBitBlistering = (1u << 1);
 inline constexpr uint32_t kSkillBitStorm      = (1u << 2);
 inline constexpr uint32_t kSkillBitHeavyRain  = (1u << 3);
-inline constexpr uint32_t kSkillMaskAll       = 0x0Fu;
+inline constexpr uint32_t kSkillBitPortal     = (1u << 4); // Spatial Portal ("其他" category)
+inline constexpr uint32_t kMirageSkillMaskAll = 0x0Fu;     // Mirage family bits only (0..3) — FROZEN for save compatibility
+inline constexpr uint32_t kSkillMaskAll       = 0x1Fu;     // All unlockable skill bits (0..4)
 
 // Survivor Level (StatusLevel 1..25) Red Orb global multiplier:
 // Mul(L) = 1.0 + 11.0 * ((L - 1) / 24)^2, locked 2-decimal lookup table (1.00x .. 12.00x)
@@ -69,6 +80,9 @@ inline constexpr int64_t kSkillUnlockCost[kMirageSkillCount] = {
     35000,  // [2] Storm Blades
     100000  // [3] Heavy Rain Blades
 };
+
+// Spatial Portal (空间传送门) unlock price: 500,000 Red Orbs (one-off, "其他" category)
+inline constexpr int64_t kPortalUnlockCost = 500000;
 
 // Mirage Blade Multipliers relative to single-shot base damage M
 inline constexpr float kMirageNormalDmgMul = 1.0f;
@@ -129,7 +143,7 @@ struct ProgressionSnapshot {
     int32_t  purpleOrbs           = 0;
     int32_t  yamatoDamageLevel    = 1;     // 1..12
     int32_t  mirageDamageLevel    = 1;     // 1..12
-    uint32_t unlockedSkillsMask   = 0;     // bit0=Spiral, bit1=Blistering, bit2=Storm, bit3=HeavyRain
+    uint32_t unlockedSkillsMask   = 0;     // bit0=Spiral, bit1=Blistering, bit2=Storm, bit3=HeavyRain, bit4=Portal
     int32_t  dtMaxRunes           = 3;     // 3..10
     int32_t  purpleOrbPreset      = 1;     // 0=55, 1=80 (default), 2=125
     int32_t  dtTierPaidCost[kDtExpandTiers] = {}; // Exact paid Purple Orbs per bought tier 0..6 (anti-exploit)
@@ -142,7 +156,9 @@ struct ProgressionSnapshot {
     float    nextMirageDamage     = 6.0f; // equals currentMirageDamage at max level
     int64_t  nextMirageCost       = 600;   // 0 at max level
     int32_t  nextDtExpandCost     = 2;     // 0 at max (10 runes)
-    int32_t  unlockedSkillCount   = 0;     // 0..4
+    int32_t  unlockedSkillCount   = 0;     // 0..4 (Mirage family ONLY — the Spatial Portal is NOT counted here)
+    bool     portalUnlocked       = false; // Spatial Portal unlocked (bit4 of unlockedSkillsMask)
+    int64_t  lastPortalRefundCost = 0;     // kPortalUnlockCost (500,000) when unlocked, else 0
 
     // Exact refund preview values (100% immune to preset-switch exploits)
     int64_t  totalSpentRedOrbs    = 0;     // Sum of all currently invested Red Orbs (body + mirage + skills)
@@ -227,7 +243,21 @@ OrbHudEventState    GetOrbHudEventState();
 float    GetCurrentBodyDamage();
 float    GetCurrentMirageBaseDamage();
 int32_t  GetCurrentDtMaxRunes();
-bool     IsSkillUnlocked(int idx);
+bool     IsSkillUnlocked(int idx); // Mirage family only (idx 0..kMirageSkillCount-1)
+
+// Spatial Portal ("其他" category) — one-off unlock for 500,000 Red Orbs.
+// The unlock state lives in bit4 (kSkillBitPortal) of unlockedSkillsMask, so it is
+// persisted through the very same "UnlockedSkillsMask" INI key (save-slot compatible:
+// legacy saves simply have bit4 = 0 => portal locked).
+bool     IsPortalUnlocked();                       // lock-free read of g_fastSkillMask bit4
+int64_t  GetPortalUnlockCost();                    // kPortalUnlockCost (500,000)
+// Primary API: the UpgradeResult is returned directly.
+UpgradeResult TryUnlockPortal();                   // spends 500,000 Red Orbs, sets bit4, persists
+UpgradeResult TryRefundPortal();                   // refunds 500,000 Red Orbs, clears bit4, persists
+// Out-param compatibility overloads (identical semantics). The FIRST parameter has NO
+// default value, so the zero-argument overloads above stay unambiguous.
+bool     TryUnlockPortal(UpgradeResult* outResult, int64_t* outDeficit = nullptr);
+bool     TryRefundPortal(UpgradeResult* outRes, int64_t* outRefunded = nullptr);
 
 // Atomic purchase / mutation methods (thread-safe, immediately persist atomically on success)
 bool TryUpgradeBodyDamage(UpgradeResult* outResult = nullptr, int64_t* outDeficit = nullptr);

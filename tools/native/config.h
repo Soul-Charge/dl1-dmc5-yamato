@@ -103,6 +103,15 @@ struct YamatoConfig {
     float heavyRainRadius          = 2.8f;
     float heavyRainPinSec          = 2.8f;
 
+    // [Portal] Spatial Portal (空间传送门) — "其他" category skill unlocked for 500,000 Red Orbs.
+    // Charging/opening is driven by the runtime (hold portalKeyVK for portalHoldSec).
+    bool  portalEnabled          = true;  // Master switch for the spatial portal skill
+    int   portalKeyVK            = 0x58;  // 'X' key — hold to charge & open the portal
+    float portalHoldSec          = 1.5f;  // Hold duration required to open the portal (seconds)
+    float portalOpenDurationSec  = 15.0f; // How long an opened portal stays usable (seconds)
+    float portalVolume           = 1.0f;  // Portal SFX volume (0..1)
+    bool  portalAllowInSafezone  = true;  // Allow opening the portal inside safe zones
+
     // DEPRECATED legacy resonance field (silent compat only; never overrides combat damage)
     float yamatoResonanceDmg       = 0.0f;
 

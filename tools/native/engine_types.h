@@ -154,6 +154,40 @@ struct RenderFrameSnapshot {
     // Judgement Cut End (JCE) 6-phase visual & post-process state
     JceRenderState jce{};
 
+    // DMC5 Yamato Spatial Portal state
+    enum PortalPhase : int32_t {
+        kPortalPhaseIdle           = 0,
+        kPortalPhaseHold3s         = 1,
+        kPortalPhaseSlashV         = 2,
+        kPortalPhaseSlashH         = 3,
+        kPortalPhaseOvercharge     = 4,
+        kPortalPhaseTearOpen       = 5,
+        kPortalPhaseOpenStable     = 6,
+        kPortalPhaseWarpTransition = 7,
+        kPortalPhaseExitOpen       = 8,
+        kPortalPhaseCollapse       = 9
+    };
+
+    struct PortalRenderStateData {
+        bool  active          = false;
+        int   phase           = kPortalPhaseIdle;
+        float holdProgress    = 0.0f;
+        float phaseTime       = 0.0f;
+        float totalTime       = 0.0f;
+        float slashVProg      = 0.0f;
+        float slashHProg      = 0.0f;
+        float chargeGlow      = 0.0f;
+        float openT           = 0.0f;
+        float collapseT       = 0.0f;
+        float warpAlpha       = 0.0f;
+        float portalPos[3]    = {0.0f, 0.0f, 0.0f};
+        float portalFwd[3]    = {0.0f, 0.0f, 1.0f};
+        float portalRight[3]  = {1.0f, 0.0f, 0.0f};
+        float portalScale     = 1.0f;
+        int   hudToastId      = 0;
+        float hudToastAlpha   = 0.0f;
+    } portal{};
+
     // Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) interact prompt
     bool  shrinePromptActive   = false;
     Vec3  shrinePromptWorldPos = {0.0f, 0.0f, 0.0f};

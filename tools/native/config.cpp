@@ -121,6 +121,12 @@ DWORD WINAPI LogWorkerThreadProc(LPVOID) {
     return 0;
 }
 
+// Clamps an INI float into [lo, hi]; non-finite values (NaN/Inf) fall back to defVal.
+float ClampFinite(float v, float lo, float hi, float defVal) {
+    if (!std::isfinite(v)) return defVal;
+    return std::max(lo, std::min(hi, v));
+}
+
 float ReadIniFloat(const char* sec, const char* key, float defVal) {
     char defBuf[64] = {};
     char outBuf[64] = {};
@@ -192,6 +198,15 @@ void WriteJceSection() {
     WriteIniFloat("JudgementCutEnd", "StormTotalDmgMul", g_cfg.jceStormTotalDmgMul);
     WriteIniFloat("JudgementCutEnd", "FinisherDmgMul", g_cfg.jceFinisherDmgMul);
     WriteIniFloat("JudgementCutEnd", "FinisherForce", g_cfg.jceFinisherForce);
+}
+
+void WritePortalSection() {
+    WriteIniInt("Portal", "Enabled", g_cfg.portalEnabled ? 1 : 0);
+    WriteIniInt("Portal", "KeyVK", g_cfg.portalKeyVK);
+    WriteIniFloat("Portal", "HoldSec", g_cfg.portalHoldSec);
+    WriteIniFloat("Portal", "OpenDurationSec", g_cfg.portalOpenDurationSec);
+    WriteIniFloat("Portal", "Volume", g_cfg.portalVolume);
+    WriteIniInt("Portal", "AllowInSafezone", g_cfg.portalAllowInSafezone ? 1 : 0);
 }
 
 } // namespace
@@ -456,6 +471,14 @@ void LoadConfig() {
     g_cfg.jceFinisherDmgMul     = std::max(1.0f, ReadIniFloat("JudgementCutEnd", "FinisherDmgMul", 20.0f));
     g_cfg.jceFinisherForce      = std::max(50.0f, ReadIniFloat("JudgementCutEnd", "FinisherForce", 260.0f));
 
+    // [Portal] Spatial Portal ("其他" category skill, unlocked for 500,000 Red Orbs)
+    g_cfg.portalEnabled         = ReadIniInt("Portal", "Enabled", 1) != 0;
+    g_cfg.portalKeyVK           = std::max(1, std::min(255, ReadIniInt("Portal", "KeyVK", 0x58)));
+    g_cfg.portalHoldSec         = ClampFinite(ReadIniFloat("Portal", "HoldSec", 1.5f), 0.5f, 30.0f, 1.5f);
+    g_cfg.portalOpenDurationSec = ClampFinite(ReadIniFloat("Portal", "OpenDurationSec", 15.0f), 1.0f, 300.0f, 15.0f);
+    g_cfg.portalVolume          = ClampFinite(ReadIniFloat("Portal", "Volume", 1.0f), 0.0f, 1.0f, 1.0f);
+    g_cfg.portalAllowInSafezone = ReadIniInt("Portal", "AllowInSafezone", 1) != 0;
+
     g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.65f);
     // Legacy removed-move fields silently accepted for backwards INI compatibility
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
@@ -549,6 +572,9 @@ void LoadConfig() {
         } else if (ReadIniFloat("JudgementCutEnd", "PressDelaySec", -1.0f) < 0.0f) {
             WriteIniFloat("JudgementCutEnd", "PressDelaySec", g_cfg.jcePressDelaySec);
         }
+        if (ReadIniInt("Portal", "Enabled", -1) < 0) {
+            WritePortalSection(); // Back-fill the new [Portal] section for pre-existing INI files
+        }
         if (fileRapidCd < 0.0f) {
             WriteIniFloat("YamatoMoves", "RapidSlashCooldownSec", g_cfg.rapidSlashCooldownSec);
         }
@@ -633,6 +659,7 @@ void SaveConfig() {
     WriteIniFloat("JudgementCut", "JjcFinisherForce", g_cfg.jjcFinisherForce);
 
     WriteJceSection();
+    WritePortalSection();
 
     WriteIniFloat("YamatoMoves", "ComboA1DamageMul", g_cfg.comboA1DamageMul);
     WriteIniFloat("YamatoMoves", "RapidSlashDamageMul", g_cfg.rapidSlashDamageMul);
