@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace YamatoProgression {
@@ -190,11 +191,29 @@ const char* GetSkillDisplayNameEn(int idx);
 const char* GetSkillDisplayNameZh(int idx);
 
 // =========================================================================
+// Save-Slot Scoped Persistence (per-save isolation, 2026-12)
+// =========================================================================
+// Progression is stored per active save slot at:
+//   <gameDir>\mods\DMC5_Yamato\saves\<save_key>.ini
+// The legacy global <gameDir>\mods\DMC5_Yamato\yamato_progression.ini is NOT read
+// and NOT written anymore (dropped on purpose; every save slot starts fresh).
+// While no save slot is bound, all mutations are no-ops and no file is written.
+bool                SetActiveSaveSlot(const char* saveKey); // switch (flushes old slot first)
+void                ClearActiveSaveSlot();                  // unbind (flushes old slot first)
+bool                HasActiveSaveSlot();
+const char*         GetActiveSaveSlotKey();                  // "" when unbound
+// Canonical save-key normalization shared with the engine-side save-slot probe:
+//   raw path/name -> basename -> strip trailing ".sav" (case-insensitive)
+//                 -> lowercase -> keep only [a-z0-9_-] (everything else -> '_')
+// Returns false when the normalized key would be empty.
+bool                NormalizeSaveSlotKey(const char* rawKey, char* outKey, size_t outCap);
+
+// =========================================================================
 //Thread-Safe Persistence, Query & Mutation API
 // =========================================================================
-const char*         GetProgressionFilePath();
+const char*         GetProgressionFilePath();                // active slot file path ("" when unbound)
 const char*         GetExternalOrbCmdFilePath();
-bool                LoadProgression();
+bool                LoadProgression();                       // startup init only (no slot, no legacy file)
 bool                SaveProgressionAtomic();
 void                FlushPendingAsync();
 void                FlushAndShutdown(bool isProcessDetach);

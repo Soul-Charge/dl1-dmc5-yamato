@@ -30,6 +30,7 @@ constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP      = 0x003C2450; // CODEPhysicsRag
 constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP_CONT = 0x003C245E; // mov edi, [rcx+rsi+0x90]
 constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP_EXIT = 0x003C25A6; // restores r13, esi, r15 -> 0x3C25B3 NULL check + free(r15)
 constexpr uintptr_t RVA_GAME_GLOBAL_GAMEDI     = 0x01C16348; // CGame*
+constexpr uintptr_t RVA_GAME_GLOBAL_SAVEGAME   = 0x01C16378; // SaveGameManager*
 constexpr uintptr_t RVA_GAME_GLOBAL_MENULEVEL  = 0x01C16470; // CMenuLevel* (+0xA98 activeMenuScreenId, +0xAA0 overlayScreenId, +0xA8C EMenuState, +0xAA4 mode)
 constexpr uintptr_t RVA_GAME_GLOBAL_LOCAL_PROG = 0x01C122C8; // PlayerProgress* (g_LocalPlayerProgress)
 constexpr uintptr_t RVA_GAME_SCREENID_INGAME   = 0x01BA7740; // int32_t g_ScreenId_MenuInGame (ESC pause main page)
@@ -4863,7 +4864,8 @@ bool QueryLiveGameMenuActive(int32_t* outScr = nullptr, int32_t* outSub = nullpt
                              int32_t* outState = nullptr, int32_t* outMode = nullptr) {
     int32_t scr = -1, sub = -1, st = 0, md = 0;
     bool active = false;
-    if (g_gameBase) {
+    if (g_gameBase &&
+        IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_MENULEVEL), sizeof(void*))) {
         void* menuLvl = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_MENULEVEL);
         if (IsReadablePtr(menuLvl, 0xAB0)) {
             const auto* b = reinterpret_cast<const uint8_t*>(menuLvl);
@@ -4879,6 +4881,56 @@ bool QueryLiveGameMenuActive(int32_t* outScr = nullptr, int32_t* outSub = nullpt
     if (outState) *outState = st;
     if (outMode)  *outMode  = md;
     return active;
+}
+
+bool QueryLiveGameMainMenu(int32_t* outScr, int32_t* outSub, int32_t* outMode) {
+    int32_t scr = -1, sub = -1, st = 0, md = 0;
+    QueryLiveGameMenuActive(&scr, &sub, &st, &md);
+    if (outScr) *outScr = scr;
+    if (outSub) *outSub = sub;
+    if (outMode) *outMode = md;
+    // Only EMenuState::main identifies the title/main menu. ESC pause is state 3/4,
+    // so neither pausing gameplay nor a level-load transition can clear the slot.
+    return st == 2;
+}
+
+// ttl::string layout: +0x00 const char* data, +0x08 uint32_t length (+0x0C capacity).
+// Validate the length field AND the actual bytes before copying (MinGW-safe, no SEH).
+bool ReadTtlStringKey(const void* object, size_t dataOffset, char* outKey, size_t outCap) {
+    if (!outKey || outCap < 2 || !IsReadablePtr(object, dataOffset + 0x0C)) return false;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(object);
+    const char* ptr = *reinterpret_cast<const char* const*>(bytes + dataOffset);
+    const uint32_t len = *reinterpret_cast<const uint32_t*>(bytes + dataOffset + 0x08);
+    if (!ptr || len == 0 || len >= 128 || !IsReadablePtr(ptr, static_cast<size_t>(len))) return false;
+    if (std::memchr(ptr, '\0', len) != nullptr) return false;
+
+    char raw[128] = {};
+    std::memcpy(raw, ptr, len);
+    return YamatoProgression::NormalizeSaveSlotKey(raw, outKey, outCap);
+}
+
+bool QueryActiveSaveSlotKey(char* outKey, size_t outCap) {
+    if (!outKey || outCap < 2) return false;
+    outKey[0] = '\0';
+    if (!g_gameBase) return false;
+
+    // Primary: CGame+0x50 profile -> profile+0x1C0 ttl::string save name.
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI), sizeof(void*))) {
+        void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+        if (IsReadablePtr(gGame, 0x58)) {
+            void* profile = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x50);
+            if (ReadTtlStringKey(profile, 0x1C0, outKey, outCap)) return true;
+        }
+    }
+
+    // Fallback: SaveGameManager+0x10, then SaveGameManager+0x48.
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME), sizeof(void*))) {
+        void* sgMgr = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME);
+        if (ReadTtlStringKey(sgMgr, 0x10, outKey, outCap)) return true;
+        if (ReadTtlStringKey(sgMgr, 0x48, outKey, outCap)) return true;
+    }
+    outKey[0] = '\0';
+    return false;
 }
 
 double g_prevTickSec = 0.0;
@@ -5285,6 +5337,36 @@ void TickCombatFrame() {
         g_lastTickPlayer = player;
         g_lastTickLevel  = curLevel;
     }
+    const bool mainMenuActive = QueryLiveGameMainMenu(&mScr, &mSub, &mMd);
+    if (mainMenuActive && YamatoProgression::HasActiveSaveSlot()) {
+        YamatoProgression::ClearActiveSaveSlot();
+    }
+
+    // Save-slot scoping is evaluated only in live gameplay, never in main/ESC menus.
+    // Player/level transitions bypass the throttle so a new save binds immediately.
+    static void* s_slotPlayer = nullptr;
+    static void* s_slotLevel = nullptr;
+    static ULONGLONG s_lastSlotProbeMs = 0;
+    const bool liveGameplay = hasPlayerPtr && curLevel != nullptr && !mainMenuActive;
+    if (liveGameplay) {
+        const bool bindingChanged = player != s_slotPlayer || curLevel != s_slotLevel;
+        const ULONGLONG nowSlotMs = GetTickCount64();
+        if (bindingChanged || !YamatoProgression::HasActiveSaveSlot() ||
+            s_lastSlotProbeMs == 0 || nowSlotMs >= s_lastSlotProbeMs + 250ULL) {
+            s_slotPlayer = player;
+            s_slotLevel = curLevel;
+            s_lastSlotProbeMs = nowSlotMs;
+            char saveKey[128] = {};
+            if (QueryActiveSaveSlotKey(saveKey, sizeof(saveKey)) && saveKey[0] &&
+                std::strcmp(saveKey, YamatoProgression::GetActiveSaveSlotKey()) != 0) {
+                YamatoProgression::SetActiveSaveSlot(saveKey);
+                // SetActiveSaveSlot loads the new DT cap; clamp here on the same frame
+                // so a high-DT slot can never overflow a low-DT slot during transition.
+                YamatoCombat::SyncDtCapFromProgression(false);
+            }
+        }
+    }
+
     if (hasPlayerPtr && !menuActive) {
         MaybePurgeLegacyYamatoCraftplans(player, nowSec);
     }

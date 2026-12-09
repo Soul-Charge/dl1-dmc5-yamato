@@ -32,8 +32,19 @@ struct ProgInternalState {
 
 ProgInternalState g_prog{};
 OrbHudEventState  g_orbHud{};
+// Save-slot scoped storage:
+//   g_savesDirPath  = <gameDir>\mods\DMC5_Yamato\saves
+//   g_activeSaveKey = normalized save key of the currently bound slot ("" when unbound)
+//   g_progPath      = <saves>\<g_activeSaveKey>.ini  ("" while unbound -> write protected)
 char              g_progPath[MAX_PATH]   = {};
 char              g_extCmdPath[MAX_PATH] = {};
+char              g_savesDirPath[MAX_PATH] = {};
+char              g_activeSaveKey[128]   = {};
+std::atomic<bool> g_activeSaveBound{false};
+
+// Global floor for yamato_orb_cmd.ini Seq (prevents an old command file from being
+// replayed into a freshly bound save slot).
+std::atomic<int64_t> g_extCmdSeqFloor{0};
 
 // Async coalescing background writer state (ZERO disk I/O on game/Present threads!)
 SRWLOCK                g_writerWakeLock = SRWLOCK_INIT;
@@ -87,7 +98,7 @@ void SyncFastMirrorsLocked() {
 }
 
 void EnsureProgressionPathLocked() {
-    char desiredProg[MAX_PATH] = {};
+    char desiredSaves[MAX_PATH] = {};
     char desiredCmd[MAX_PATH]  = {};
     if (g_modDir[0]) {
         char modsParent[MAX_PATH] = {};
@@ -96,19 +107,33 @@ void EnsureProgressionPathLocked() {
             CreateDirectoryA(modsParent, nullptr);
         }
         CreateDirectoryA(g_modDir, nullptr);
-        std::snprintf(desiredProg, sizeof(desiredProg), "%s\\yamato_progression.ini", g_modDir);
-        std::snprintf(desiredCmd,  sizeof(desiredCmd),  "%s\\yamato_orb_cmd.ini",     g_modDir);
+        std::snprintf(desiredSaves, sizeof(desiredSaves), "%s\\saves", g_modDir);
+        std::snprintf(desiredCmd,   sizeof(desiredCmd),   "%s\\yamato_orb_cmd.ini", g_modDir);
     } else {
-        std::snprintf(desiredProg, sizeof(desiredProg), ".\\mods\\DMC5_Yamato\\yamato_progression.ini");
-        std::snprintf(desiredCmd,  sizeof(desiredCmd),  ".\\mods\\DMC5_Yamato\\yamato_orb_cmd.ini");
+        std::snprintf(desiredSaves, sizeof(desiredSaves), ".\\mods\\DMC5_Yamato\\saves");
+        std::snprintf(desiredCmd,   sizeof(desiredCmd),   ".\\mods\\DMC5_Yamato\\yamato_orb_cmd.ini");
     }
-    if (std::strcmp(g_progPath, desiredProg) != 0) {
-        std::snprintf(g_progPath,   sizeof(g_progPath),   "%s", desiredProg);
+
+    if (std::strcmp(g_savesDirPath, desiredSaves) != 0) {
+        std::snprintf(g_savesDirPath, sizeof(g_savesDirPath), "%s", desiredSaves);
+        CreateDirectoryA(g_savesDirPath, nullptr);
+        g_dirsEnsured.store(false, std::memory_order_release);
+    }
+    if (std::strcmp(g_extCmdPath, desiredCmd) != 0) {
         std::snprintf(g_extCmdPath, sizeof(g_extCmdPath), "%s", desiredCmd);
         g_lastCmdWriteHi = 0;
         g_lastCmdWriteLo = 0;
         g_lastCmdSizeLow = 0;
-        g_dirsEnsured.store(false, std::memory_order_release);
+    }
+
+    // Active progression file path is derived from the bound save key only.
+    // Unbound -> empty path -> every write path is write-protected.
+    char desiredProg[MAX_PATH] = {};
+    if (g_activeSaveKey[0] && g_savesDirPath[0]) {
+        std::snprintf(desiredProg, sizeof(desiredProg), "%s\\%s.ini", g_savesDirPath, g_activeSaveKey);
+    }
+    if (std::strcmp(g_progPath, desiredProg) != 0) {
+        std::snprintf(g_progPath, sizeof(g_progPath), "%s", desiredProg);
     }
 }
 
@@ -269,6 +294,9 @@ bool WriteSnapshotToDiskRaw(const ProgressionSnapshot& snap, const char* dstPath
         if (g_modDir[0]) {
             CreateDirectoryA(g_modDir, nullptr);
         }
+        if (g_savesDirPath[0]) {
+            CreateDirectoryA(g_savesDirPath, nullptr);
+        }
         g_dirsEnsured.store(true, std::memory_order_release);
     }
 
@@ -320,13 +348,175 @@ bool WriteSnapshotToDiskRaw(const ProgressionSnapshot& snap, const char* dstPath
     return ok;
 }
 
+// =========================================================================
+// Save-Slot State Helpers
+// =========================================================================
+
+// Resets the in-memory progression to the documented fresh-save defaults
+// (Lv.1 body / Lv.1 mirage / 0 skills / 3 DT runes / 0 red / 0 purple).
+void ResetProgressionStateLocked(bool keepPreset) {
+    const int32_t keep = keepPreset ? g_prog.purpleOrbPreset : 1;
+    g_prog.redOrbs            = 0;
+    g_prog.purpleOrbs         = 0;
+    g_prog.yamatoDamageLevel  = 1;
+    g_prog.mirageDamageLevel  = 1;
+    g_prog.unlockedSkillsMask = 0;
+    g_prog.dtMaxRunes         = kMinDtRunes;
+    g_prog.purpleOrbPreset    = ClampInt(keep, 0, kDtPresetCount - 1);
+    g_prog.lastExternalCmdSeq = 0;
+    for (int i = 0; i < kDtExpandTiers; ++i) {
+        g_prog.dtTierPaidCost[i] = 0;
+    }
+}
+
+// Clears the transient floating-text fields of the Orb HUD event state.
+// Monotonic counters (changeSeq / gainSeq / cumulative totals) are intentionally kept.
+void ResetOrbHudTransientLocked() {
+    g_orbHud = OrbHudEventState{};
+    g_orbHud.currentRedOrbs    = 0;
+    g_orbHud.currentPurpleOrbs = 0;
+    g_orbHud.lastRedDelta      = 0;
+    g_orbHud.lastPurpleDelta   = 0;
+    g_orbHud.redChanged        = false;
+    g_orbHud.purpleChanged     = false;
+    g_orbHud.lastWasSpend      = false;
+    g_orbHud.lastFromUpgradeUi = false;
+    g_orbHud.lastChangeTickMs  = 0;
+}
+
+// Reads the installer-owned PurpleOrbPreset from the global dmc5_yamato.ini.
+// `fallback` is returned when the global ini does not define a valid preset
+// (use -1 to detect "not configured").
+int32_t ReadConfiguredPurpleOrbPreset(int32_t fallback) {
+    if (!g_iniPath[0]) return fallback;
+    DWORD attr = GetFileAttributesA(g_iniPath);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return fallback;
+    int cfgPreset = static_cast<int>(GetPrivateProfileIntA("Progression", "PurpleOrbPreset", -1, g_iniPath));
+    if (cfgPreset < 0 || cfgPreset >= kDtPresetCount) {
+        cfgPreset = static_cast<int>(GetPrivateProfileIntA("DevilTrigger", "PurpleOrbPreset", -1, g_iniPath));
+    }
+    if (cfgPreset >= 0 && cfgPreset < kDtPresetCount) return cfgPreset;
+    return fallback;
+}
+
+// Loads ONE save-slot ini file into g_prog (caller holds g_progLock exclusively).
+// Returns true when the file existed. `outNeedPersist` reports a required rewrite.
+bool LoadProgressionFileLocked(const char* path, bool* outNeedPersist) {
+    if (outNeedPersist) *outNeedPersist = false;
+    if (!path || !path[0]) return false;
+
+    DWORD attr = GetFileAttributesA(path);
+    const bool exists = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+    if (!exists) return false;
+
+    bool needPersist = false;
+
+    int64_t  red    = ReadIniInt64(path, "Progression", "RedOrbs", 0);
+    int32_t  purple = ReadIniInt32(path, "Progression", "PurpleOrbs", 0);
+    int32_t  bodyLv = ReadIniInt32(path, "Progression", "YamatoDamageLevel", 1);
+    int32_t  mirLv  = ReadIniInt32(path, "Progression", "MirageDamageLevel", 1);
+    int32_t  mask   = ReadIniInt32(path, "Progression", "UnlockedSkillsMask", 0);
+    int32_t  dtMax  = ReadIniInt32(path, "Progression", "DtMaxRunes", kMinDtRunes);
+    int32_t  preset = ReadIniInt32(path, "Progression", "PurpleOrbPreset", g_prog.purpleOrbPreset);
+    int64_t  extSeq = ReadIniInt64(path, "Progression", "LastExternalCmdSeq", 0);
+
+    g_prog.redOrbs            = std::max<int64_t>(0, red);
+    g_prog.purpleOrbs         = std::max<int32_t>(0, purple);
+    g_prog.yamatoDamageLevel  = ClampInt(bodyLv, 1, kMaxDamageLevel);
+    g_prog.mirageDamageLevel  = ClampInt(mirLv, 1, kMaxDamageLevel);
+    g_prog.unlockedSkillsMask = static_cast<uint32_t>(mask) & kSkillMaskAll;
+    g_prog.dtMaxRunes         = ClampInt(dtMax, kMinDtRunes, kMaxDtRunes);
+    g_prog.lastExternalCmdSeq = std::max<int64_t>(0, extSeq);
+    // A command already consumed in another save slot must never be replayed here.
+    g_prog.lastExternalCmdSeq = std::max<int64_t>(g_prog.lastExternalCmdSeq,
+                                                 g_extCmdSeqFloor.load(std::memory_order_acquire));
+    int32_t clampedPreset     = ClampInt(preset, 0, kDtPresetCount - 1);
+
+    // Zero-exploit per-tier paid Purple Orb loading + safe legacy migration
+    const int boughtTiers = g_prog.dtMaxRunes - kMinDtRunes;
+    for (int i = 0; i < kDtExpandTiers; ++i) {
+        char keyName[24] = {};
+        std::snprintf(keyName, sizeof(keyName), "DtTierPaid%d", i);
+        int32_t paid = ReadIniInt32(path, "Progression", keyName, -1);
+        if (i < boughtTiers) {
+            if (paid <= 0 || paid > 10000) {
+                // Legacy file missing DtTierPaid* -> migrate using the file's recorded preset
+                g_prog.dtTierPaidCost[i] = kDtExpandCost[clampedPreset][i];
+                needPersist = true;
+            } else {
+                g_prog.dtTierPaidCost[i] = paid;
+            }
+        } else {
+            if (paid > 0) needPersist = true;
+            g_prog.dtTierPaidCost[i] = 0;
+        }
+    }
+
+    // PurpleOrbPreset is owned by the installer (dmc5_yamato.ini): always honor it when
+    // explicitly defined, while never shrinking DtMaxRunes nor altering dtTierPaidCost.
+    const int32_t cfgPreset = ReadConfiguredPurpleOrbPreset(-1);
+    if (cfgPreset >= 0 && cfgPreset < kDtPresetCount && cfgPreset != clampedPreset) {
+        clampedPreset = cfgPreset;
+        needPersist = true;
+    }
+    g_prog.purpleOrbPreset = clampedPreset;
+
+    if (outNeedPersist) *outNeedPersist = needPersist;
+    return true;
+}
+
+// Serializes slot switches with any synchronous flush in progress. The writer
+// thread never holds this lock across disk I/O and uses immutable path snapshots.
+SRWLOCK g_slotSwitchLock = SRWLOCK_INIT;
+
+// Flush the bound slot. Caller MUST hold g_slotSwitchLock. The path is captured
+// while g_progLock is held and paired with the snapshot captured under that lock.
+bool FlushActiveSlotToDiskLocked(bool requireDirty) {
+    char path[MAX_PATH] = {};
+    uint64_t gen = 0;
+    ProgressionSnapshot snap{};
+    bool haveSnapshot = false;
+    AcquireSRWLockExclusive(&g_progLock);
+    std::snprintf(path, sizeof(path), "%s", g_progPath);
+    gen = g_prog.mutationGen;
+    if (path[0] && (!requireDirty || gen > g_savedGenAtomic.load(std::memory_order_acquire))) {
+        snap = BuildSnapshotLocked();
+        haveSnapshot = true;
+    }
+    ReleaseSRWLockExclusive(&g_progLock);
+    if (!haveSnapshot) return false;
+
+    AcquireSRWLockExclusive(&g_saveFileLock);
+    const bool ok = WriteSnapshotToDiskRaw(snap, path, true);
+    ReleaseSRWLockExclusive(&g_saveFileLock);
+
+    if (ok) {
+        AcquireSRWLockExclusive(&g_writerWakeLock);
+        if (gen > g_savedGen) {
+            g_savedGen = gen;
+            g_savedGenAtomic.store(gen, std::memory_order_release);
+            if (g_dirtyGen > g_savedGen) {
+                g_firstDirtyMs = g_lastDirtyMs;
+            } else {
+                g_urgentFlush = false;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_writerWakeLock);
+    }
+    return ok;
+}
+
 bool WriteProgressionFileAtomicImpl() {
+    // Never wait behind an in-progress slot switch from the background thread.
+    if (!TryAcquireSRWLockExclusive(&g_slotSwitchLock)) return false;
     // Strict lock ordering: g_saveFileLock -> g_progLock (shared, <0.5us), released BEFORE disk I/O!
     AcquireSRWLockExclusive(&g_saveFileLock);
 
     ProgressionSnapshot snap{};
     uint64_t snapGen = 0;
     char dstPath[MAX_PATH] = {};
+    // Path AND snapshot are captured inside the SAME critical section, so a concurrent
+    // save-slot switch can never pair old data with the new slot path (or vice versa).
     AcquireSRWLockShared(&g_progLock);
     snap    = BuildSnapshotLocked();
     snapGen = g_prog.mutationGen;
@@ -334,16 +524,26 @@ bool WriteProgressionFileAtomicImpl() {
     ReleaseSRWLockShared(&g_progLock);
 
     if (!dstPath[0]) {
+        // The path may only be missing because the base directories were not resolved yet.
+        // Re-resolve once; if it is still empty, no save slot is bound -> write protected.
         AcquireSRWLockExclusive(&g_progLock);
         EnsureProgressionPathLocked();
-        snap    = BuildSnapshotLocked();
-        snapGen = g_prog.mutationGen;
         std::snprintf(dstPath, sizeof(dstPath), "%s", g_progPath);
+        if (dstPath[0]) {
+            snap    = BuildSnapshotLocked();
+            snapGen = g_prog.mutationGen;
+        }
         ReleaseSRWLockExclusive(&g_progLock);
+        if (!dstPath[0]) {
+            ReleaseSRWLockExclusive(&g_saveFileLock);
+            ReleaseSRWLockExclusive(&g_slotSwitchLock);
+            return false; // No active save slot -> nothing is persisted.
+        }
     }
 
     bool ok = WriteSnapshotToDiskRaw(snap, dstPath, true);
     ReleaseSRWLockExclusive(&g_saveFileLock);
+    ReleaseSRWLockExclusive(&g_slotSwitchLock);
 
     if (ok) {
         AcquireSRWLockExclusive(&g_writerWakeLock);
@@ -406,6 +606,24 @@ DWORD WINAPI ProgressionWriterThreadProc(LPVOID) {
             WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
         }
 
+        // No save slot bound -> nothing to persist. Clear the dirty marker instead of
+        // retrying forever (would otherwise hot-loop the writer thread while unbound).
+        bool haveSlot = false;
+        {
+            AcquireSRWLockShared(&g_progLock);
+            haveSlot = (g_progPath[0] != '\0');
+            ReleaseSRWLockShared(&g_progLock);
+        }
+        if (!haveSlot) {
+            AcquireSRWLockExclusive(&g_writerWakeLock);
+            if (g_dirtyGen > g_savedGen) {
+                g_savedGen = g_dirtyGen;
+                g_savedGenAtomic.store(g_dirtyGen, std::memory_order_release);
+            }
+            ReleaseSRWLockExclusive(&g_writerWakeLock);
+            continue;
+        }
+
         if (!WriteProgressionFileAtomicImpl()) {
             // Brief backoff before retry if file was transiently locked by AV/indexer
             AcquireSRWLockExclusive(&g_writerWakeLock);
@@ -430,6 +648,17 @@ void EnsureWriterThreadStartedLocked() {
 
 void ScheduleProgressionSave(uint64_t mutGen, bool urgent, bool syncIniPreset = false, int32_t iniPresetVal = 1) {
     if (g_progDetaching.load(std::memory_order_acquire)) return;
+
+    // Write protection: while no save slot is bound, nothing may reach the disk.
+    // The global dmc5_yamato.ini PurpleOrbPreset is the only global setting and stays writable.
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        if (syncIniPreset && g_iniPath[0]) {
+            char pBuf[16] = {};
+            std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPresetVal));
+            WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
+        }
+        return;
+    }
 
     ULONGLONG nowMs = GetTickCount64();
     bool hasWorker  = false;
@@ -602,6 +831,45 @@ struct ExtPollGuard {
     ~ExtPollGuard() { flag.store(false, std::memory_order_release); }
 };
 
+bool NormalizeSaveKey(const char* input, char* outKey, size_t outCap) {
+    if (!input || !input[0] || !outKey || outCap < 2) return false;
+    outKey[0] = '\0';
+    const char* base = input;
+    for (const char* p = input; *p; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    char temp[128] = {};
+    size_t len = std::strlen(base);
+    if (len >= sizeof(temp)) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(base[i]);
+        temp[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    if (len >= 4 && std::strcmp(temp + len - 4, ".sav") == 0) temp[len - 4] = '\0';
+    size_t outLen = 0;
+    for (size_t i = 0; temp[i]; ++i) {
+        unsigned char c = static_cast<unsigned char>(temp[i]);
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (outLen + 1 >= outCap) return false;
+        outKey[outLen++] = ok ? static_cast<char>(c) : '_';
+    }
+    if (outLen == 0) return false; // Preserve '_' replacement results; only an empty key is invalid.
+    outKey[outLen] = '\0';
+    return true;
+}
+
+// Caller holds g_slotSwitchLock exclusively (no background write can start).
+void ResetWriterGenerationLocked() {
+    AcquireSRWLockExclusive(&g_writerWakeLock);
+    g_dirtyGen = 0;
+    g_savedGen = 0;
+    g_savedGenAtomic.store(0, std::memory_order_release);
+    g_firstDirtyMs = 0;
+    g_lastDirtyMs = 0;
+    g_urgentFlush = false;
+    ReleaseSRWLockExclusive(&g_writerWakeLock);
+}
+
 } // namespace
 
 // =========================================================================
@@ -729,145 +997,188 @@ const char* GetExternalOrbCmdFilePath() {
     return g_extCmdPath;
 }
 
+bool NormalizeSaveSlotKey(const char* rawKey, char* outKey, size_t outCap) {
+    return NormalizeSaveKey(rawKey, outKey, outCap);
+}
+
+bool SetActiveSaveSlot(const char* saveKey) {
+    char normalized[128] = {};
+    if (!NormalizeSaveKey(saveKey, normalized, sizeof(normalized))) return false;
+
+    AcquireSRWLockExclusive(&g_slotSwitchLock);
+    AcquireSRWLockExclusive(&g_progLock);
+    if (std::strcmp(g_activeSaveKey, normalized) == 0) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        ReleaseSRWLockExclusive(&g_slotSwitchLock);
+        return true;
+    }
+
+    const bool hadSlot = g_activeSaveBound.load(std::memory_order_acquire);
+    char oldKey[128] = {};
+    char oldPath[MAX_PATH] = {};
+    std::snprintf(oldKey, sizeof(oldKey), "%s", g_activeSaveKey);
+    std::snprintf(oldPath, sizeof(oldPath), "%s", g_progPath);
+    const bool oldDirty = hadSlot && g_progPath[0] &&
+                          g_prog.mutationGen > g_savedGenAtomic.load(std::memory_order_acquire);
+    ProgressionSnapshot oldSnap = BuildSnapshotLocked();
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    if (oldDirty) FlushActiveSlotToDiskLocked(true);
+
+    // The old slot has been fully synchronized. Its writer generation must not
+    // mark the newly loaded slot as already saved (generations are slot-local).
+    ResetWriterGenerationLocked();
+
+    AcquireSRWLockExclusive(&g_progLock);
+    std::snprintf(g_activeSaveKey, sizeof(g_activeSaveKey), "%s", normalized);
+    EnsureProgressionPathLocked();
+    ResetProgressionStateLocked(true);
+    ResetOrbHudTransientLocked();
+    g_prog.purpleOrbPreset = ClampInt(ReadConfiguredPurpleOrbPreset(g_prog.purpleOrbPreset),
+                                      0, kDtPresetCount - 1);
+    bool needPersist = false;
+    const bool existed = LoadProgressionFileLocked(g_progPath, &needPersist);
+    g_prog.loaded = true;
+    ++g_prog.mutationGen;
+    SyncFastMirrorsLocked();
+    g_activeSaveBound.store(true, std::memory_order_release);
+    g_orbHud.currentRedOrbs = g_prog.redOrbs;
+    g_orbHud.currentPurpleOrbs = g_prog.purpleOrbs;
+    const ProgressionSnapshot loaded = BuildSnapshotLocked();
+    const uint64_t loadGen = g_prog.mutationGen;
+    char newPath[MAX_PATH] = {};
+    std::snprintf(newPath, sizeof(newPath), "%s", g_progPath);
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    AcquireSRWLockExclusive(&g_writerWakeLock);
+    if (!needPersist) {
+        g_savedGen = g_dirtyGen = loadGen;
+        g_savedGenAtomic.store(loadGen, std::memory_order_release);
+    } else {
+        g_dirtyGen = loadGen;
+        g_lastDirtyMs = g_firstDirtyMs = GetTickCount64();
+        g_urgentFlush = true;
+    }
+    EnsureWriterThreadStartedLocked();
+    if (needPersist) WakeConditionVariable(&g_writerCv);
+    ReleaseSRWLockExclusive(&g_writerWakeLock);
+
+    g_cfg.purpleOrbPreset = loaded.purpleOrbPreset;
+    g_cfg.dtMaxRunes = loaded.dtMaxRunes;
+    g_state.dtCurrentRunes = std::max(0.0f, std::min(static_cast<float>(loaded.dtMaxRunes),
+                                                    g_state.dtCurrentRunes));
+    LogMsg("Save slot switch: '%s' (%s, dirty=%d) -> '%s' | hit=%d normalizePersist=%d | "
+           "Red=%lld Purple=%d BodyLv=%d MirageLv=%d Skills=0x%X DtMax=%d Preset=%d | %s",
+           oldKey[0] ? oldKey : "<none>", hadSlot ? "bound" : "unbound", oldDirty ? 1 : 0,
+           normalized, existed ? 1 : 0, needPersist ? 1 : 0,
+           static_cast<long long>(loaded.redOrbs), static_cast<int>(loaded.purpleOrbs),
+           static_cast<int>(loaded.yamatoDamageLevel), static_cast<int>(loaded.mirageDamageLevel),
+           static_cast<unsigned>(loaded.unlockedSkillsMask), static_cast<int>(loaded.dtMaxRunes),
+           static_cast<int>(loaded.purpleOrbPreset), newPath);
+    ReleaseSRWLockExclusive(&g_slotSwitchLock);
+    return true;
+}
+
+void ClearActiveSaveSlot() {
+    AcquireSRWLockExclusive(&g_slotSwitchLock);
+    AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        ReleaseSRWLockExclusive(&g_slotSwitchLock);
+        return;
+    }
+    char oldKey[128] = {};
+    std::snprintf(oldKey, sizeof(oldKey), "%s", g_activeSaveKey);
+    const bool dirty = g_progPath[0] &&
+                       g_prog.mutationGen > g_savedGenAtomic.load(std::memory_order_acquire);
+    const ProgressionSnapshot oldSnap = BuildSnapshotLocked();
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    if (dirty) FlushActiveSlotToDiskLocked(true);
+    ResetWriterGenerationLocked();
+
+    AcquireSRWLockExclusive(&g_progLock);
+    g_activeSaveKey[0] = '\0';
+    EnsureProgressionPathLocked();
+    ResetProgressionStateLocked(true);
+    ResetOrbHudTransientLocked();
+    SyncFastMirrorsLocked();
+    ++g_prog.mutationGen;
+    g_activeSaveBound.store(false, std::memory_order_release);
+    const int32_t preset = g_prog.purpleOrbPreset;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    g_cfg.purpleOrbPreset = preset;
+    g_cfg.dtMaxRunes = kMinDtRunes;
+    g_state.dtCurrentRunes = std::max(0.0f, std::min(static_cast<float>(kMinDtRunes),
+                                                    g_state.dtCurrentRunes));
+    LogMsg("Save slot cleared: '%s' -> <none>, dirty=%d flushed; defaults Red=%lld Purple=%d "
+           "BodyLv=%d MirageLv=%d Skills=0x%X DtMax=%d Preset=%d",
+           oldKey, dirty ? 1 : 0, static_cast<long long>(oldSnap.redOrbs),
+           static_cast<int>(oldSnap.purpleOrbs), static_cast<int>(oldSnap.yamatoDamageLevel),
+           static_cast<int>(oldSnap.mirageDamageLevel), static_cast<unsigned>(oldSnap.unlockedSkillsMask),
+           static_cast<int>(oldSnap.dtMaxRunes), static_cast<int>(preset));
+    ReleaseSRWLockExclusive(&g_slotSwitchLock);
+}
+
+bool HasActiveSaveSlot() {
+    return g_activeSaveBound.load(std::memory_order_acquire);
+}
+
+const char* GetActiveSaveSlotKey() {
+    // Return a stable copy: the caller may compare while the game thread switches slots,
+    // and a pointer into the mutable shared buffer could dangle after the lock is released.
+    static thread_local char s_keyCopy[128] = {};
+    AcquireSRWLockShared(&g_progLock);
+    std::snprintf(s_keyCopy, sizeof(s_keyCopy), "%s", g_activeSaveKey);
+    ReleaseSRWLockShared(&g_progLock);
+    return s_keyCopy;
+}
+
 bool LoadProgression() {
     g_progDetaching.store(false, std::memory_order_release);
 
     AcquireSRWLockExclusive(&g_progLock);
     EnsureProgressionPathLocked();
-
-    DWORD attr = GetFileAttributesA(g_progPath);
-    bool exists = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
-
-    bool needPersist = !exists;
-    if (exists) {
-        int64_t  red    = ReadIniInt64(g_progPath, "Progression", "RedOrbs", 0);
-        int32_t  purple = ReadIniInt32(g_progPath, "Progression", "PurpleOrbs", 0);
-        int32_t  bodyLv = ReadIniInt32(g_progPath, "Progression", "YamatoDamageLevel", 1);
-        int32_t  mirLv  = ReadIniInt32(g_progPath, "Progression", "MirageDamageLevel", 1);
-        int32_t  mask   = ReadIniInt32(g_progPath, "Progression", "UnlockedSkillsMask", 0);
-        int32_t  dtMax  = ReadIniInt32(g_progPath, "Progression", "DtMaxRunes", kMinDtRunes);
-        int32_t  preset = ReadIniInt32(g_progPath, "Progression", "PurpleOrbPreset", g_cfg.purpleOrbPreset);
-        int64_t  extSeq = ReadIniInt64(g_progPath, "Progression", "LastExternalCmdSeq", 0);
-
-        g_prog.redOrbs            = std::max<int64_t>(0, red);
-        g_prog.purpleOrbs         = std::max<int32_t>(0, purple);
-        g_prog.yamatoDamageLevel  = ClampInt(bodyLv, 1, kMaxDamageLevel);
-        g_prog.mirageDamageLevel  = ClampInt(mirLv, 1, kMaxDamageLevel);
-        g_prog.unlockedSkillsMask = static_cast<uint32_t>(mask) & kSkillMaskAll;
-        g_prog.dtMaxRunes         = ClampInt(dtMax, kMinDtRunes, kMaxDtRunes);
-        g_prog.lastExternalCmdSeq = std::max<int64_t>(0, extSeq);
-        int32_t clampedPreset     = ClampInt(preset, 0, kDtPresetCount - 1);
-
-        // Zero-exploit per-tier paid Purple Orb loading + safe legacy migration BEFORE any newer INI preset override
-        int boughtTiers = g_prog.dtMaxRunes - kMinDtRunes;
-        for (int i = 0; i < kDtExpandTiers; ++i) {
-            char keyName[24] = {};
-            std::snprintf(keyName, sizeof(keyName), "DtTierPaid%d", i);
-            int32_t paid = ReadIniInt32(g_progPath, "Progression", keyName, -1);
-            if (i < boughtTiers) {
-                if (paid <= 0 || paid > 10000) {
-                    // Legacy file missing DtTierPaid* -> migrate using the file's recorded preset
-                    g_prog.dtTierPaidCost[i] = kDtExpandCost[clampedPreset][i];
-                    needPersist = true;
-                } else {
-                    g_prog.dtTierPaidCost[i] = paid;
-                }
-            } else {
-                if (paid > 0) needPersist = true;
-                g_prog.dtTierPaidCost[i] = 0;
-            }
-        }
-
-        // PurpleOrbPreset is configured via installer (install.ps1) / configure_mod.ps1 in dmc5_yamato.ini.
-        // Whenever dmc5_yamato.ini explicitly defines [Progression] PurpleOrbPreset (0..2), always honor it on load
-        // regardless of file timestamp skew, while never shrinking DtMaxRunes or altering dtTierPaidCost.
-        if (g_iniPath[0]) {
-            DWORD cfgAttr = GetFileAttributesA(g_iniPath);
-            if (cfgAttr != INVALID_FILE_ATTRIBUTES && !(cfgAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-                int cfgPreset = static_cast<int>(GetPrivateProfileIntA("Progression", "PurpleOrbPreset", -1, g_iniPath));
-                if (cfgPreset < 0 || cfgPreset >= kDtPresetCount) {
-                    cfgPreset = static_cast<int>(GetPrivateProfileIntA("DevilTrigger", "PurpleOrbPreset", -1, g_iniPath));
-                }
-                if (cfgPreset >= 0 && cfgPreset < kDtPresetCount && cfgPreset != clampedPreset) {
-                    LogMsg("Progression: honoring dmc5_yamato.ini PurpleOrbPreset=%d (was %d, kept DtMaxRunes=%d)",
-                           cfgPreset, static_cast<int>(clampedPreset), static_cast<int>(g_prog.dtMaxRunes));
-                    clampedPreset = cfgPreset;
-                    needPersist = true;
-                }
-            }
-        }
-        g_prog.purpleOrbPreset    = clampedPreset;
-    } else {
-        g_prog.redOrbs            = 0;
-        g_prog.purpleOrbs         = 0;
-        g_prog.yamatoDamageLevel  = 1;
-        g_prog.mirageDamageLevel  = 1;
-        g_prog.unlockedSkillsMask = 0;
-        g_prog.dtMaxRunes         = kMinDtRunes;
-        int32_t initPreset        = g_cfg.purpleOrbPreset;
-        if (g_iniPath[0]) {
-            DWORD cfgAttr = GetFileAttributesA(g_iniPath);
-            if (cfgAttr != INVALID_FILE_ATTRIBUTES && !(cfgAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-                int cfgPreset = static_cast<int>(GetPrivateProfileIntA("Progression", "PurpleOrbPreset", -1, g_iniPath));
-                if (cfgPreset < 0 || cfgPreset >= kDtPresetCount) {
-                    cfgPreset = static_cast<int>(GetPrivateProfileIntA("DevilTrigger", "PurpleOrbPreset", -1, g_iniPath));
-                }
-                if (cfgPreset >= 0 && cfgPreset < kDtPresetCount) {
-                    initPreset = cfgPreset;
-                }
-            }
-        }
-        g_prog.purpleOrbPreset    = ClampInt(initPreset, 0, kDtPresetCount - 1);
-        g_prog.lastExternalCmdSeq = 0;
-        for (int i = 0; i < kDtExpandTiers; ++i) {
-            g_prog.dtTierPaidCost[i] = 0;
-        }
-    }
+    // Startup is unbound: never read or write the legacy global yamato_progression.ini.
+    g_activeSaveKey[0] = '\0';
+    g_activeSaveBound.store(false, std::memory_order_release);
+    g_progPath[0] = '\0';
+    ResetProgressionStateLocked(false);
+    ResetOrbHudTransientLocked();
+    g_prog.purpleOrbPreset = ClampInt(ReadConfiguredPurpleOrbPreset(g_cfg.purpleOrbPreset),
+                                      0, kDtPresetCount - 1);
 
     g_lastCmdWriteHi = 0;
     g_lastCmdWriteLo = 0;
     g_lastCmdSizeLow = 0;
 
-    // Guard against leftover yamato_orb_cmd.ini from a prior session replaying over a fresh (!exists),
-    // restored, or offline-edited yamato_progression.ini on boot / reload:
+    // Guard against a leftover yamato_orb_cmd.ini from a prior session being replayed into a
+    // freshly bound save slot: its Seq is baselined into the GLOBAL floor (never per slot), so an
+    // external orb command can only ever be applied once, no matter which save slot is active.
     WIN32_FILE_ATTRIBUTE_DATA cmdAttr{};
     if (g_extCmdPath[0] &&
         GetFileAttributesExA(g_extCmdPath, GetFileExInfoStandard, &cmdAttr) &&
         !(cmdAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        FILETIME nowFt{};
-        GetSystemTimeAsFileTime(&nowFt);
-        ULARGE_INTEGER nowTicks{nowFt.dwLowDateTime, nowFt.dwHighDateTime};
-        ULARGE_INTEGER cmdTicks{cmdAttr.ftLastWriteTime.dwLowDateTime, cmdAttr.ftLastWriteTime.dwHighDateTime};
-        bool olderThan3s = (nowTicks.QuadPart >= cmdTicks.QuadPart) &&
-                           ((nowTicks.QuadPart - cmdTicks.QuadPart) >= 30000000ULL);
-
-        bool progNewerOrEqual = false;
-        WIN32_FILE_ATTRIBUTE_DATA progAttr{};
-        if (exists && GetFileAttributesExA(g_progPath, GetFileExInfoStandard, &progAttr) &&
-            !(progAttr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            progNewerOrEqual = (CompareFileTime(&progAttr.ftLastWriteTime, &cmdAttr.ftLastWriteTime) >= 0);
-        }
-
-        if (!exists || olderThan3s || progNewerOrEqual) {
-            ExternalOrbCmd existingCmd{};
-            if (ParseExternalOrbCmdFile(g_extCmdPath, existingCmd) &&
-                existingCmd.seq > g_prog.lastExternalCmdSeq) {
-                LogMsg("Progression: baselined stale yamato_orb_cmd.ini Seq=%lld (prev LastExternalCmdSeq=%lld, fresh=%d, older3s=%d, progNewer=%d)",
+        ExternalOrbCmd existingCmd{};
+        if (ParseExternalOrbCmdFile(g_extCmdPath, existingCmd) && existingCmd.seq > 0) {
+            const int64_t floorSeq = g_extCmdSeqFloor.load(std::memory_order_acquire);
+            if (existingCmd.seq > floorSeq) {
+                LogMsg("Progression: baselined stale yamato_orb_cmd.ini Seq=%lld (global floor=%lld)",
                        static_cast<long long>(existingCmd.seq),
-                       static_cast<long long>(g_prog.lastExternalCmdSeq),
-                       !exists ? 1 : 0, olderThan3s ? 1 : 0, progNewerOrEqual ? 1 : 0);
-                g_prog.lastExternalCmdSeq = existingCmd.seq;
-                needPersist = true;
+                       static_cast<long long>(floorSeq));
+                g_extCmdSeqFloor.store(existingCmd.seq, std::memory_order_release);
             }
-            g_lastCmdWriteHi = cmdAttr.ftLastWriteTime.dwHighDateTime;
-            g_lastCmdWriteLo = cmdAttr.ftLastWriteTime.dwLowDateTime;
-            g_lastCmdSizeLow = cmdAttr.nFileSizeLow;
+            g_prog.lastExternalCmdSeq = std::max<int64_t>(g_prog.lastExternalCmdSeq, existingCmd.seq);
         }
+        g_lastCmdWriteHi = cmdAttr.ftLastWriteTime.dwHighDateTime;
+        g_lastCmdWriteLo = cmdAttr.ftLastWriteTime.dwLowDateTime;
+        g_lastCmdSizeLow = cmdAttr.nFileSizeLow;
     }
 
     g_prog.loaded = true;
-    g_prog.mutationGen += 1;
-    uint64_t loadGen = g_prog.mutationGen;
+    ++g_prog.mutationGen;
+    const uint64_t loadGen = g_prog.mutationGen;
     g_orbHud.currentRedOrbs    = g_prog.redOrbs;
     g_orbHud.currentPurpleOrbs = g_prog.purpleOrbs;
     SyncFastMirrorsLocked();
@@ -881,7 +1192,7 @@ bool LoadProgression() {
     SyncDtCapToRuntime(loadedDtMax, false);
 
     AcquireSRWLockExclusive(&g_writerWakeLock);
-    if (!needPersist && loadGen > g_savedGen) {
+    if (loadGen > g_savedGen) {
         g_savedGen = loadGen;
         g_savedGenAtomic.store(loadGen, std::memory_order_release);
     }
@@ -891,25 +1202,21 @@ bool LoadProgression() {
     EnsureWriterThreadStartedLocked();
     ReleaseSRWLockExclusive(&g_writerWakeLock);
 
-    if (needPersist) {
-        WriteProgressionFileAtomicImpl();
-    }
+    // Startup never touches the legacy global progression file.
 
-    LogMsg("Progression loaded (%s): Red=%lld Purple=%d BodyLv=%d(%.0f) MirageLv=%d(%.0f) Skills=0x%X DtMax=%d Preset=%d",
-           exists ? "existing" : "created",
-           static_cast<long long>(snap.redOrbs),
-           static_cast<int>(snap.purpleOrbs),
-           static_cast<int>(snap.yamatoDamageLevel),
-           snap.currentBodyDamage,
-           static_cast<int>(snap.mirageDamageLevel),
-           snap.currentMirageDamage,
-           static_cast<unsigned>(snap.unlockedSkillsMask),
-           static_cast<int>(snap.dtMaxRunes),
-           static_cast<int>(snap.purpleOrbPreset));
+    LogMsg("Progression initialized (save-slot scoped): preset=%d, no save slot bound yet | per-slot files -> %s\\<save_key>.ini",
+           static_cast<int>(snap.purpleOrbPreset),
+           g_savesDirPath);
     return true;
 }
 
 bool SaveProgressionAtomic() {
+    if (!HasActiveSaveSlot()) return false;
+    AcquireSRWLockExclusive(&g_slotSwitchLock);
+    if (!HasActiveSaveSlot()) {
+        ReleaseSRWLockExclusive(&g_slotSwitchLock);
+        return false;
+    }
     bool    doIniPreset = false;
     int32_t iniPreset   = 1;
     AcquireSRWLockExclusive(&g_writerWakeLock);
@@ -925,7 +1232,9 @@ bool SaveProgressionAtomic() {
         std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPreset));
         WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
     }
-    return WriteProgressionFileAtomicImpl();
+    const bool ok = FlushActiveSlotToDiskLocked(false);
+    ReleaseSRWLockExclusive(&g_slotSwitchLock);
+    return ok;
 }
 
 void FlushPendingAsync() {
@@ -1039,8 +1348,14 @@ bool IsSkillUnlocked(int idx) {
 
 bool TryUpgradeBodyDamage(UpgradeResult* outResult, int64_t* outDeficit) {
     if (outDeficit) *outDeficit = 0;
+    if (outResult) *outResult = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     if (g_prog.yamatoDamageLevel >= kMaxDamageLevel) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outResult) *outResult = UpgradeResult::AlreadyMaxOrUnlocked;
@@ -1076,8 +1391,15 @@ bool TryUpgradeBodyDamage(UpgradeResult* outResult, int64_t* outDeficit) {
 
 bool TryUpgradeMirageDamage(UpgradeResult* outResult, int64_t* outDeficit) {
     if (outDeficit) *outDeficit = 0;
+    if (outResult) *outResult = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        if (outResult) *outResult = UpgradeResult::InvalidArgument;
+        return false;
+    }
     if (g_prog.mirageDamageLevel >= kMaxDamageLevel) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outResult) *outResult = UpgradeResult::AlreadyMaxOrUnlocked;
@@ -1113,13 +1435,15 @@ bool TryUpgradeMirageDamage(UpgradeResult* outResult, int64_t* outDeficit) {
 
 bool TryUnlockMirageSkill(int idx, UpgradeResult* outResult, int64_t* outDeficit) {
     if (outDeficit) *outDeficit = 0;
-    if (idx < 0 || idx >= kMirageSkillCount) {
-        if (outResult) *outResult = UpgradeResult::InvalidArgument;
-        return false;
-    }
+    if (outResult) *outResult = UpgradeResult::InvalidArgument;
+    if (idx < 0 || idx >= kMirageSkillCount || !HasActiveSaveSlot()) return false;
 
     uint32_t bit = (1u << idx);
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     if ((g_prog.unlockedSkillsMask & bit) != 0u) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outResult) *outResult = UpgradeResult::AlreadyMaxOrUnlocked;
@@ -1155,8 +1479,14 @@ bool TryUnlockMirageSkill(int idx, UpgradeResult* outResult, int64_t* outDeficit
 
 bool TryExpandDtGauge(UpgradeResult* outResult, int32_t* outDeficit) {
     if (outDeficit) *outDeficit = 0;
+    if (outResult) *outResult = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     if (g_prog.dtMaxRunes >= kMaxDtRunes) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outResult) *outResult = UpgradeResult::AlreadyMaxOrUnlocked;
@@ -1199,8 +1529,15 @@ bool TryExpandDtGauge(UpgradeResult* outResult, int32_t* outDeficit) {
 
 bool TryRefundBodyDamage(UpgradeResult* outRes, int64_t* outRefunded) {
     if (outRefunded) *outRefunded = 0;
+    if (outRes) *outRes = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        if (outRes) *outRes = UpgradeResult::InvalidArgument;
+        return false;
+    }
     if (g_prog.yamatoDamageLevel <= 1) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outRes) *outRes = UpgradeResult::NothingToRefund;
@@ -1229,8 +1566,15 @@ bool TryRefundBodyDamage(UpgradeResult* outRes, int64_t* outRefunded) {
 
 bool TryRefundMirageDamage(UpgradeResult* outRes, int64_t* outRefunded) {
     if (outRefunded) *outRefunded = 0;
+    if (outRes) *outRes = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        if (outRes) *outRes = UpgradeResult::InvalidArgument;
+        return false;
+    }
     if (g_prog.mirageDamageLevel <= 1) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outRes) *outRes = UpgradeResult::NothingToRefund;
@@ -1259,13 +1603,15 @@ bool TryRefundMirageDamage(UpgradeResult* outRes, int64_t* outRefunded) {
 
 bool TryRefundMirageSkill(int skillIdx, UpgradeResult* outRes, int64_t* outRefunded) {
     if (outRefunded) *outRefunded = 0;
-    if (skillIdx < 0 || skillIdx >= kMirageSkillCount) {
-        if (outRes) *outRes = UpgradeResult::InvalidArgument;
-        return false;
-    }
+    if (outRes) *outRes = UpgradeResult::InvalidArgument;
+    if (skillIdx < 0 || skillIdx >= kMirageSkillCount || !HasActiveSaveSlot()) return false;
 
     uint32_t bit = (1u << skillIdx);
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     if ((g_prog.unlockedSkillsMask & bit) == 0u) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outRes) *outRes = UpgradeResult::NothingToRefund;
@@ -1294,8 +1640,14 @@ bool TryRefundMirageSkill(int skillIdx, UpgradeResult* outRes, int64_t* outRefun
 
 bool TryRefundDtGauge(UpgradeResult* outRes, int32_t* outRefunded) {
     if (outRefunded) *outRefunded = 0;
+    if (outRes) *outRes = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     if (g_prog.dtMaxRunes <= kMinDtRunes) {
         ReleaseSRWLockExclusive(&g_progLock);
         if (outRes) *outRes = UpgradeResult::NothingToRefund;
@@ -1331,8 +1683,14 @@ bool TryRefundDtGauge(UpgradeResult* outRes, int32_t* outRefunded) {
 bool TryResetAllUpgrades(UpgradeResult* outRes, int64_t* outRedRefunded, int32_t* outPurpleRefunded) {
     if (outRedRefunded) *outRedRefunded = 0;
     if (outPurpleRefunded) *outPurpleRefunded = 0;
+    if (outRes) *outRes = UpgradeResult::InvalidArgument;
+    if (!HasActiveSaveSlot()) return false;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     bool hasAny = (g_prog.yamatoDamageLevel > 1) || (g_prog.mirageDamageLevel > 1) ||
                   (g_prog.unlockedSkillsMask != 0u) || (g_prog.dtMaxRunes > kMinDtRunes);
     if (!hasAny) {
@@ -1398,10 +1756,14 @@ bool SetPurpleOrbPreset(int preset) {
 }
 
 void AddOrbs(int64_t red, int32_t purple) {
-    if (red == 0 && purple == 0) return;
+    if (red == 0 && purple == 0 || !HasActiveSaveSlot()) return;
 
     uint64_t mutGen = 0;
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return;
+    }
     int64_t oldRed    = g_prog.redOrbs;
     int32_t oldPurple = g_prog.purpleOrbs;
 
@@ -1432,6 +1794,7 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
                             bool* outHadPurpleGain, bool* outHadAnyGain) {
     if (outHadPurpleGain) *outHadPurpleGain = false;
     if (outHadAnyGain)    *outHadAnyGain    = false;
+    if (!HasActiveSaveSlot()) return false;
 
     ULONGLONG nowMs = GetTickCount64();
     if (!forceImmediate) {
@@ -1486,6 +1849,10 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
     int32_t dtCapSnapshot     = kMinDtRunes;
 
     AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
     g_lastCmdWriteHi = attr.ftLastWriteTime.dwHighDateTime;
     g_lastCmdWriteLo = attr.ftLastWriteTime.dwLowDateTime;
     g_lastCmdSizeLow = attr.nFileSizeLow;
