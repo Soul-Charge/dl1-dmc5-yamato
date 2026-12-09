@@ -31,6 +31,7 @@ constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP_CONT = 0x003C245E; // mov edi, [rcx+
 constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP_EXIT = 0x003C25A6; // restores r13, esi, r15 -> 0x3C25B3 NULL check + free(r15)
 constexpr uintptr_t RVA_GAME_GLOBAL_GAMEDI     = 0x01C16348; // CGame*
 constexpr uintptr_t RVA_GAME_GLOBAL_SAVEGAME   = 0x01C16378; // SaveGameManager*
+constexpr uintptr_t RVA_GAME_LOAD_SAVED_STATE  = 0x004BF430; // SessionDI::LoadSavedGameState(this, const ttl::string* saveName, ...)
 constexpr uintptr_t RVA_GAME_GLOBAL_MENULEVEL  = 0x01C16470; // CMenuLevel* (+0xA98 activeMenuScreenId, +0xAA0 overlayScreenId, +0xA8C EMenuState, +0xAA4 mode)
 constexpr uintptr_t RVA_GAME_GLOBAL_LOCAL_PROG = 0x01C122C8; // PlayerProgress* (g_LocalPlayerProgress)
 constexpr uintptr_t RVA_GAME_SCREENID_INGAME   = 0x01BA7740; // int32_t g_ScreenId_MenuInGame (ESC pause main page)
@@ -247,6 +248,9 @@ ChainDetour64 g_detCraftItem;
 ChainDetour64 g_detHudEnemyHp;
 ChainDetour64 g_detTakeDamage;
 ChainDetour64 g_detFppCamUpdate;
+ChainDetour64 g_detLoadSavedState;
+SRWLOCK       g_hookedSaveLock = SRWLOCK_INIT;
+char          g_hookedLoadSaveKey[128] = {};
 
 // VTable hooks (chained safely after avifil32.dll)
 void**           g_ctxVtbl              = nullptr;
@@ -4909,28 +4913,83 @@ bool ReadTtlStringKey(const void* object, size_t dataOffset, char* outKey, size_
     return YamatoProgression::NormalizeSaveSlotKey(raw, outKey, outCap);
 }
 
-bool QueryActiveSaveSlotKey(char* outKey, size_t outCap) {
+// SessionDI::LoadSavedGameState(this, const ttl::string* saveName, ...)
+// The hook captures the EXACT save slot the player just loaded, which is the only
+// reliable source when a slot switch happens without a preceding save.
+using FnSessionLoadSavedState = uint8_t(__fastcall*)(
+    void* self, const void* saveNameTtl, uintptr_t a3, uintptr_t a4,
+    uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8, uintptr_t a9);
+
+uint8_t __fastcall Hook_SessionLoadSavedState(
+    void* self, const void* saveNameTtl, uintptr_t a3, uintptr_t a4,
+    uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8, uintptr_t a9) {
+    char keyBuf[128] = {};
+    if (ReadTtlStringKey(saveNameTtl, 0, keyBuf, sizeof(keyBuf)) && keyBuf[0]) {
+        AcquireSRWLockExclusive(&g_hookedSaveLock);
+        std::snprintf(g_hookedLoadSaveKey, sizeof(g_hookedLoadSaveKey), "%s", keyBuf);
+        ReleaseSRWLockExclusive(&g_hookedSaveLock);
+        LogMsg("Hook LoadSavedGameState: captured save_key='%s'", keyBuf);
+    }
+    return g_detLoadSavedState.Original<FnSessionLoadSavedState>()(
+        self, saveNameTtl, a3, a4, a5, a6, a7, a8, a9);
+}
+
+// Active save-slot resolution with explicit source priority.
+// Rationale: profile+0x1C0 is "LastUsedSave" and stays on the OLD slot name when a
+// slot switch happens without a preceding save, so it is only a last-resort fallback.
+// Priority: 1) hook-captured key  2) SaveGameManager+0x10 (loaded save name)
+//           3) SaveGameManager+0x48 (save name)  4) CGame+0x50 -> profile+0x1C0.
+bool QueryActiveSaveSlotKey(char* outKey, size_t outCap, bool logSources = false) {
     if (!outKey || outCap < 2) return false;
     outKey[0] = '\0';
     if (!g_gameBase) return false;
 
-    // Primary: CGame+0x50 profile -> profile+0x1C0 ttl::string save name.
+    char hookKey[128]  = {};
+    char sg10Key[128]  = {};
+    char sg48Key[128]  = {};
+    char profKey[128]  = {};
+
+    // Priority 1: key captured by the LoadSavedGameState hook (authoritative).
+    AcquireSRWLockShared(&g_hookedSaveLock);
+    std::snprintf(hookKey, sizeof(hookKey), "%s", g_hookedLoadSaveKey);
+    ReleaseSRWLockShared(&g_hookedSaveLock);
+
+    // Priority 2/3: SaveGameManager (g_SgManager) +0x10 then +0x48.
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME), sizeof(void*))) {
+        void* sgMgr = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME);
+        if (IsReadablePtr(sgMgr, 0x50)) {
+            ReadTtlStringKey(sgMgr, 0x10, sg10Key, sizeof(sg10Key));
+            ReadTtlStringKey(sgMgr, 0x48, sg48Key, sizeof(sg48Key));
+        }
+    }
+
+    // Priority 4 (fallback only): CGame+0x50 profile -> profile+0x1C0 ttl::string.
     if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI), sizeof(void*))) {
         void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
         if (IsReadablePtr(gGame, 0x58)) {
             void* profile = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x50);
-            if (ReadTtlStringKey(profile, 0x1C0, outKey, outCap)) return true;
+            ReadTtlStringKey(profile, 0x1C0, profKey, sizeof(profKey));
         }
     }
 
-    // Fallback: SaveGameManager+0x10, then SaveGameManager+0x48.
-    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME), sizeof(void*))) {
-        void* sgMgr = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME);
-        if (ReadTtlStringKey(sgMgr, 0x10, outKey, outCap)) return true;
-        if (ReadTtlStringKey(sgMgr, 0x48, outKey, outCap)) return true;
+    const char* chosen = nullptr;
+    const char* src    = "none";
+    if (hookKey[0])      { chosen = hookKey; src = "hook"; }
+    else if (sg10Key[0]) { chosen = sg10Key; src = "sg10"; }
+    else if (sg48Key[0]) { chosen = sg48Key; src = "sg48"; }
+    else if (profKey[0]) { chosen = profKey; src = "prof1C0"; }
+
+    if (logSources) {
+        LogMsg("SaveSlot probe: chosen='%s' (src=%s) | hook='%s' sg10='%s' sg48='%s' prof='%s'",
+               chosen ? chosen : "", src, hookKey, sg10Key, sg48Key, profKey);
     }
-    outKey[0] = '\0';
-    return false;
+
+    if (!chosen) {
+        outKey[0] = '\0';
+        return false;
+    }
+    std::snprintf(outKey, outCap, "%s", chosen);
+    return true;
 }
 
 double g_prevTickSec = 0.0;
@@ -5339,6 +5398,11 @@ void TickCombatFrame() {
     }
     const bool mainMenuActive = QueryLiveGameMainMenu(&mScr, &mSub, &mMd);
     if (mainMenuActive && YamatoProgression::HasActiveSaveSlot()) {
+        // The hooked load key belongs to the session that just ended: drop it first,
+        // otherwise the stale key would re-bind the old slot on the next gameplay tick.
+        AcquireSRWLockExclusive(&g_hookedSaveLock);
+        g_hookedLoadSaveKey[0] = '\0';
+        ReleaseSRWLockExclusive(&g_hookedSaveLock);
         YamatoProgression::ClearActiveSaveSlot();
     }
 
@@ -5359,6 +5423,9 @@ void TickCombatFrame() {
             char saveKey[128] = {};
             if (QueryActiveSaveSlotKey(saveKey, sizeof(saveKey)) && saveKey[0] &&
                 std::strcmp(saveKey, YamatoProgression::GetActiveSaveSlotKey()) != 0) {
+                // Re-probe with source logging so the slot switch can be diagnosed.
+                char diagKey[128] = {};
+                QueryActiveSaveSlotKey(diagKey, sizeof(diagKey), true);
                 YamatoProgression::SetActiveSaveSlot(saveKey);
                 // SetActiveSaveSlot loads the new DT cap; clamp here on the same frame
                 // so a high-DT slot can never overflow a low-DT slot during transition.
@@ -6965,6 +7032,15 @@ bool Install() {
         reinterpret_cast<void*>(g_gameBase + RVA_GAME_FPP_CAM_UPDATE),
         reinterpret_cast<void*>(&Hook_CameraFPPDI_Update), 14, sigFppCamUpd, sizeof(sigFppCamUpd), true);
 
+    // Hook SessionDI::LoadSavedGameState (15B prologue, 0 RIP-relative insns) to capture exact active save slot name.
+    static const uint8_t sigLoadSavedState[15] = {
+        0x48,0x89,0x5C,0x24,0x10, 0x44,0x88,0x4C,0x24,0x20, 0x44,0x88,0x44,0x24,0x18
+    };
+    bool loadSaveOk = g_detLoadSavedState.Install(
+        reinterpret_cast<void*>(g_gameBase + RVA_GAME_LOAD_SAVED_STATE),
+        reinterpret_cast<void*>(&Hook_SessionLoadSavedState), 15, sigLoadSavedState, sizeof(sigLoadSavedState), true);
+    LogMsg("Hook SessionDI::LoadSavedGameState -> ok=%d chained=%d", loadSaveOk ? 1 : 0, g_detLoadSavedState.IsChained() ? 1 : 0);
+
     // Chainable VTable hooks on ItemDescWithContext (+0x150 Color, +0x988 DmgType, +0x9D8 Force, +0xA18 UpLift)
     g_ctxVtbl = reinterpret_cast<void**>(g_gameBase + RVA_GAME_CTX_VTABLE);
     if (IsValidPtr(g_ctxVtbl)) {
@@ -7155,6 +7231,7 @@ void Uninstall() {
         g_ctxVtblHooked = false;
     }
 
+    g_detLoadSavedState.Uninstall();
     g_detFppCamUpdate.Uninstall();
     g_detTakeDamage.Uninstall();
     g_detHudEnemyHp.Uninstall();
