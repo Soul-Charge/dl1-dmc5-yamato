@@ -926,7 +926,8 @@ void RenderEscPauseEntry(Ui2DRenderer& ui,
     const float btnW = std::round(284.0f * xuiScale);
     const float btnH = std::round(38.0f * xuiScale);
 
-    const bool canOpen = snap.hasYamatoOwned || g_cfg.upgradeUiAllowWithoutYamato;
+    const bool canOpen = (snap.hasYamatoOwned || g_cfg.upgradeUiAllowWithoutYamato) &&
+                         YamatoProgression::HasActiveSaveSlot();
     g_escBtnCanOpen.store(canOpen, std::memory_order_release);
 
     if (!g_loggedEscProbeOnce) {
