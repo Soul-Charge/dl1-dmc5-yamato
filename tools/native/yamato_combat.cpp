@@ -4287,9 +4287,9 @@ void CastBlisteringBlades(void* player, double nowSec) {
         int   row  = i / 2;                       // 0 = top row .. 3 = bottom row
         float side = (i % 2 == 0) ? -1.0f : 1.0f; // even = left, odd = right
         float t      = float(row) / 3.0f;         // 0 (top) .. 1 (bottom)
-        float sideX  = 0.52f + t * 0.98f;         // 0.52m -> 1.50m lateral spread
-        float heightY = 2.05f - t * 1.50f;        // 2.05m -> 0.55m above the feet
-        Vec3 off = VAdd(VAdd(VMul(fwdFlat, 0.20f), VMul(rightFlat, side * sideX)),
+        float sideX  = 0.36f + t * 0.52f;         // 0.36m -> 0.88m tight lateral spread
+        float heightY = 1.88f - t * 1.11f;        // 1.88m -> 0.77m above the feet
+        Vec3 off = VAdd(VAdd(VMul(fwdFlat, 0.72f), VMul(rightFlat, side * sideX)),
                         {0.0f, heightY, 0.0f});
         ActiveMirageBlade b{};
         b.state       = BladeState::Condensing;
@@ -4553,7 +4553,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
         if (b.state == BladeState::SpiralOrbit) {
             if (!hasPlayer) { ++i; continue; }
             b.prevPos     = b.pos;
-            b.orbitAngle -= dt * 11.2f; // ~1.8 rev/sec clockwise
+            b.orbitAngle -= dt * 2.8f; // ~0.45 rev/sec clockwise (0.25x of original 11.2)
             b.pos = {pPos.x + std::cos(b.orbitAngle) * g_cfg.spiralRadius,
                      pPos.y + 1.02f,
                      pPos.z + std::sin(b.orbitAngle) * g_cfg.spiralRadius};
