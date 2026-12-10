@@ -275,6 +275,31 @@ void MigrateBalanceRev2To3(int fileBalanceRev) {
            g_cfg.rapidSlashDamageMul, g_cfg.rapidSlashCooldownSec);
 }
 
+// DT auto-heal tuning migration (Rev 3 defaults -> current defaults):
+// only untouched legacy defaults are upgraded in place, hand-tuned values keep
+// their number. Fires once per INI that still carries the Rev-3 trio.
+void MigrateDtAutoHealDefaults() {
+    if (!IniKeyExists("DevilTrigger", "AutoHealMinReserveDt") ||
+        !IniKeyExists("DevilTrigger", "AutoHealDtPerSec") ||
+        !IniKeyExists("DevilTrigger", "AutoHealHpFracPerSec")) {
+        return; // nothing stored -> keep the compiled-in defaults
+    }
+    const bool onLegacyDefaults =
+        (std::fabs(g_cfg.dtAutoHealMinReserveDt - 1.00f) < 1e-4f) &&
+        (std::fabs(g_cfg.dtAutoHealDtPerSec     - 0.25f) < 1e-4f) &&
+        (std::fabs(g_cfg.dtAutoHealHpFracPerSec - 0.08f) < 1e-4f);
+    if (!onLegacyDefaults) {
+        return; // user-tuned -> never overwrite
+    }
+    g_cfg.dtAutoHealMinReserveDt = 3.00f;
+    g_cfg.dtAutoHealDtPerSec     = 0.10f;
+    g_cfg.dtAutoHealHpFracPerSec = 0.032f;
+    WriteIniFloat("DevilTrigger", "AutoHealMinReserveDt", g_cfg.dtAutoHealMinReserveDt);
+    WriteIniFloat("DevilTrigger", "AutoHealDtPerSec",     g_cfg.dtAutoHealDtPerSec);
+    WriteIniFloat("DevilTrigger", "AutoHealHpFracPerSec", g_cfg.dtAutoHealHpFracPerSec);
+    LogMsg("Config DT auto-heal migration: MinReserveDt 1.00 -> 3.00, DtPerSec 0.25 -> 0.10, HpFracPerSec 0.08 -> 0.032");
+}
+
 } // namespace
 
 void LogInit(const char* gameDir) {
@@ -520,12 +545,12 @@ void LoadConfig() {
     g_cfg.dtAutoHealEnable       = ReadIniInt("DevilTrigger", "AutoHealEnable", 1) != 0;
     g_cfg.dtAutoHealHpThreshold  = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealHpThreshold", 0.80f),
                                                0.10f, 1.00f, 0.80f);
-    g_cfg.dtAutoHealMinReserveDt = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealMinReserveDt", 1.00f),
-                                               0.0f, 10.0f, 1.00f);
-    g_cfg.dtAutoHealDtPerSec     = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealDtPerSec", 0.25f),
-                                               0.01f, 5.0f, 0.25f);
-    g_cfg.dtAutoHealHpFracPerSec = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealHpFracPerSec", 0.08f),
-                                               0.005f, 1.0f, 0.08f);
+    g_cfg.dtAutoHealMinReserveDt = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealMinReserveDt", 3.00f),
+                                               0.0f, 10.0f, 3.00f);
+    g_cfg.dtAutoHealDtPerSec     = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealDtPerSec", 0.10f),
+                                               0.01f, 5.0f, 0.10f);
+    g_cfg.dtAutoHealHpFracPerSec = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealHpFracPerSec", 0.032f),
+                                               0.005f, 1.0f, 0.032f);
 
     g_cfg.jcChargeThresholdMs   = ReadIniFloat("JudgementCut", "ChargeThresholdMs", 500.0f);
     g_cfg.jjcMaxChain           = ReadIniInt("JudgementCut", "JjcMaxChain", 3);
@@ -676,6 +701,10 @@ void LoadConfig() {
             WriteOrbHudAndUiSections();
         }
     }
+
+    // Smooth-migrate the untouched Rev-3 DT auto-heal trio to the current tuning
+    // (only fires when the INI still carries the legacy defaults; user edits are kept).
+    MigrateDtAutoHealDefaults();
 }
 
 void ReloadShrineConfig() {

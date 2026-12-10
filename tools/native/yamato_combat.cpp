@@ -565,6 +565,27 @@ inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, f
     g_audio.Play(clip, vol, pitch, tag);
 }
 
+// ---------------------------------------------------------------------------
+// Main-thread SFX throttles (anti-clipping)
+// Burst sources (Mirage Pierce multi-hit, Rapid Slash delayed wakes) can fire
+// many voices inside a few frames. Stacking the very same WAV at the same phase
+// produces audible crackle/clipping, so every burst source is rate-limited here.
+// ---------------------------------------------------------------------------
+double g_lastMiragePierceSfxSec = -10.0;
+double g_lastRapidMultiSfxSec   = -10.0;
+
+inline void PlayMiragePierceSfx(double nowSec, float relVol, double minIntervalSec = 0.055) {
+    if ((nowSec - g_lastMiragePierceSfxSec) < minIntervalSec) return;
+    g_lastMiragePierceSfxSec = nowSec;
+    PlaySfx(g_sfx.miragePierce, relVol, RandRange(0.95f, 1.06f));
+}
+
+inline void PlayRapidMultiSfx(double nowSec, float relVol = 0.42f, double minIntervalSec = 0.075) {
+    if ((nowSec - g_lastRapidMultiSfxSec) < minIntervalSec) return;
+    g_lastRapidMultiSfxSec = nowSec;
+    PlaySfx(g_sfx.rapidMulti, relVol, RandRange(0.96f, 1.05f));
+}
+
 // =========================================================================
 // Engine Object Inspection Helpers
 // =========================================================================
@@ -4123,7 +4144,7 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
         g_ymt.moveStartSec = nowSec;
         g_ymt.moveEndSec   = nowSec + sp.moveEndMs * 0.001;
         TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
-        PlaySfx(g_sfx.rapidSlash, 1.0f);
+        PlaySfx(g_sfx.rapidSlash, 0.58f);
 
         constexpr double kMaxRapidDashSec = 0.58;
         float targetDist = std::min(32.0f, std::max(6.0f, g_cfg.rapidSlashDashDist));
@@ -4645,7 +4666,7 @@ void CastStormBlades(void* player, double nowSec) {
         b.skillIdx     = YamatoProgression::kSkillStorm;
         g_mirage.blades.push_back(b);
     }
-    PlaySfx(g_sfx.stormAppear, 1.0f);
+    PlaySfx(g_sfx.stormAppear, 0.80f);
     LogMsg("Mirage cast: StormBlades (6 blades, mul=%.1fx, tgt=%p, remDT=%.2f)",
            stormMul, tgt, g_state.dtCurrentRunes);
 }
@@ -4890,6 +4911,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
     void* sm = GetSpatialMgr();
 
     bool stormVolleySfxPlayed = false;
+    bool stormPierceSfxPlayed = false;
     bool blisterSfxPlayed     = false;
 
     for (size_t i = 0; i < g_mirage.blades.size();) {
@@ -5052,7 +5074,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                                               false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
-                        PlaySfx(g_sfx.miragePierce, 0.75f, RandRange(0.95f, 1.06f));
+                        PlayMiragePierceSfx(nowSec, 0.62f, 0.050);
                         b.hitsLeft -= 1;
                         LogMsg("Spiral hit ENEMY: e=%p dmg=%.1f hp=%.0f->%.0f dead=%d hitsLeft=%d",
                                e, spiralDmg, hpBefore, hpAfter,
@@ -5094,7 +5116,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                     b.state = BladeState::Flying;
                     if (!stormVolleySfxPlayed) {
                         stormVolleySfxPlayed = true;
-                        PlaySfx(g_sfx.stormVolley, 1.0f);
+                        PlaySfx(g_sfx.stormVolley, 0.78f);
                     }
                 }
             } else {
@@ -5243,7 +5265,10 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                                               true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
-                        PlaySfx(g_sfx.miragePierce, 0.85f);
+                        if (!stormPierceSfxPlayed) {
+                            stormPierceSfxPlayed = true;
+                            PlayMiragePierceSfx(nowSec, 0.75f, 0.070);
+                        }
                         LogMsg("Mirage Storm hit ENEMY: e=%p dmg=%.1f hp=%.0f->%.0f dead=%d (Storm launch impulse force=%.1f upLift=3.5)",
                                e, bladeDmg, hpBefore, hpAfter,
                                (!liveAfter || IsEnemyDead(liveAfter)) ? 1 : 0, g_cfg.stormLaunchForce);
@@ -5275,7 +5300,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         bool deadNow = (!liveAfter || IsEnemyDead(liveAfter));
-                        PlaySfx(g_sfx.miragePierce, 0.85f, RandRange(0.95f, 1.06f));
+                        PlayMiragePierceSfx(nowSec, 0.72f, 0.040);
                         b.state        = BladeState::StuckEnemy;
                         b.stuckEnemy   = liveAfter;
                         b.stuckEnemyHm = liveAfter ? eHm : 0;
@@ -5809,6 +5834,11 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
     g_ymt.cutPulses.clear();
     g_ymt.slashWakes.clear();
     g_ymt.activeSpheres.clear();
+
+    // Reset the main-thread SFX throttles so a level change cannot swallow the
+    // first Mirage Pierce / Rapid Multi burst of the new level.
+    g_lastMiragePierceSfxSec = -10.0;
+    g_lastRapidMultiSfxSec   = -10.0;
 
     g_lock.target          = nullptr;
     g_lock.targetHm        = 0;
@@ -6556,7 +6586,7 @@ void TickCombatFrame() {
         for (size_t i = 0; i < g_ymt.slashWakes.size();) {
             const auto& wk = g_ymt.slashWakes[i];
             if (nowSec < wk.fireAtSec) { ++i; continue; }
-            PlaySfx(g_sfx.rapidMulti, 0.85f);
+            PlayRapidMultiSfx(nowSec, 0.42f, 0.075);
             if (sm && g_fnSpatialSphere) {
                 float sph[4] = {wk.center.x, wk.center.y + 0.9f, wk.center.z, wk.radius * wk.radius};
                 TtlPtrVec hits{};

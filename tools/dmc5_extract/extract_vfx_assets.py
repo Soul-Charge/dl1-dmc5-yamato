@@ -109,6 +109,12 @@ VFX_TEXTURES: List[Tuple[str, str]] = [
 #  19: dt_plasma_noise_128 (128x128) - Capcom DTNoise_IAM native 128x128 seamless scrolling DT plasma turbulence
 #  20: dt_edge_wisps_256 (256x256)   - Capcom DT_ATOS 256x256 (R=rail glow band, GBA=3-layer scrolling flame wisps)
 #  21: dt_rune_glow_128 (128x128)    - Capcom ui0007_IAM pat[4] 120x120 centered in 128x128 (Premul RGBA full/Noto rune bloom)
+#  22: water_caustics (512x256)       - Capcom JCE Phase 1 ground caustics swirl (8x4 flipbook, A mask)
+#  23: magic_circle (512x512)         - Capcom JCE magic circle fog (RGB + A)
+#  24: glass_debris_nrm (128x128)     - Capcom 3D glass shard surface normal map (RG = normal xy, B = normal z)
+#  25: ui_blue_orb (128x128)          - Capcom DMC5 Blue Orb GUI icon (Premultiplied RGBA, ui_2020_06_IAM pat[72] tile4)
+#                                        Appended last so slots 0..24 stay byte-identical to legacy
+#                                        25-slot packages (an old .bin simply has no slot 25).
 GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("crystal_0001", (512, 128)),
     ("smoke_0002", (256, 256)),
@@ -132,17 +138,22 @@ GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     ("dt_plasma_noise_128", (128, 128)),
     ("dt_edge_wisps_256", (256, 256)),
     ("dt_rune_glow_128", (128, 128)),
-    # Phase 4 Judgement Cut End (JCE) native textures (slots 22..24)
+    # Phase 4 Judgement Cut End (JCE) native textures (slots 22..24) - kept at their legacy
+    # positions so pre-Blue-Orb 25-slot .bin packages stay 100% compatible.
     ("water_caustics", (512, 256)),
     ("magic_circle", (512, 512)),
     ("glass_debris_nrm", (128, 128)),
+    # Blue Orb is APPENDED last (slot 25): appending never shifts slots 0..24, so an older
+    # 25-slot .bin still resolves every JCE slot exactly as before (its slot 25 is absent,
+    # so YfxTextureTable::Get(25) returns nullptr -> safe procedural fallback).
+    ("ui_blue_orb", (128, 128)),      # slot 25: Capcom DMC5 Blue Orb GUI icon (Premultiplied RGBA, ui_2020_06_IAM pat[72] tile4)
 ]
 
 
 def build_ui_derived_textures(tex_dir: Path) -> Dict[str, Any]:
     """
-    Slice and package authentic DMC5 UI textures (slots 14..21) from lossless Blender-decoded
-    Capcom source PNGs in `tex_dir`, enforcing clean Premultiplied RGBA (`R,G,B <= A`) on
+    Slice and package authentic DMC5 UI textures (slots 14..21 + slot 25 Blue Orb) from lossless
+    Blender-decoded Capcom source PNGs in `tex_dir`, enforcing clean Premultiplied RGBA (`R,G,B <= A`) on
     color/sprite slots and 1:1 native texel precision on centered DT gauge crops.
     """
     derived_meta: Dict[str, Any] = {}
@@ -155,12 +166,15 @@ def build_ui_derived_textures(tex_dir: Path) -> Dict[str, Any]:
         out[:, :, :3] = np.minimum(out[:, :, :3], a)
         return out, clamped_cnt
 
-    # 1. Slot 14 & 15: Red Orb (pat[68]) & Purple Orb (pat[70]) from ui_2020_06_IAM.png (512x512, already premultiplied)
+    # 1. Slot 14, 15 & 25: Red Orb (pat[68]), Purple Orb (pat[70]) & Blue Orb (pat[72]) from
+    #    ui_2020_06_IAM.png (512x512, already premultiplied). The 4x4 tile grid is indexed
+    #    pat[68 + row * 4 + col]; Blue Orb = tile4 (row 1, col 0) = x=[0..128), y=[128..256).
     orbs_arr = np.array(Image.open(tex_dir / "ui_2020_06_iam.png").convert("RGBA"))
     assert orbs_arr.shape == (512, 512, 4), f"Unexpected ui_2020_06_iam shape: {orbs_arr.shape}"
     for slug, (x0, y0, x1, y1), pat_id in [
         ("ui_red_orb", (0, 0, 128, 128), 68),
         ("ui_purple_orb", (256, 0, 384, 128), 70),
+        ("ui_blue_orb", (0, 128, 128, 256), 72),
     ]:
         tile, clamped = _clamp_premul(orbs_arr[y0:y1, x0:x1])
         Image.fromarray(tile, mode="RGBA").save(tex_dir / f"{slug}.png")
