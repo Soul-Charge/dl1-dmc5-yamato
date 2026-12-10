@@ -2481,56 +2481,114 @@ void ResetJceStateForLevelChange(bool restoreLiveActors = false) {
     g_jce.clickFlash        = 0.0f;
 }
 
-static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDurSec) {
+// Captures every hostile HumanAI inside the JCE domain sphere and freezes it.
+// Candidate sources are UNIONed so a target that the SpatialManager sphere query misses (over-budget
+// result set, actor not yet in the spatial hash, ...) is still picked up through AIManager's own
+// registered-AI vectors:
+//   Source 1: SpatialManager::Sphere query (hits.data / hits.count)
+//   Source 2: AIManager registered-AI vectors (+0x178 master, +0x1A8 / +0x190 active)
+// The union is deduplicated before the (expensive, UAF-sensitive) live-resolution pass.
+static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDurSec, bool logDiag = false) {
     void* sm = GetSpatialMgr();
     if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
 
     float r = g_cfg.jceAttackRadius;
     float sph[4] = {g_jce.originWorld.x, g_jce.originWorld.y + 1.0f, g_jce.originWorld.z, r * r};
-    TtlPtrVec hits{};
-    g_fnSpatialSphere(sm, 0, sph, &hits);
 
-    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 2048) {
-        for (uint32_t i = 0; i < hits.count; ++i) {
-            const uintptr_t eid = reinterpret_cast<uintptr_t>(hits.data[i]);
-            void* e = ResolveLiveRegisteredHumanAi(eid);
-            if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
-                continue;
-            }
-            Vec3 ep{};
-            if (!GetActorPos(e, ep)) continue;
-            float dx = ep.x - g_jce.originWorld.x;
-            float dy = ep.y - g_jce.originWorld.y;
-            float dz = ep.z - g_jce.originWorld.z;
-            float distSq = dx * dx + dz * dz;
-            if (distSq > (r * r) || std::fabs(dy) > 8.0f) continue;
+    std::vector<uintptr_t> cands;
+    cands.reserve(256);
 
-            const uintptr_t hm = SafeReadHealthModPtr(e);
-            bool already = false;
-            for (JceCapturedEntry& prev : g_jce.capturedEnemies) {
-                if (prev.actorId == eid && prev.healthMod == hm) {
-                    prev.distSq = distSq;
-                    already = true;
-                    break;
-                }
+    // --- Source 1: SpatialManager sphere query ---
+    uint32_t spatialHits = 0;
+    {
+        TtlPtrVec hits{};
+        g_fnSpatialSphere(sm, 0, sph, &hits);
+        if (IsValidPtr(hits.data) && hits.count > 0) {
+            spatialHits = hits.count;
+            // Never drop the whole query any more: iterate up to 4096 entries even when the result set
+            // is over budget (the old code silently discarded everything at >= 2048 hits).
+            const uint32_t n = std::min<uint32_t>(hits.count, 4096u);
+            for (uint32_t i = 0; i < n; ++i) {
+                cands.push_back(reinterpret_cast<uintptr_t>(hits.data[i]));
             }
-            if (!already) {
-                // Layer 2: lock native HumanAI::m_IsVIP (+0x15DD = 1) during JCE domain so AIManager's
-                // 28-AI pool cap & relevance decay cannot evict frozen targets mid-sheath!
-                uint8_t origVip = 0;
-                bool vipApplied = false;
-                if (IsReadablePtr(e, 0x15E0)) {
-                    auto* vipByte = reinterpret_cast<uint8_t*>(e) + 0x15DD;
-                    origVip = *vipByte;
-                    *vipByte = 1;
-                    vipApplied = true;
-                }
-                g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false});
-            }
-            ApplyPinOrPull(e, nowSec, pinDurSec, false, {});
         }
+        FreeTtlVec(hits);
     }
-    FreeTtlVec(hits);
+
+    // --- Source 2: AIManager registered-AI vectors (same guards as ResolveLiveRegisteredHumanAi) ---
+    uint32_t vec178 = 0, vec1A8 = 0, vec190 = 0;
+    if (IsReadablePtr(sm, 0x1C0)) {
+        auto appendAiVec = [&](size_t dataOff, size_t cntOff, uint32_t& counter) {
+            const uint32_t cnt = *reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(sm) + cntOff);
+            if (cnt == 0 || cnt > 4096) return;
+            const uintptr_t* arr = *reinterpret_cast<const uintptr_t* const*>(
+                reinterpret_cast<const uint8_t*>(sm) + dataOff);
+            if (!IsReadablePtr(arr, static_cast<size_t>(cnt) * sizeof(uintptr_t))) return;
+            counter = cnt;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                cands.push_back(arr[i]);
+            }
+        };
+        appendAiVec(0x178, 0x180, vec178);
+        appendAiVec(0x1A8, 0x1B0, vec1A8);
+        appendAiVec(0x190, 0x198, vec190);
+    }
+
+    // Deduplicate the union before running the live-resolution / capture pass.
+    std::sort(cands.begin(), cands.end());
+    cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+    const size_t uniqueCands = cands.size();
+
+    uint32_t rejNotLive = 0, rejDead = 0, rejNotHostile = 0, rejRange = 0, rejDy = 0;
+    size_t captured = 0;
+
+    for (uintptr_t eid : cands) {
+        void* e = ResolveLiveRegisteredHumanAi(eid);
+        if (!e) { ++rejNotLive; continue; }
+        if (e == player) { ++rejNotLive; continue; }
+        if (IsEnemyDead(e)) { ++rejDead; continue; }
+        if (!IsHostileToPlayer(player, e)) { ++rejNotHostile; continue; }
+        Vec3 ep{};
+        if (!GetActorPos(e, ep)) { ++rejNotLive; continue; }
+        float dx = ep.x - g_jce.originWorld.x;
+        float dy = ep.y - g_jce.originWorld.y;
+        float dz = ep.z - g_jce.originWorld.z;
+        float distSq = dx * dx + dz * dz;
+        if (distSq > (r * r)) { ++rejRange; continue; }
+        if (std::fabs(dy) > 8.0f) { ++rejDy; continue; }
+
+        const uintptr_t hm = SafeReadHealthModPtr(e);
+        bool already = false;
+        for (JceCapturedEntry& prev : g_jce.capturedEnemies) {
+            if (prev.actorId == eid && prev.healthMod == hm) {
+                prev.distSq = distSq;
+                already = true;
+                break;
+            }
+        }
+        if (!already) {
+            // Layer 2: lock native HumanAI::m_IsVIP (+0x15DD = 1) during JCE domain so AIManager's
+            // 28-AI pool cap & relevance decay cannot evict frozen targets mid-sheath!
+            uint8_t origVip = 0;
+            bool vipApplied = false;
+            if (IsReadablePtr(e, 0x15E0)) {
+                auto* vipByte = reinterpret_cast<uint8_t*>(e) + 0x15DD;
+                origVip = *vipByte;
+                *vipByte = 1;
+                vipApplied = true;
+            }
+            g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false});
+        }
+        ApplyPinOrPull(e, nowSec, pinDurSec, false, {});
+        ++captured;
+    }
+
+    if (logDiag) {
+        LogMsg("JCE CaptureDiag: r=%.1fm spatial=%u aiVec=(%u,%u,%u) uniq=%zu captured=%zu rej(notLive=%u dead=%u notHost=%u range=%u dy=%u)",
+               r, spatialHits, vec178, vec1A8, vec190, uniqueCands, captured,
+               rejNotLive, rejDead, rejNotHostile, rejRange, rejDy);
+    }
 }
 
 // Initial shockwave push on entering ChargeDomain: shoves close-range zombies out of grab/interrupt range
@@ -2603,7 +2661,8 @@ static void JceChargeProximityGuard(void* player, double nowSec) {
 
 static void JceApplyStormTick1HpLock(void* wmc, void* player, double nowSec) {
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
-    JceCaptureAndFreezeInSphere(player, nowSec, 3.6f);
+    // Phase 3 storm tick re-capture: diagnostics OFF (keeps the log clean).
+    JceCaptureAndFreezeInSphere(player, nowSec, 3.6f, /*logDiag=*/false);
 
     float bodyDmg = YamatoProgression::GetCurrentBodyDamage();
     int   nHits   = std::max(1, g_cfg.jceStormHits);
@@ -2729,7 +2788,8 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             PlaySfx(g_sfx.jceBurstStart, 1.0f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDashVanish, 0.92f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDarkVoid,   0.95f, 1.0f, kTagJceStorm);
-            JceCaptureAndFreezeInSphere(player, nowSec, 4.5f);
+            // Phase 2 Burst Lock: capture with diagnostics ON (one concise CaptureDiag line).
+            JceCaptureAndFreezeInSphere(player, nowSec, 4.5f, /*logDiag=*/true);
             LogMsg("JCE Phase 2 BURST LOCKED: consumed 10 DT, captured=%zu (VIP-locked) origin=(%.1f,%.1f,%.1f)",
                    g_jce.capturedEnemies.size(), g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z);
         }

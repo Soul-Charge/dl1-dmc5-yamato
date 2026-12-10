@@ -917,6 +917,14 @@ bool                g_ready = false;
 uint32_t            g_eclipseSeed     = 0;
 Vec3                g_eclipseWorldPos = {0.0f, 0.0f, 0.0f};
 
+// Read-only depth-stencil state for the Layer 4 "occluded silhouette" pass of the blue flame wall.
+// DepthEnable=TRUE, DepthWriteMask=ZERO, DepthFunc=GREATER -> the fragment passes ONLY where the
+// domain wall sits BEHIND cars / obstacles already present in the depth buffer, revealing the 40m
+// ring as a faint translucent blue ghost instead of looking severed at waist height.
+// Against a cleared 1.0f depth buffer GREATER is always FALSE, so it can never double-brighten
+// the normal unoccluded (LESS_EQUAL) wall draw.
+ID3D11DepthStencilState* g_dss3DReadOnlyOccluded = nullptr;
+
 // =========================================================================
 // Math & Deterministic Hash Helpers
 // =========================================================================
@@ -1181,9 +1189,12 @@ void FlushRibbons3D(const SharedResources& r, const Mtx44& vp,
 void DrawDomainPass(const SharedResources& r, const RenderFrameSnapshot& snap,
                     int mode, const Vec3& origin, float radius, float innerRadius,
                     float heightOrAmp, float alpha,
-                    float tr, float tg, float tb, float glowMul, bool additive) {
+                    float tr, float tg, float tb, float glowMul, bool additive,
+                    bool occludedPass = false) {
     if (!g_vsDomain || !g_psDomain || !g_cbDomain || !r.vbPipe || !r.ibPipe || r.pipeIdxCnt == 0) return;
     if (alpha <= 0.004f) return;
+    // Occluded-silhouette pass needs its own GREATER depth state; bail out safely if it is missing.
+    if (occludedPass && !g_dss3DReadOnlyOccluded) return;
 
     ID3D11ShaderResourceView* fracSrv  = r.srvFractal ? r.srvFractal : r.srvCaustics;
     ID3D11ShaderResourceView* causSrv  = r.srvCaustics ? r.srvCaustics : fracSrv;
@@ -1233,7 +1244,7 @@ void DrawDomainPass(const SharedResources& r, const RenderFrameSnapshot& snap,
     r.ctx->PSSetShaderResources(0, 3, srvs);
     r.ctx->PSSetSamplers(0, 1, &r.sampWrap);
     r.ctx->OMSetBlendState(additive ? r.blendAdd : r.blendAlpha, zeroBF, 0xFFFFFFFF);
-    r.ctx->OMSetDepthStencilState(r.dss3DReadOnly, 0);
+    r.ctx->OMSetDepthStencilState(occludedPass ? g_dss3DReadOnlyOccluded : r.dss3DReadOnly, 0);
     r.ctx->RSSetState(r.rsNoCull);
     r.ctx->DrawIndexed(r.pipeIdxCnt, 0, 0);
 
@@ -1925,6 +1936,34 @@ bool Init(ID3D11Device* dev, FnD3DCompile fnCompile) {
     };
 
     ID3DBlob* bRib = nullptr;
+
+    // Read-only depth-stencil state for the Layer 4 occluded-silhouette pass of the blue flame wall.
+    // DepthEnable = TRUE, DepthWriteMask = ZERO, DepthFunc = GREATER, StencilEnable = FALSE.
+    // GREATER passes ONLY where the domain wall is behind cars / obstacles; against a cleared 1.0f
+    // depth buffer (depth compositing fallback) GREATER is always FALSE, so it never double-brightens.
+    {
+        D3D11_DEPTH_STENCIL_DESC dsd{};
+        dsd.DepthEnable                  = TRUE;
+        dsd.DepthWriteMask               = D3D11_DEPTH_WRITE_MASK_ZERO;
+        dsd.DepthFunc                    = D3D11_COMPARISON_GREATER;
+        dsd.StencilEnable                = FALSE;
+        dsd.StencilReadMask              = D3D11_DEFAULT_STENCIL_READ_MASK;
+        dsd.StencilWriteMask             = D3D11_DEFAULT_STENCIL_WRITE_MASK;
+        dsd.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+        dsd.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+        dsd.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_KEEP;
+        dsd.FrontFace.StencilFunc        = D3D11_COMPARISON_ALWAYS;
+        dsd.BackFace.StencilFailOp       = D3D11_STENCIL_OP_KEEP;
+        dsd.BackFace.StencilDepthFailOp  = D3D11_STENCIL_OP_KEEP;
+        dsd.BackFace.StencilPassOp       = D3D11_STENCIL_OP_KEEP;
+        dsd.BackFace.StencilFunc         = D3D11_COMPARISON_ALWAYS;
+        HRESULT hrDss = dev->CreateDepthStencilState(&dsd, &g_dss3DReadOnlyOccluded);
+        if (FAILED(hrDss)) {
+            g_dss3DReadOnlyOccluded = nullptr;
+            LogMsg("JCE occluded silhouette DSS create failed hr=0x%08lX", static_cast<unsigned long>(hrDss));
+        }
+    }
+
     bool ok =
         compileVS(kShaderJceDomainSrc, "VS_JceDomain", &g_vsDomain, nullptr) &&
         compilePS(kShaderJceDomainSrc, "PS_JceDomain", &g_psDomain) &&
@@ -1999,6 +2038,7 @@ void Shutdown() {
     SafeRelease(g_vbRibbon); SafeRelease(g_cbRibbon);
     SafeRelease(g_vsMirror); SafeRelease(g_psMirror); SafeRelease(g_cbMirror);
     SafeRelease(g_vsPost);   SafeRelease(g_psPost);   SafeRelease(g_cbPost);
+    SafeRelease(g_dss3DReadOnlyOccluded);
     for (int i = 0; i < kNumPrismShapes; ++i) {
         SafeRelease(g_prismMeshes[i].vb);
         SafeRelease(g_prismMeshes[i].ib);
@@ -2056,10 +2096,11 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
             float coneOut = 2.0f + (fieldR + 2.5f) * bEase;
             float coneIn  = 0.35f + 2.2f * bt;
 
-            // Dual overlapping shallow radial aurora cones (slight upward tilt + horizontal sweep, ZERO vertical pillars!)
-            DrawDomainPass(r, snap, 1, {orig.x, orig.y + 0.95f, orig.z}, coneOut, coneIn, 3.6f, bEnv * 0.82f,
+            // Dual overlapping shallow radial aurora cones (ground-hugging: sit on the floor instead
+            // of floating at waist height, slight upward tilt + horizontal sweep, ZERO vertical pillars!)
+            DrawDomainPass(r, snap, 1, {orig.x, orig.y + 0.25f, orig.z}, coneOut, coneIn, 3.6f, bEnv * 0.82f,
                            0.86f, 0.96f, 1.0f, 1.60f, true);
-            DrawDomainPass(r, snap, 1, {orig.x, orig.y + 0.55f, orig.z}, coneOut * 1.06f, coneIn * 0.7f, 1.3f, bEnv * 0.68f,
+            DrawDomainPass(r, snap, 1, {orig.x, orig.y + 0.12f, orig.z}, coneOut * 1.06f, coneIn * 0.7f, 1.3f, bEnv * 0.68f,
                            0.76f, 0.92f, 1.0f, 1.45f, true);
 
             // 44 True-3D Radial Volumetric Aurora Stream Rays shooting outward from player torso in 360 deg!
@@ -2096,6 +2137,17 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
         // Layer 4 (0.26..1.80s): Low, intense boiling Boss pl0300 blue flame ring barrier (H = 2.9m / 4.6m, exact F048-F095!)
         if (el >= 0.26f) {
             float wallIn = std::min(1.0f, (el - 0.26f) / 0.28f);
+
+            // Layer 4a: Occluded silhouette pass (DepthFunc = GREATER, no depth write).
+            // Only the fragments hidden behind cars / walls are drawn, so a faint translucent blue
+            // ghost of the ring still shows through and reads as rooted on the ground instead of
+            // looking severed at waist height. Uses the exact same radii / heights as the main wall.
+            DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.15f, orig.z}, curR, 0.0f, 2.95f, 0.20f * wallIn,
+                           0.52f, 0.92f, 1.0f, 1.05f, true, /*occludedPass=*/true);
+            DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.10f, orig.z}, curR + 0.45f, 0.0f, 4.65f, 0.09f * wallIn,
+                           0.24f, 0.58f, 1.0f, 0.90f, true, /*occludedPass=*/true);
+
+            // Layer 4b: Unoccluded main wall (LESS_EQUAL, depth-tested, no depth write) — unchanged.
             DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.15f, orig.z}, curR, 0.0f, 2.95f, 0.94f * wallIn,
                            0.52f, 0.92f, 1.0f, 1.85f, true);
             DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.10f, orig.z}, curR + 0.45f, 0.0f, 4.65f, 0.36f * wallIn,
