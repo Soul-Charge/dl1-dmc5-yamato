@@ -15,6 +15,7 @@
 #include "yamato_portal_engine.h"
 #include "yamato_progression.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -60,8 +61,14 @@ constexpr float kWarpRampSec    = 0.35f;
 constexpr float kWarpOutDelay   = 0.20f;
 constexpr float kWarpOutDelayFast = 0.24f; // first snap hit solid ground: brief mask dwell
 constexpr float kWarpFadeOutSec = 0.25f;
-constexpr float kWarpRetrySec   = 1.60f;
-constexpr float kWarpHoldAltitude = 60.0f; // safe hover above the waypoint while the chunk streams in
+constexpr float kWarpRetrySec      = 2.20f; // max streaming hover timeout
+constexpr float kWarpStreamDist    = 80.0f;  // horizontal distance above which we MUST hover first
+constexpr float kWarpHoldOffset    = 95.0f;  // hover offset above wp.y (max(wp.y+95, 150))
+constexpr float kWarpMinStreamSec  = 0.45f;  // minimum streaming settle time on far warps
+constexpr float kWarpProbeInterval = 0.10f;  // poll interval during streaming hover
+constexpr int   kWarpStableNeeded  = 3;      // consecutive consistent height probes before landing
+constexpr float kLandGuardDur      = 1.50f;  // post-land anti-clip monitor duration
+constexpr float kLandGuardInterval = 0.15f;  // post-land anti-clip poll interval
 constexpr float kExitBehind     = 0.95f;
 
 PolyAudioPool* g_audio  = nullptr;
@@ -99,6 +106,16 @@ struct Runtime {
     Vec3  portalPos{};
     Vec3  portalFwd{ 0.0f, 0.0f, -1.0f };
     Vec3  portalRight{ 1.0f, 0.0f, 0.0f };
+    // Far-warp streaming state (reset by `g_rt = Runtime{}` in ResetRuntime).
+    Vec3  warpOrigin{};        // camera position when the warp started
+    bool  warpFarStream   = false; // destination chunk is not loaded yet
+    float warpProbeAccum  = 0.0f;  // time since the last streaming probe
+    int   warpStableCount = 0;     // consecutive consistent height probes
+    bool  warpHasBest     = false; // a ground candidate was already seen
+    Vec3  warpBestPos{};         // highest consistent ground candidate
+    float landGuardTimer  = 0.0f;  // post-land anti-clip monitor remaining
+    float landGuardAccum  = 0.0f;  // post-land anti-clip poll accumulator
+    Vec3  landedPos{};            // ground position the player was dropped on
 };
 Runtime g_rt;
 
@@ -305,22 +322,42 @@ void TickWarp(void* playerDI, float dt) {
     r.warpAlpha = Clamp01(r.warpAlpha + dt / kWarpRampSec);
     if (r.warpAlpha < 0.92f) return;
 
-    // Safe hover above the marker while the far chunk streams in: the player must
-    // never free-fall through a wall. The old +28m drop landed *inside* a building
-    // cavity (waypoint inside the 78m tower void) and clipped through the walls.
-    const Vec3 hold{ r.wp.x, r.wp.y + kWarpHoldAltitude, r.wp.z };
+    // Hover altitude: stay above hills/bridges but inside the DL1 near-field
+    // physics streaming radius so the destination chunk actually loads.
+    float holdY = std::max(r.wp.y + kWarpHoldOffset, 150.0f);
+    if (r.warpHasBest) holdY = std::max(holdY, r.warpBestPos.y + 45.0f);
+    const Vec3 hold{ r.wp.x, holdY, r.wp.z };
 
     if (!r.warpPlaced) {
+        if (r.warpFarStream) {
+            // The destination chunk is not loaded yet: teleport to the hover
+            // point FIRST so DL1 streams it in around the player. Never raycast
+            // the ground from the old location (it would hit nothing or a
+            // stale collision shell and drop the player under the terrain).
+            PE::TeleportPlayer(playerDI, hold);
+            PE::GrantFallImmunity(playerDI, 6.0f);
+            r.warpPlaced = true;
+            r.warpLanded = false;
+            r.warpTimer = 0.0f;
+            r.warpProbeAccum = 0.0f;
+            LogMsg("[Portal] stream_hover wp=(%.1f,%.1f,%.1f) hold=(%.1f,%.1f,%.1f)",
+                   r.wp.x, r.wp.y, r.wp.z, hold.x, hold.y, hold.z);
+            return;
+        }
+        // Near waypoint (<= kWarpStreamDist): the chunk is already loaded.
         Vec3 land{};
         const bool hit = PE::ResolveWaypointGround(r.wp, land);
         if (hit && PE::TeleportPlayer(playerDI, land)) {
             PE::GrantFallImmunity(playerDI, 5.0f);
             r.warpLanded = true;
             r.warpFirstHit = true; // solid ground on the first snap: short mask dwell
+            r.landedPos = land;
+            r.landGuardTimer = kLandGuardDur;
+            r.landGuardAccum = 0.0f;
             LogMsg("[Portal] land snap=1 wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
                    r.wp.x, r.wp.y, r.wp.z, land.x, land.y, land.z);
-        } else { // no ground yet (chunk not streamed in): hover safely and retry
-            PE::TeleportPlayer(playerDI, hold); // also zeroes the walk velocity
+        } else { // no ground yet: hover safely and retry
+            PE::TeleportPlayer(playerDI, hold);
             PE::GrantFallImmunity(playerDI, 5.0f);
             r.warpLanded = false;
             LogMsg("[Portal] land snap=0 wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
@@ -330,26 +367,88 @@ void TickWarp(void* playerDI, float dt) {
         r.warpTimer  = 0.0f;
         return;
     }
-    if (!r.warpLanded) { // far waypoint: chunk may still be loading, poll up to 1.6s
+    if (!r.warpLanded) { // far waypoint: chunk may still be loading, poll up to kWarpRetrySec
         r.warpTimer += dt;
-        Vec3 land{};
-        const bool hit = PE::ResolveWaypointGround(r.wp, land);
-        if (hit && PE::TeleportPlayer(playerDI, land)) {
-            PE::GrantFallImmunity(playerDI, 5.0f);
-            r.warpLanded = true;
-            r.warpTimer  = 0.0f;
-            LogMsg("[Portal] land snap=1 wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
-                   r.wp.x, r.wp.y, r.wp.z, land.x, land.y, land.z);
-        } else {
-            // Keep the player pinned at the safe hover altitude (fall velocity zeroed
-            // by TeleportPlayer, fall immunity refreshed) until the chunk's
-            // collision shows up — never let him fall through the geometry.
-            PE::TeleportPlayer(playerDI, hold);
-            PE::GrantFallImmunity(playerDI, 5.0f);
-            if (r.warpTimer >= kWarpRetrySec) {
+        r.warpProbeAccum += dt;
+
+        // Keep the player pinned at the safe hover altitude BEFORE any landing
+        // decision: the ground probe is only trustworthy once the destination
+        // chunk streamed in, and the player must never free-fall through it.
+        PE::TeleportPlayer(playerDI, hold);
+        PE::GrantFallImmunity(playerDI, 6.0f);
+
+        const bool nearFirstProbe = (!r.warpFarStream && r.warpStableCount == 0);
+        const bool intervalDue    = (r.warpProbeAccum >= kWarpProbeInterval);
+        if (nearFirstProbe || intervalDue) {
+            r.warpProbeAccum = 0.0f;
+            if (!r.warpFarStream) ++r.warpStableCount; // near: one-shot immediate probe
+            Vec3 cand{};
+            if (PE::ResolveWaypointGround(r.wp, cand)) {
+                if (!r.warpFarStream) {
+                    // Near waypoint: the chunk is loaded, land immediately.
+                    if (PE::TeleportPlayer(playerDI, cand)) {
+                        PE::GrantFallImmunity(playerDI, 5.0f);
+                        r.warpLanded = true;
+                        r.warpTimer = 0.0f;
+                        r.landedPos = cand;
+                        r.landGuardTimer = kLandGuardDur;
+                        r.landGuardAccum = 0.0f;
+                        LogMsg("[Portal] land snap=1 wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
+                               r.wp.x, r.wp.y, r.wp.z, cand.x, cand.y, cand.z);
+                        return;
+                    }
+                } else {
+                    if (!r.warpHasBest || cand.y > r.warpBestPos.y + 0.35f) {
+                        // A higher surface just streamed in (bridge / road deck over
+                        // the base terrain): adopt it, restart the stability count.
+                        r.warpBestPos = cand;
+                        r.warpHasBest = true;
+                        r.warpStableCount = 1;
+                    } else if (std::fabs(cand.y - r.warpBestPos.y) <= 0.35f) {
+                        r.warpStableCount++;
+                        // Keep the higher of the two within tolerance: never dip under slopes.
+                        if (cand.y > r.warpBestPos.y) r.warpBestPos = cand;
+                    } else {
+                        // A lower hit after a higher one: ignore the transient, keep the best.
+                        r.warpStableCount++;
+                    }
+                    if (r.warpTimer >= kWarpMinStreamSec && r.warpStableCount >= kWarpStableNeeded) {
+                        if (PE::TeleportPlayer(playerDI, r.warpBestPos)) {
+                            PE::GrantFallImmunity(playerDI, 5.0f);
+                            r.warpLanded = true;
+                            r.warpTimer = 0.0f;
+                            r.landedPos = r.warpBestPos;
+                            r.landGuardTimer = kLandGuardDur;
+                            r.landGuardAccum = 0.0f;
+                            LogMsg("[Portal] land snap=1 streamed=%.2fs stable=%d wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
+                                   r.warpTimer, r.warpStableCount, r.wp.x, r.wp.y, r.wp.z,
+                                   r.warpBestPos.x, r.warpBestPos.y, r.warpBestPos.z);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Timeout: the chunk never produced a usable surface.
+        if (r.warpTimer >= kWarpRetrySec) {
+            if (r.warpHasBest && PE::TeleportPlayer(playerDI, r.warpBestPos)) {
+                PE::GrantFallImmunity(playerDI, 5.0f);
                 r.warpLanded = true;
-                r.warpTimer  = 0.0f;
-                LogMsg("[Portal] land snap=0 wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
+                r.warpTimer = 0.0f;
+                r.landedPos = r.warpBestPos;
+                r.landGuardTimer = kLandGuardDur;
+                r.landGuardAccum = 0.0f;
+                LogMsg("[Portal] land snap=1 timeout_best wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
+                       r.wp.x, r.wp.y, r.wp.z, r.warpBestPos.x, r.warpBestPos.y, r.warpBestPos.z);
+            } else {
+                PE::GrantFallImmunity(playerDI, 6.0f);
+                r.warpLanded = true;
+                r.warpTimer = 0.0f;
+                r.landedPos = hold;
+                r.landGuardTimer = kLandGuardDur;
+                r.landGuardAccum = 0.0f;
+                LogMsg("[Portal] land snap=0 timeout_hold wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
                        r.wp.x, r.wp.y, r.wp.z, hold.x, hold.y, hold.z);
             }
         }
@@ -517,9 +616,22 @@ void Tick(void* playerDI, void* wmc, bool holdingYamato, bool menuActive, bool a
             r.warpPlaced = r.warpLanded = r.warpFirstHit = false;
             r.exitPlaced = false;
             r.warpTimer = 0.0f;
+            // Far destinations (> kWarpStreamDist horizontally) are not streamed
+            // in yet: the ground must NOT be raycast from the old location.
+            r.warpOrigin = { camPos[0], camPos[1], camPos[2] };
+            const float wdx   = r.wp.x - r.warpOrigin.x;
+            const float wdz   = r.wp.z - r.warpOrigin.z;
+            const float wdist = std::sqrt(wdx * wdx + wdz * wdz);
+            r.warpFarStream  = (wdx * wdx + wdz * wdz) > (kWarpStreamDist * kWarpStreamDist);
+            r.warpProbeAccum  = 0.0f;
+            r.warpStableCount = 0;
+            r.warpHasBest     = false;
+            r.warpBestPos     = {};
+            r.landGuardTimer  = 0.0f;
+            r.landGuardAccum  = 0.0f;
             g_inputLocked.store(true, std::memory_order_relaxed);
-            LogMsg("[Portal] warp snap=0 wp=(%.1f,%.1f,%.1f) land=(0.0,0.0,0.0)",
-                   r.wp.x, r.wp.y, r.wp.z);
+            LogMsg("[Portal] warp snap=0 far=%d dist=%.0f wp=(%.1f,%.1f,%.1f)",
+                   r.warpFarStream ? 1 : 0, wdist, r.wp.x, r.wp.y, r.wp.z);
             EnterPhase(kWarp);
             break;
         }
@@ -571,6 +683,31 @@ void Tick(void* playerDI, void* wmc, bool holdingYamato, bool menuActive, bool a
     default:
         ResetRuntime();
         break;
+    }
+
+    // ---- Post-land anti-clip rescue guard ----------------------------------
+    // A surface that streams in late can leave the player under the terrain:
+    // re-probe the ground and pull him back up when the real ground is above him.
+    if (r.landGuardTimer > 0.0f && (r.phase == kExit || r.phase == kCollapse)) {
+        r.landGuardTimer -= dt;
+        r.landGuardAccum += dt;
+        if (r.landGuardAccum >= kLandGuardInterval) {
+            r.landGuardAccum = 0.0f;
+            const bool airOrDropped = (!PE::IsPlayerOnGround(playerDI)) ||
+                                      (camPos[1] < r.landedPos.y - 1.5f);
+            if (airOrDropped) {
+                Vec3 rescue{};
+                if (PE::ResolveWaypointGround(r.wp, rescue) &&
+                    rescue.y > camPos[1] + 0.5f) {
+                    if (PE::TeleportPlayer(playerDI, rescue)) {
+                        PE::GrantFallImmunity(playerDI, 4.0f);
+                        r.landedPos = rescue;
+                        LogMsg("[Portal] rescue_ground camY=%.1f -> land=(%.1f,%.1f,%.1f)",
+                               camPos[1], rescue.x, rescue.y, rescue.z);
+                    }
+                }
+            }
+        }
     }
 
     if (r.phase < kSlashV || r.phase > kTear) { // zero the impulses outside the ritual
