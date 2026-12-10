@@ -62,8 +62,8 @@ struct YamatoConfig {
     float jcePressDelaySec       = 0.22f;  // Anti-tap hold filter before starting ChargeDomain & voice/VFX
     float jceChargeSec           = 1.80f;  // Phase 1 hold duration before auto-locking into Phase 2..6
     float jceRequiredDtRunes     = 10.0f;  // Requires full 10-rune DT bar; consumes all 10 runes
-    float jceAttackRadius        = 15.0f;  // Core spatial slash & freeze radius (meters)
-    float jceFieldRadius         = 30.0f;  // Ice-blue cylindrical domain wall visual radius (meters)
+    float jceAttackRadius        = 30.0f;  // Core spatial slash & freeze radius (meters) — actual hit range
+    float jceFieldRadius         = 40.0f;  // Ice-blue cylindrical domain wall visual radius (meters) — barrier visuals only
     int   jceStormHits           = 8;      // Phase 3 multi-hit slash count (clamped to 1 HP until Phase 5)
     float jceStormTotalDmgMul    = 12.0f;  // Total Phase 3 multiplier across all storm hits
     float jceFinisherDmgMul      = 20.0f;  // Phase 5 sheath-click shatter finisher multiplier (total 32.0x)
@@ -88,7 +88,7 @@ struct YamatoConfig {
     // Mirage Blades (Damage driven by YamatoProgression 12-tier table; stuck-on-wall 2.0s)
     float mirageFixedDamage        = 360.0f; // DEPRECATED (silent compat only; combat uses kMirageDmg[lv-1])
     bool  mirageScaleWithResonance = false;  // DEPRECATED (silent compat only; combat never scales with resonance)
-    float mirageNormalCooldownSec  = 0.18f;  // Spec locked: 0.18s normal shot CD (max ~5.5 shots/s)
+    float mirageNormalCooldownSec  = 0.12f;  // Spec locked: 0.12s normal shot CD (max ~8.3 shots/s = 1.5x of the 0.18s / ~5.6 shots/s cap)
     float mirageWallStickSec       = 2.0f;   // Disappear 2.0s after hitting wall/ground
     float mirageEnemyStickSec      = 3.5f;   // Disappear after 3.5s OR immediately on zombie death!
     float mirageProjectileSpeed    = 46.0f;  // m/s

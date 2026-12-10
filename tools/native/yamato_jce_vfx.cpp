@@ -1280,6 +1280,9 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     const float el  = jce.phaseElSec;
     const uint32_t seed = jce.seed;
     const Vec3 orig = jce.originWorld;
+    // Phase 3 storm = the actual spatial slashes that deal the Phase-3 damage, so its spread stays
+    // bound to the real hit radius (jce.attackRadius, 30m). Only the Phase-1 barrier/dome visuals use
+    // jce.fieldRadius (40m).
     const float atkR = std::max(8.0f, jce.attackRadius);
 
     // High-sky 3D dimensional eclipse anchor (exact F132-F166!)
@@ -2007,7 +2010,11 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
     if (!g_ready || !snap.hasCamera) return;
     const auto& jce = snap.jce;
     const Vec3 orig = jce.originWorld;
-    const float atkR = std::max(10.0f, jce.attackRadius);
+    // Barrier / dome VISUAL radius: driven by jce.fieldRadius (40m default) so the ice-blue
+    // cylindrical domain wall, ground mist ring, aurora cone and ground sparks all read at the
+    // full 40m field size. The real hit / freeze range stays g_cfg.jceAttackRadius (30m) in
+    // yamato_combat.cpp — this file never decides who gets hit.
+    const float fieldR = std::max(10.0f, jce.fieldRadius > 0.1f ? jce.fieldRadius : jce.attackRadius);
     const Vec3 camF = snap.camFwd;
     const Vec3 camR = snap.camRight;
     const Vec3 camU = VNorm(VCross(camF, camR), {0.0f, 1.0f, 0.0f});
@@ -2016,14 +2023,14 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
         const float el = jce.phaseElSec;
         const float expandP = std::min(1.0f, el / 0.48f);
         const float easeOut = 1.0f - (1.0f - expandP) * (1.0f - expandP) * (1.0f - expandP);
-        const float curR = 1.2f + (atkR - 1.2f) * easeOut;
+        const float curR = 1.2f + (fieldR - 1.2f) * easeOut;
 
         // Layer 1 (0.00..0.46s): Smooth ground-skimming rolling ice-mist wave ring (exact F004-F008, NO zigzag!)
         if (el < 0.46f) {
             float wt = el / 0.46f;
             float wEase = 1.0f - (1.0f - wt) * (1.0f - wt) * (1.0f - wt);
             float wAlpha = (1.0f - wt * wt) * 0.92f;
-            float rOut = 1.4f + (atkR + 1.5f) * wEase;
+            float rOut = 1.4f + (fieldR + 1.5f) * wEase;
             float rIn  = std::max(0.4f, rOut - 4.2f);
             DrawDomainPass(r, snap, 2, orig, rOut, rIn, 0.92f * (1.0f - 0.30f * wt), wAlpha,
                            0.75f, 0.94f, 1.0f, 1.45f, true);
@@ -2046,7 +2053,7 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
             float bt = (el - 0.06f) / 0.50f;
             float bEase = 1.0f - (1.0f - bt) * (1.0f - bt);
             float bEnv = std::sin(bt * kPi);
-            float coneOut = 2.0f + (atkR + 2.5f) * bEase;
+            float coneOut = 2.0f + (fieldR + 2.5f) * bEase;
             float coneIn  = 0.35f + 2.2f * bt;
 
             // Dual overlapping shallow radial aurora cones (slight upward tilt + horizontal sweep, ZERO vertical pillars!)

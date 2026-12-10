@@ -464,8 +464,9 @@ void LoadConfig() {
     g_cfg.jcePressDelaySec      = std::max(0.05f, std::min(0.60f, ReadIniFloat("JudgementCutEnd", "PressDelaySec", 0.22f)));
     g_cfg.jceChargeSec          = std::max(0.8f, std::min(3.0f, ReadIniFloat("JudgementCutEnd", "ChargeSec", 1.80f)));
     g_cfg.jceRequiredDtRunes    = std::max(1.0f, std::min(10.0f, ReadIniFloat("JudgementCutEnd", "RequiredDtRunes", 10.0f)));
-    g_cfg.jceAttackRadius       = std::max(5.0f, std::min(40.0f, ReadIniFloat("JudgementCutEnd", "AttackRadius", 15.0f)));
-    g_cfg.jceFieldRadius        = std::max(10.0f, std::min(60.0f, ReadIniFloat("JudgementCutEnd", "FieldRadius", 30.0f)));
+    // JCE radii: AttackRadius = real hit/freeze range (30m); FieldRadius = barrier/dome visual radius (40m).
+    g_cfg.jceAttackRadius       = std::max(5.0f, std::min(50.0f, ReadIniFloat("JudgementCutEnd", "AttackRadius", 30.0f)));
+    g_cfg.jceFieldRadius        = std::max(10.0f, std::min(60.0f, ReadIniFloat("JudgementCutEnd", "FieldRadius", 40.0f)));
     g_cfg.jceStormHits          = std::max(1, std::min(16, ReadIniInt("JudgementCutEnd", "StormHits", 8)));
     g_cfg.jceStormTotalDmgMul   = std::max(0.5f, ReadIniFloat("JudgementCutEnd", "StormTotalDmgMul", 12.0f));
     g_cfg.jceFinisherDmgMul     = std::max(1.0f, ReadIniFloat("JudgementCutEnd", "FinisherDmgMul", 20.0f));
@@ -499,7 +500,7 @@ void LoadConfig() {
     // Legacy fields silently accepted for backwards INI compatibility (no effect on combat damage)
     g_cfg.mirageFixedDamage        = ReadIniFloat("MirageBlades", "FixedDamage", 360.0f);
     g_cfg.mirageScaleWithResonance = ReadIniInt("MirageBlades", "ScaleWithResonance", 0) != 0;
-    g_cfg.mirageNormalCooldownSec  = std::max(0.05f, std::min(1.0f, ReadIniFloat("MirageBlades", "NormalCooldownSec", 0.18f)));
+    g_cfg.mirageNormalCooldownSec  = std::max(0.05f, std::min(1.0f, ReadIniFloat("MirageBlades", "NormalCooldownSec", 0.12f)));
     g_cfg.mirageWallStickSec       = ReadIniFloat("MirageBlades", "WallStickSec", 2.0f);
     g_cfg.mirageEnemyStickSec      = ReadIniFloat("MirageBlades", "EnemyStickSec", 3.5f);
     g_cfg.mirageProjectileSpeed    = ReadIniFloat("MirageBlades", "ProjectileSpeed", 46.0f);

@@ -115,8 +115,8 @@ struct JceRenderState {
     float    phaseElSec   = 0.0f;  // seconds elapsed in current phase
     float    totalElSec   = 0.0f;  // seconds elapsed since Phase 1 start
     Vec3     originWorld  = {0.0f, 0.0f, 0.0f}; // player feet world position
-    float    attackRadius = 15.0f;
-    float    fieldRadius  = 30.0f;
+    float    attackRadius = 30.0f; // actual hit/freeze radius (meters)
+    float    fieldRadius  = 40.0f; // barrier / dome visual radius (meters)
     uint32_t seed         = 0;
     float    flashAlpha   = 0.0f;  // Phase 1/2/5 screen flash intensity (0..1)
     float    clickFlash   = 0.0f;  // Phase 5 Noto cross-starburst intensity (0..1)
