@@ -3,7 +3,7 @@
 """
 build_yamato_textures.py -- Build & offline-verify DL1 3-part textures (0x20/0x21/0x22)
 and ABDM materials for DMC5 Yamato (cold tamahagane steel + antique bronze-gold tsuba +
-golden silk tsuka-ito cord) AND Vergil dimensional slash FX textures (strict 0-border).
+white silk tsuka-ito wrap + gold-carved hilt meyon) AND Vergil dimensional slash FX textures (strict 0-border).
 """
 
 from __future__ import annotations
@@ -51,15 +51,37 @@ def paste_with_clamp_pad(canvas: np.ndarray, patch: np.ndarray, x0: int, y0: int
             canvas[y0 + ph - 1 + d, xl:xr] = canvas[y0 + ph - 1, xl:xr]
 
 
+def load_rgba_resize_no_premul(path: Path, size: Tuple[int, int]) -> np.ndarray:
+    """Load an RGBA image and resize it WITHOUT alpha premultiplication.
+
+    Pillow's RGBA resize() premultiplies RGB by A internally, so fully transparent
+    texels (A=0) collapse to black. The DMC5 Yamato white tsuka-ito hilt wrap ships
+    as ALBM non-metal pixels with A=0 and white/ivory RGB, so the premultiplied
+    path blackened the whole wrap (RGB ~ [3,3,3]). Resizing RGB and A as two
+    independent channel groups keeps the wrap's true base color intact.
+
+    Returns a (H, W, 4) np.float32 array in the source's 0..255 range.
+    """
+    with Image.open(str(path)) as im:
+        rgba = im.convert("RGBA")
+        ch = rgba.split()
+        rgb = Image.merge("RGB", ch[:3]).resize(size, Image.LANCZOS)
+        alpha = ch[3].resize(size, Image.LANCZOS)
+        out = np.zeros((size[1], size[0], 4), dtype=np.float32)
+        out[:, :, :3] = np.asarray(rgb, dtype=np.float32)
+        out[:, :, 3] = np.asarray(alpha, dtype=np.float32)
+        return out
+
+
 def build_yamato_weapon_maps(tex_dir: Path) -> Dict[str, Tuple[Image.Image, int, bool]]:
     """Compose unified 1024x1024 m000 + m001 PBR conductor maps for DL1 wn_sword_scifi shader."""
-    albm0 = np.array(Image.open(str(tex_dir / "wp03_000_ALBM.png")).convert("RGBA").resize((752, 1024), Image.LANCZOS), dtype=np.float32)
-    nrmr0 = np.array(Image.open(str(tex_dir / "wp03_000_NRMR.png")).convert("RGBA").resize((752, 1024), Image.LANCZOS), dtype=np.float32)
-    atos0 = np.array(Image.open(str(tex_dir / "wp03_000_ATOS.png")).convert("RGBA").resize((752, 1024), Image.LANCZOS), dtype=np.float32)
+    albm0 = load_rgba_resize_no_premul(tex_dir / "wp03_000_ALBM.png", (752, 1024))
+    nrmr0 = load_rgba_resize_no_premul(tex_dir / "wp03_000_NRMR.png", (752, 1024))
+    atos0 = load_rgba_resize_no_premul(tex_dir / "wp03_000_ATOS.png", (752, 1024))
 
-    albm1 = np.array(Image.open(str(tex_dir / "wp03_001_ALBM.png")).convert("RGBA").resize((224, 224), Image.LANCZOS), dtype=np.float32)
-    nrmr1 = np.array(Image.open(str(tex_dir / "wp03_001_NRMR.png")).convert("RGBA").resize((224, 224), Image.LANCZOS), dtype=np.float32)
-    atos1 = np.array(Image.open(str(tex_dir / "wp03_001_ATOS.png")).convert("RGBA").resize((224, 224), Image.LANCZOS), dtype=np.float32)
+    albm1 = load_rgba_resize_no_premul(tex_dir / "wp03_001_ALBM.png", (224, 224))
+    nrmr1 = load_rgba_resize_no_premul(tex_dir / "wp03_001_NRMR.png", (224, 224))
+    atos1 = load_rgba_resize_no_premul(tex_dir / "wp03_001_ATOS.png", (224, 224))
 
     albm = np.zeros((1024, 1024, 4), dtype=np.float32)
     nrmr = np.zeros((1024, 1024, 4), dtype=np.float32)
@@ -84,16 +106,15 @@ def build_yamato_weapon_maps(tex_dir: Path) -> Dict[str, Tuple[Image.Image, int,
     smooth = 1.0 - rough
 
     # Identify UV regions:
-    # - Cord region: x >= 768
+    # - m001 island (pasted at x=784, y=16, 224x224 -> x in [784..1008], y in [16..240]) is the
+    #   gold-carved hilt ornament (meyon), NOT a silk cord: it must follow the normal
+    #   metal / gold-fitting logic, so no cord override is applied to it anymore.
     # - Blade UV island in m000: u_dx in [0.016..0.51], v_dx in [0.01..0.83] -> x in [16..400], y in [8..860], high metal (>0.85) & neutral silver hue
-    is_cord = np.zeros((1024, 1024), dtype=bool)
-    is_cord[:260, 768:] = True
-
     chroma = np.max(base_rgb, axis=2) - np.min(base_rgb, axis=2)
     blade_box = np.zeros((1024, 1024), dtype=bool)
     blade_box[8:860, 16:402] = True
     is_steel_blade = blade_box & (metal > 0.82) & (chroma < 38.0)
-    is_gold_fitting = (~is_cord) & (~is_steel_blade) & (metal > 0.60) & ((base_rgb[:, :, 0] - base_rgb[:, :, 2]) > 18.0)
+    is_gold_fitting = (~is_steel_blade) & (metal > 0.60) & ((base_rgb[:, :, 0] - base_rgb[:, :, 2]) > 18.0)
 
     # 1. Diffuse RGB + Env Reflection Mask A (anti-plastic PBR->CE6 conductor conversion):
     # Metals darken diffuse base so colored specular + cubemap reflection carry the metallic sheen!
@@ -108,14 +129,11 @@ def build_yamato_weapon_maps(tex_dir: Path) -> Dict[str, Tuple[Image.Image, int,
     dif_rgb[:, :, 1] = np.where(is_steel_blade, 49.0 + 84.0 * hamon, dif_rgb[:, :, 1])
     dif_rgb[:, :, 2] = np.where(is_steel_blade, 58.0 + 94.0 * hamon, dif_rgb[:, :, 2])
 
-    # Silk cord wrap: rich golden-amber silk contrast with woven shadow depth
-    dif_rgb[:, :, 0] = np.where(is_cord, np.clip(base_rgb[:, :, 0] * 1.12 * ao, 18.0, 235.0), dif_rgb[:, :, 0])
-    dif_rgb[:, :, 1] = np.where(is_cord, np.clip(base_rgb[:, :, 1] * 1.06 * ao, 14.0, 205.0), dif_rgb[:, :, 1])
-    dif_rgb[:, :, 2] = np.where(is_cord, np.clip(base_rgb[:, :, 2] * 0.92 * ao, 8.0, 130.0), dif_rgb[:, :, 2])
+    # White silk tsuka-ito wrap (m000 non-metal zone, ALBM A=0): a pure dielectric, so the
+    # standard dielectric_rgb path above already yields its ivory-white base color.
 
     # Env cubemap reflection mask in dif.A
     dif_a = 45.0 + metal * smooth * 175.0
-    dif_a = np.where(is_cord, 44.0 + smooth * 26.0, dif_a)
     dif_a = np.where(is_gold_fitting, 155.0 + smooth * 55.0, dif_a)
     dif_a = np.where(is_steel_blade, 198.0 + 44.0 * smooth, dif_a)
 
@@ -128,12 +146,8 @@ def build_yamato_weapon_maps(tex_dir: Path) -> Dict[str, Tuple[Image.Image, int,
     spc_rgb[:, :, 0] = np.where(is_steel_blade, 202.0 + 42.0 * hamon, spc_rgb[:, :, 0])
     spc_rgb[:, :, 1] = np.where(is_steel_blade, 212.0 + 38.0 * hamon, spc_rgb[:, :, 1])
     spc_rgb[:, :, 2] = np.where(is_steel_blade, 228.0 + 26.0 * hamon, spc_rgb[:, :, 2])
-    spc_rgb[:, :, 0] = np.where(is_cord, 56.0, spc_rgb[:, :, 0])
-    spc_rgb[:, :, 1] = np.where(is_cord, 48.0, spc_rgb[:, :, 1])
-    spc_rgb[:, :, 2] = np.where(is_cord, 34.0, spc_rgb[:, :, 2])
 
     gloss = np.clip(64.0 + smooth * 184.0, 48.0, 248.0)
-    gloss = np.where(is_cord, 78.0, gloss)
     gloss = np.where(is_steel_blade, 226.0 + 20.0 * hamon, gloss)
 
     spc_u8 = np.empty((1024, 1024, 4), dtype=np.uint8)
@@ -145,7 +159,7 @@ def build_yamato_weapon_maps(tex_dir: Path) -> Dict[str, Tuple[Image.Image, int,
     nrm_u8[:, :, :3] = np.round(np.clip(nrmr[:, :, :3], 0.0, 255.0)).astype(np.uint8)
     nrm_u8[:, :, 3] = 255
 
-    # 4. Emissive map: strictly 0 on hilt/tsuba/cord (no plastic leak!), faint icy astral edge glint on hamon
+    # 4. Emissive map: strictly 0 on hilt/tsuba/wrap (no plastic leak!), faint icy astral edge glint on hamon
     ems_u8 = np.zeros((1024, 1024, 4), dtype=np.uint8)
     edge_gleam = np.where(is_steel_blade, (hamon ** 2.2), 0.0)
     ems_u8[:, :, 0] = np.round(np.clip(edge_gleam * 10.0, 0.0, 255.0)).astype(np.uint8)
