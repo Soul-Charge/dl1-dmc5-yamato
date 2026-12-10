@@ -7,6 +7,7 @@
 #include "yamato_portal_engine.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -38,8 +39,8 @@ FnRaytest     g_fnRaytest     = nullptr;
 FnPhysicsBind g_fnPhysicsBind = nullptr;
 FnTeleport    g_fnTeleport    = nullptr;
 
-void*     g_fallDI         = nullptr;   // GrantFallImmunity target (no hooks, field zeroing only)
-ULONGLONG g_fallDeadlineMs = 0;
+std::atomic<void*>      g_fallDI{nullptr};   // GrantFallImmunity target (no hooks, field zeroing only)
+std::atomic<ULONGLONG> g_fallDeadlineMs{0};
 
 bool IsPtr(const void* p) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(p);
@@ -161,11 +162,16 @@ bool RayBlocked(void* player, const Vec3& from, const Vec3& to, bool& outBlocked
 }
 
 void MaintainFallImmunity() {
-    if (!g_fallDI) return;
-    if (GetTickCount64() >= g_fallDeadlineMs) { g_fallDI = nullptr; return; }
+    void* di = g_fallDI.load(std::memory_order_relaxed);
+    if (!di) return;
+    const ULONGLONG dl = g_fallDeadlineMs.load(std::memory_order_relaxed);
+    if (dl == 0 || GetTickCount64() >= dl) {
+        g_fallDI.store(nullptr, std::memory_order_relaxed);
+        return;
+    }
     const uint32_t z32 = 0; const uint8_t z8 = 0;
-    Wr(g_fallDI, 0x1020, z32);
-    Wr(g_fallDI, 0x1025, z8);
+    Wr(di, 0x1020, z32);
+    Wr(di, 0x1025, z8);
 }
 
 } // namespace
@@ -288,22 +294,28 @@ bool SnapToGround(const Vec3& approxPos, float upDist, float downDist, Vec3& out
 }
 
 // ---------------------------------------------------------------------------
-// ResolveWaypointGround — 1:1 port of dl1-agent-debug's ResolveWaypointGroundPos
-// (mods/dl1-agent-debug/src/commands/player_commands.cpp:228).
+// ResolveWaypointGround — staged ground resolution for streamed chunks.
 //
 // The map waypoint Y is a coarse heightmap sample: it may sit deep inside a
-// building cavity, on a roof, or on a cliff face. The old SnapToGround() always
-// clamped the downward scan start to the ceiling found above the marker, so a
-// marker inside a cavity (e.g. 78m tower void at (252.9,133.4,138.0), real roof
-// at y=211.19) could never reach the roof — the ray got stuck on the interior
-// ceiling and the warp fell back to a +28m drop *inside* the cavity, clipping
-// through walls. This function keeps the ceiling clamp ONLY for the local
-// indoor tier and adds a ceiling-clamp-free high-altitude sweep as tier 2.
+// building cavity, on a roof, on a cliff face, or far BELOW the real road
+// surface (e.g. Countryside wp=(138.0,41.0,-1106.9): the real road surface is
+// at y=74.0m while the coarse marker says y=41.0m and the under-terrain shell
+// sits at y=19.3m, 1145m away from the origin).
 //
-//   Tier 1 (local, ceiling clamped) : seed = wp.y + 3.0, 25m ceiling probe,
-//                                     scan down to wp.y - 65.0 -> hitY + 0.08
-//   Tier 2 (no clamp, high altitude): wp.y + 120 down 260m, then wp.y + 220
-//                                     down 380m          -> hitY + 0.15
+// The old implementation snapped to the FIRST solid below a ceiling-clamped
+// scan, so an under-terrain cavity (or any lower shell) hijacked the result
+// and the player landed ~55m under the road. Resolution is now staged:
+//
+//   Step A (sky-first unclamped sweep): find the TOP surface of the column.
+//           Pass 1: skyTop1 = max(wp.y+180, 260), range = skyTop1-(wp.y-160)
+//           Pass 2: skyTop2 = max(wp.y+320, 450), range = skyTop2-(wp.y-220)
+//   Step B (strict indoor floor): accept a local hit ONLY when it is within
+//           +/-5m of the coarse marker, has 1.7m of headroom, and sits under a
+//           REAL ceiling 2.8..14m above it with SOLID overhead cover. The
+//           local scan stops at wp.y-12m so it can never reach a distant
+//           under-terrain shell.
+//   Step C (sky surface / sealed interior): fall back to the sky hit, or to
+//           the original ceiling-clamped scan when the level has no sky.
 // ---------------------------------------------------------------------------
 bool ResolveWaypointGround(const Vec3& wp, Vec3& outGround) {
     void* player = GetLocalPlayer();
@@ -332,41 +344,113 @@ bool ResolveWaypointGround(const Vec3& wp, Vec3& outGround) {
         return true;
     };
 
-    // ---- Tier 1: local indoor / near-ground snap (ceiling clamped) ----------
-    const float seedY = wp.y + 3.0f;   // probe slightly above the coarse marker height
-    const float upDist = 25.0f;        // ceiling search window
-    const Vec3 seedPt{wp.x, seedY, wp.z};
-    float topY = seedY + upDist;
-    bool blocked = false;
-    const Vec3 upEnd{wp.x, topY, wp.z};
-    if (RayBlocked(player, seedPt, upEnd, blocked) && blocked) {
-        // Find the highest ceiling-free point above the marker and keep the scan
-        // start 0.12m below it so an indoor marker is not pulled onto the roof.
-        float lo = 0.0f, hi = upDist;
-        for (int i = 0; i < 6; ++i) {
-            const float mid = 0.5f * (lo + hi);
-            Vec3 probe{wp.x, seedY + mid, wp.z};
-            if (!RayBlocked(player, seedPt, probe, blocked)) break;
-            if (blocked) hi = mid; else lo = mid;
+    // Free headroom probe: is the 1.7m column directly above `groundY` empty?
+    auto hasHeadroom = [&](float groundY) -> bool {
+        if (!std::isfinite(groundY)) return false;
+        bool blocked = false;
+        const Vec3 from{ wp.x, groundY + 0.35f, wp.z };
+        const Vec3 to{ wp.x, groundY + 2.05f, wp.z };
+        if (!RayBlocked(player, from, to, blocked)) return false;
+        return !blocked;
+    };
+
+    // ---- Step A: sky-first, ceiling-clamp-free top surface sweep -----------
+    // The first solid below a high start point is the topmost walkable
+    // surface of the column (road deck, bridge deck, rooftop, terrain shell).
+    float skyHitY = 0.0f;
+    bool  hasSky  = false;
+    {
+        const float skyTop1  = std::max(wp.y + 180.0f, 260.0f);
+        const float skyRange1 = skyTop1 - (wp.y - 160.0f);
+        if (scanDownRaw(skyTop1, skyRange1, skyHitY)) {
+            hasSky = true;
+        } else {
+            // Pass 2: the marker sits inside an ultra-tall mountain / bridge
+            // stack whose summit is above pass 1's start point.
+            const float skyTop2  = std::max(wp.y + 320.0f, 450.0f);
+            const float skyRange2 = skyTop2 - (wp.y - 220.0f);
+            if (scanDownRaw(skyTop2, skyRange2, skyHitY)) hasSky = true;
         }
-        topY = seedY + std::max(0.05f, lo - 0.12f);
     }
-    const float t1Bottom = wp.y - 65.0f;
-    float hitY = 0.0f;
-    if (scanDownRaw(topY, topY - t1Bottom, hitY)) {
-        outGround = {wp.x, hitY + 0.08f, wp.z};
+
+    // ---- Step B: strict indoor floor validation ----------------------------
+    // Never let an under-terrain cavity hijack the sky surface: a local hit is
+    // only trusted when it really looks like the floor of the level the marker
+    // belongs to (close to the marker, with headroom, under a solid ceiling).
+    if (hasSky) {
+        const float seedY   = wp.y + 3.0f;   // probe slightly above the coarse marker height
+        const float upDist  = 14.0f;         // ceiling search window above the seed
+        float       localTopY = seedY + upDist;
+        bool blocked = false;
+        const Vec3 seedPt{ wp.x, seedY, wp.z };
+        const Vec3 upEnd{ wp.x, localTopY, wp.z };
+        if (RayBlocked(player, seedPt, upEnd, blocked) && blocked) {
+            // Highest ceiling-free point above the marker, 0.12m below it.
+            float lo = 0.0f, hi = upDist;
+            for (int i = 0; i < 6; ++i) {
+                const float mid = 0.5f * (lo + hi);
+                const Vec3 probe{ wp.x, seedY + mid, wp.z };
+                if (!RayBlocked(player, seedPt, probe, blocked)) break;
+                if (blocked) hi = mid; else lo = mid;
+            }
+            localTopY = seedY + std::max(0.05f, lo - 0.12f);
+        }
+        // Scan down ONLY to wp.y - 12.0m: reaching further would fall into a
+        // distant under-terrain shell (the 19.3m shell of the Countryside case).
+        const float localBottom = wp.y - 12.0f;
+        float localHitY = 0.0f;
+        if (scanDownRaw(localTopY, localTopY - localBottom, localHitY)) {
+            bool ok = (localHitY >= wp.y - 5.0f && localHitY <= wp.y + 5.0f); // (1) near the marker
+            if (ok) ok = hasHeadroom(localHitY);                              // (2) walkable space
+            if (ok) {                                                        // (3) hasSky
+                const float gap = skyHitY - localHitY;                        // (4) ceiling clearance
+                ok = (gap >= 2.8f && gap <= 14.0f);
+            }
+            if (ok) {                                                        // (5) solid ceiling above
+                bool ceilBlocked = false;
+                const Vec3 cFrom{ wp.x, localHitY + 1.0f, wp.z };
+                const Vec3 cTo{ wp.x, skyHitY - 0.15f, wp.z };
+                ok = RayBlocked(player, cFrom, cTo, ceilBlocked) && ceilBlocked;
+            }
+            if (ok) {
+                outGround = { wp.x, localHitY + 0.10f, wp.z };
+                return true;
+            }
+        }
+    }
+
+    // ---- Step C: sky surface, or closed-interior fallback -------------------
+    if (hasSky) {
+        const float skin = hasHeadroom(skyHitY) ? 0.15f : 0.25f;
+        outGround = { wp.x, skyHitY + skin, wp.z };
         return true;
     }
 
-    // ---- Tier 2: high-altitude vertical sweep, NO ceiling clamp -------------
-    // (roof / cavity / cliff waypoints: the scan must start above every rooftop)
-    if (scanDownRaw(wp.y + 120.0f, 260.0f, hitY)) { // wp.y+120 -> wp.y-140
-        outGround = {wp.x, hitY + 0.15f, wp.z};
-        return true;
-    }
-    if (scanDownRaw(wp.y + 220.0f, 380.0f, hitY)) { // wp.y+220 -> wp.y-160 (super-tall towers / bridges)
-        outGround = {wp.x, hitY + 0.15f, wp.z};
-        return true;
+    // No sky hit at all (sealed interior level): fall back to the original
+    // ceiling-clamped local scan so indoor markers still resolve.
+    {
+        const float seedY = wp.y + 3.0f;
+        const float upDist = 25.0f;
+        float topY = seedY + upDist;
+        bool blocked = false;
+        const Vec3 seedPt{ wp.x, seedY, wp.z };
+        const Vec3 upEnd{ wp.x, topY, wp.z };
+        if (RayBlocked(player, seedPt, upEnd, blocked) && blocked) {
+            float lo = 0.0f, hi = upDist;
+            for (int i = 0; i < 6; ++i) {
+                const float mid = 0.5f * (lo + hi);
+                const Vec3 probe{ wp.x, seedY + mid, wp.z };
+                if (!RayBlocked(player, seedPt, probe, blocked)) break;
+                if (blocked) hi = mid; else lo = mid;
+            }
+            topY = seedY + std::max(0.05f, lo - 0.12f);
+        }
+        const float fbBottom = wp.y - 65.0f;
+        float fbHitY = 0.0f;
+        if (scanDownRaw(topY, topY - fbBottom, fbHitY)) {
+            outGround = { wp.x, fbHitY + 0.10f, wp.z };
+            return true;
+        }
     }
     return false;
 }
@@ -401,11 +485,27 @@ bool TeleportPlayer(void* playerDI, const Vec3& pos) {
 
 void GrantFallImmunity(void* playerDI, float durationSec) {
     if (!IsPtr(playerDI) || !std::isfinite(durationSec) || durationSec <= 0.0f) return;
-    g_fallDI         = playerDI;
-    g_fallDeadlineMs = GetTickCount64() + static_cast<ULONGLONG>(durationSec * 1000.0f);
+    g_fallDI.store(playerDI, std::memory_order_relaxed);
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationSec * 1000.0f);
+    // Only ever extend the active window: a shorter call must not shrink it.
+    const ULONGLONG cur = g_fallDeadlineMs.load(std::memory_order_relaxed);
+    if (deadline > cur) g_fallDeadlineMs.store(deadline, std::memory_order_relaxed);
     const uint32_t z32 = 0; const uint8_t z8 = 0;
     Wr(playerDI, 0x1020, z32);
     Wr(playerDI, 0x1025, z8);
+}
+
+bool IsFallImmune(void* playerDI) {
+    const ULONGLONG dl = g_fallDeadlineMs.load(std::memory_order_relaxed);
+    if (dl == 0 || GetTickCount64() >= dl) return false;
+    if (!IsPtr(playerDI)) return false;
+    void* target = g_fallDI.load(std::memory_order_relaxed);
+    if (playerDI != target && playerDI != GetLocalPlayer()) return false;
+    // Mirror CalcFallDmg early state clear before skipping the damage roll.
+    const uint8_t z8 = 0; const uint32_t z32 = 0;
+    Wr(playerDI, 0x1025, z8);
+    Wr(playerDI, 0x1020, z32);
+    return true;
 }
 
 bool IsPlayerOnGround(void* playerDI) {
