@@ -3131,16 +3131,7 @@ void Build2DVfxFlares(const RenderFrameSnapshot& snap) {
     if (!g_vfxGpuReady) return;
     float uiScale = std::max(0.75f, std::min(1.60f, g_screenH / 1080.0f));
 
-    // 1. Subtle cool peripheral contrast vignette during JC/JJC draw burst (center & 1P hands remain clean)
-    float vigA = std::min(0.11f, std::max(snap.jcBurstVignette * 0.72f, g_state.jcDrawFlashAlpha * 0.09f));
-    if (snap.holdingYamato && vigA > 0.01f) {
-        float padX = g_screenW * 0.14f;
-        float padY = g_screenH * 0.12f;
-        PushSkewQuad2D(0.0f, 0.0f, g_screenW, padY, 0.0f, 0.02f, 0.05f, 0.10f, vigA);
-        PushSkewQuad2D(0.0f, g_screenH - padY, g_screenW, padY, 0.0f, 0.02f, 0.05f, 0.10f, vigA);
-        PushSkewQuad2D(0.0f, padY, padX, g_screenH - 2.0f * padY, 0.0f, 0.02f, 0.05f, 0.10f, vigA * 0.65f);
-        PushSkewQuad2D(g_screenW - padX, padY, padX, g_screenH - 2.0f * padY, 0.0f, 0.02f, 0.05f, 0.10f, vigA * 0.65f);
-    }
+    // 1. (Removed) Legacy 4-strip flat-color JC vignette caused a visible hard-edged blue frame at night.
 
     // 2. 1P Hilt / Tsuba Glint & Vivid DMC5 Prismatic Diffraction Ring + Anamorphic Streak (strictly anchored to visible 1P hilt!)
     float hiltA = std::max(g_state.sheathFlashAlpha, g_state.jcClickFlashAlpha * 0.92f);
