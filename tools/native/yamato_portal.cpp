@@ -416,13 +416,13 @@ void TickWarp(void* playerDI, float dt) {
                         if (PE::TeleportPlayer(playerDI, r.warpBestPos)) {
                             PE::GrantFallImmunity(playerDI, 5.0f);
                             r.warpLanded = true;
-                            r.warpTimer = 0.0f;
                             r.landedPos = r.warpBestPos;
                             r.landGuardTimer = kLandGuardDur;
                             r.landGuardAccum = 0.0f;
                             LogMsg("[Portal] land snap=1 streamed=%.2fs stable=%d wp=(%.1f,%.1f,%.1f) land=(%.1f,%.1f,%.1f)",
                                    r.warpTimer, r.warpStableCount, r.wp.x, r.wp.y, r.wp.z,
                                    r.warpBestPos.x, r.warpBestPos.y, r.warpBestPos.z);
+                            r.warpTimer = 0.0f;
                             return;
                         }
                     }

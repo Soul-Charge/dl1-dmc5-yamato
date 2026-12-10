@@ -1,16 +1,17 @@
-# 2026-12-10 修复空间传送门远距流加载与高差地形穿模
+# 2026-12-10 修复空间传送门远距流加载穿模与高空落地摔死
 
 ## 问题
-在乡村（The Following）跨距 1,145m 传送至 `wp=(138.0, 41.0, -1106.9)` 时（真实路面 `y≈74.0m`），玩家被传送到地底空腔 `y=19.3m` 穿模下坠。
+1. 乡村（The Following）跨距 1,145m 传送至 `wp=(138.0, 41.0, -1106.9)`（真实路面 `y≈74.0m`）时，落入地底空腔 `y=19.3m` 穿模。
+2. 启用高空流加载悬停（`y=150~169m`）后，落点精度已修正至 0.1m 内，但从高空悬停落地瞬间触发 100m 落差摔伤直接致死（仅写 `+0x1020/+0x1025` 无法阻止 `CalcFallDmg`）。
 
 ## 决策与否决理由
-- **高空地表优先 + 5 条件严格室内校验（`ResolveWaypointGround`）**：改为先执行无夹限高空俯扫（`max(wp.y+180,260)` / `max(wp.y+320,450)`）获取最高可站立表面 `skyHitY`；仅当局部地面位于 `wp.y±5m`、站立净空足够、高度差处于合理层高 `2.8~14m` 且向上确实命中实心顶棚时才采用室内地面，彻底避免标点低于地表 >28m 时被地底单面空腔截胡（否决继续调大原 Tier 1 向上窗口）。
-- **远距传送强制先高空迁入 + 高度稳定确认（`TickWarp`）**：水平距离 `>80m` 时禁止在旧位置采信远程射线，改为先传送至标点上方安全高空（`max(wp.y+95, 150)`）触发近场物理流加载，至少等待 `0.45s` 且每 `0.10s` 轮询连续 3 次高度一致（遇更高新加载桥面/路面自动抬升并重计稳定）再落地，超时上限 `2.20s`。
-- **落地后 1.5s 防穿底保底**：在 `kExit`/`kCollapse` 前 1.5s 监测玩家若悬空或低于落点且头顶存在更高真实地面，立即拉回并刷新防摔免疫。
+- **高空地表优先 + 5 条件严格室内校验（`ResolveWaypointGround`）**：先无夹限高空俯扫拿到 `skyHitY`；仅当局部面在 `wp.y±5m`、站立净空够、层高 `2.8~14m` 且向上命中实心顶棚时才判室内，杜绝地底单面空腔截胡。
+- **远距先高空迁入 + 高度稳定确认（`TickWarp`）**：水平距离 `>80m` 先传至标点上方安全高空触发近场碰撞加载，等待 `≥0.45s` 且连续 3 次探测一致再落地（遇更高新加载桥面自动抬升）；落地后 `1.5s` 内若仍悬空或低于落点且头顶有真实地面则自动拉回。
+- **链式 `PlayerDI::CalcFallDmg` 防摔拦截（`yamato_combat.cpp` + `yamato_portal_engine.cpp`）**：复用 `ChainDetour64` 对 `gamedll+0x00BD7C00`（20B 非 RIP 序言、`allowChain=true` 与 `dl1-agent-debug` 共存）挂钩；免疫窗口内仅对本地玩家清零 `+0x1025/+0x1020` 并跳过摔伤计算，其余时段原样透传（否决仅写内存字段的无 hook 方案）。
 
 ## 影响
-- `tools/native/yamato_portal_engine.cpp`、`tools/native/yamato_portal.cpp`。
+- `tools/native/yamato_portal_engine.{h,cpp}`、`tools/native/yamato_portal.cpp`、`tools/native/yamato_combat.cpp`。
 
 ## 证据与回滚
-- 编译：`build_plugin.ps1` exit 0 → `dist/msacm32.dll`（994,816 B，SHA256 `6B09D318722416A2...`），已部署至游戏目录；待实机复测 `(141.19, 18.44, -1102.64)` 附近标点验收。
-- 回滚：放弃 `fix/portal-ground-clip` 分支或 `git revert` 检查点提交。
+- 编译：`build_plugin.ps1` exit 0 → `dist/msacm32.dll`（994,816 B，SHA256 `95AA35962CEA38F9...`），已部署待实机复测三处坐标。
+- 回滚：放弃 `fix/portal-ground-clip` 分支或 `git revert` 对应检查点。

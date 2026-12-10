@@ -7,6 +7,7 @@
 #include "yamato_portal_engine.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -38,8 +39,8 @@ FnRaytest     g_fnRaytest     = nullptr;
 FnPhysicsBind g_fnPhysicsBind = nullptr;
 FnTeleport    g_fnTeleport    = nullptr;
 
-void*     g_fallDI         = nullptr;   // GrantFallImmunity target (no hooks, field zeroing only)
-ULONGLONG g_fallDeadlineMs = 0;
+std::atomic<void*>      g_fallDI{nullptr};   // GrantFallImmunity target (no hooks, field zeroing only)
+std::atomic<ULONGLONG> g_fallDeadlineMs{0};
 
 bool IsPtr(const void* p) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(p);
@@ -161,11 +162,16 @@ bool RayBlocked(void* player, const Vec3& from, const Vec3& to, bool& outBlocked
 }
 
 void MaintainFallImmunity() {
-    if (!g_fallDI) return;
-    if (GetTickCount64() >= g_fallDeadlineMs) { g_fallDI = nullptr; return; }
+    void* di = g_fallDI.load(std::memory_order_relaxed);
+    if (!di) return;
+    const ULONGLONG dl = g_fallDeadlineMs.load(std::memory_order_relaxed);
+    if (dl == 0 || GetTickCount64() >= dl) {
+        g_fallDI.store(nullptr, std::memory_order_relaxed);
+        return;
+    }
     const uint32_t z32 = 0; const uint8_t z8 = 0;
-    Wr(g_fallDI, 0x1020, z32);
-    Wr(g_fallDI, 0x1025, z8);
+    Wr(di, 0x1020, z32);
+    Wr(di, 0x1025, z8);
 }
 
 } // namespace
@@ -479,11 +485,27 @@ bool TeleportPlayer(void* playerDI, const Vec3& pos) {
 
 void GrantFallImmunity(void* playerDI, float durationSec) {
     if (!IsPtr(playerDI) || !std::isfinite(durationSec) || durationSec <= 0.0f) return;
-    g_fallDI         = playerDI;
-    g_fallDeadlineMs = GetTickCount64() + static_cast<ULONGLONG>(durationSec * 1000.0f);
+    g_fallDI.store(playerDI, std::memory_order_relaxed);
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationSec * 1000.0f);
+    // Only ever extend the active window: a shorter call must not shrink it.
+    const ULONGLONG cur = g_fallDeadlineMs.load(std::memory_order_relaxed);
+    if (deadline > cur) g_fallDeadlineMs.store(deadline, std::memory_order_relaxed);
     const uint32_t z32 = 0; const uint8_t z8 = 0;
     Wr(playerDI, 0x1020, z32);
     Wr(playerDI, 0x1025, z8);
+}
+
+bool IsFallImmune(void* playerDI) {
+    const ULONGLONG dl = g_fallDeadlineMs.load(std::memory_order_relaxed);
+    if (dl == 0 || GetTickCount64() >= dl) return false;
+    if (!IsPtr(playerDI)) return false;
+    void* target = g_fallDI.load(std::memory_order_relaxed);
+    if (playerDI != target && playerDI != GetLocalPlayer()) return false;
+    // Mirror CalcFallDmg early state clear before skipping the damage roll.
+    const uint8_t z8 = 0; const uint32_t z32 = 0;
+    Wr(playerDI, 0x1025, z8);
+    Wr(playerDI, 0x1020, z32);
+    return true;
 }
 
 bool IsPlayerOnGround(void* playerDI) {

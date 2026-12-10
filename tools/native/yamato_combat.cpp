@@ -7,6 +7,7 @@
 #include "yamato_scabbard.h"
 #include "yamato_shrine.h"
 #include "yamato_portal.h"
+#include "yamato_portal_engine.h"
 
 #include <algorithm>
 #include <atomic>
@@ -66,6 +67,7 @@ constexpr uintptr_t RVA_GAME_GET_EQUIPPED_ITEM = 0x00BA7BF0; // PlayerDI::GetEqu
 constexpr uintptr_t RVA_GAME_CRAFT_ITEM        = 0x0037BDC0; // CraftItem (7 args!)
 constexpr uintptr_t RVA_GAME_HUD_ENEMY_HP      = 0x005D0740; // CHudEnemyHpItem::Update
 constexpr uintptr_t RVA_GAME_FPP_CAM_UPDATE    = 0x003431D0; // CameraFPPDI::Update (14B prologue, chainable)
+constexpr uintptr_t RVA_GAME_CALC_FALL_DMG     = 0x00BD7C00; // PlayerDI::CalcFallDmg (20B non-RIP prologue)
 
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP1 = 0x00BB5811;
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP2 = 0x00BB5961;
@@ -105,6 +107,7 @@ using FnRaytest             = bool        (__fastcall*)(void* gsObj, uint8_t fla
                                                         uint32_t f1, uint32_t f2, int f3);
 using FnTakeDamage          = void        (__fastcall*)(void* ctrlObj, const void* dmgInfo);
 using FnSetVisible          = void        (__fastcall*)(void* uiObj, bool vis);
+using FnCalcFallDmg         = void        (__fastcall*)(void* player, float fallMetric);
 
 using FnSpatialSphere       = void        (__fastcall*)(void* spatialMgr, int mask, const float* sphere4, TtlPtrVec* out);
 using FnApplyShockwaveHit   = void        (__fastcall*)(void* wmc, void* target, void* desc, float dmgMul, const Vec3* origin);
@@ -251,6 +254,7 @@ ChainDetour64 g_detHudEnemyHp;
 ChainDetour64 g_detTakeDamage;
 ChainDetour64 g_detFppCamUpdate;
 ChainDetour64 g_detLoadSavedState;
+ChainDetour64 g_detCalcFallDmg;
 SRWLOCK       g_hookedSaveLock = SRWLOCK_INIT;
 char          g_hookedLoadSaveKey[128] = {};
 
@@ -6756,6 +6760,17 @@ void __fastcall Hook_HudEnemyHp_Update(void* item, void* enemy, float curHP, flo
     }
 }
 
+// PlayerDI::CalcFallDmg detour: while the portal engine holds a fall-immunity
+// grant for this player, mirror the game's early state clear (+0x1025/+0x1020)
+// and skip the damage roll entirely (kills the player on a streamed 100m drop).
+void __fastcall Hook_Player_CalcFallDmg(void* player, float fallMetric) {
+    if (YamatoPortalEngine::IsFallImmune(player)) {
+        return;
+    }
+    auto orig = g_detCalcFallDmg.Original<FnCalcFallDmg>();
+    if (orig) orig(player, fallMetric);
+}
+
 void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
     if (IsJcePlayerInvulnerable()) {
         void* lp = GetLocalPlayer();
@@ -7350,6 +7365,18 @@ bool Install() {
         reinterpret_cast<void*>(&Hook_SessionLoadSavedState), 15, sigLoadSavedState, sizeof(sigLoadSavedState), true);
     LogMsg("Hook SessionDI::LoadSavedGameState -> ok=%d chained=%d", loadSaveOk ? 1 : 0, g_detLoadSavedState.IsChained() ? 1 : 0);
 
+    // Hook PlayerDI::CalcFallDmg (20B non-RIP prologue; chains cleanly onto dl1-agent-debug if present)
+    static const uint8_t sigCalcFallDmg[20] = {
+        0x40,0x55, 0x57, 0x41,0x57,
+        0x48,0x8D,0xAC,0x24,0x30,0xFF,0xFF,0xFF,
+        0x48,0x81,0xEC,0xD0,0x01,0x00,0x00
+    };
+    bool fallDmgOk = g_detCalcFallDmg.Install(
+        reinterpret_cast<void*>(g_gameBase + RVA_GAME_CALC_FALL_DMG),
+        reinterpret_cast<void*>(&Hook_Player_CalcFallDmg),
+        20, sigCalcFallDmg, sizeof(sigCalcFallDmg), true);
+    LogMsg("Hook PlayerDI::CalcFallDmg -> ok=%d chained=%d", fallDmgOk ? 1 : 0, g_detCalcFallDmg.IsChained() ? 1 : 0);
+
     // Chainable VTable hooks on ItemDescWithContext (+0x150 Color, +0x988 DmgType, +0x9D8 Force, +0xA18 UpLift)
     g_ctxVtbl = reinterpret_cast<void**>(g_gameBase + RVA_GAME_CTX_VTABLE);
     if (IsValidPtr(g_ctxVtbl)) {
@@ -7542,6 +7569,7 @@ void Uninstall() {
     }
 
     g_detLoadSavedState.Uninstall();
+    g_detCalcFallDmg.Uninstall();
     g_detFppCamUpdate.Uninstall();
     g_detTakeDamage.Uninstall();
     g_detHudEnemyHp.Uninstall();

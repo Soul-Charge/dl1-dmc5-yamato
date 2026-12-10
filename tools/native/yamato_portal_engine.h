@@ -36,6 +36,10 @@ bool CheckForwardClearance(const Vec3& eyePos, const Vec3& fwdXZ,
                            float maxDist, float& outHitDist);
 bool TeleportPlayer(void* playerDI, const Vec3& pos);
 void GrantFallImmunity(void* playerDI, float durationSec);
+// True while the granted fall-immunity window is active for the given player.
+// The caller (PlayerDI::CalcFallDmg detour) must skip the damage roll and
+// clear the early-state fields (+0x1025 / +0x1020) exactly like the game does.
+bool IsFallImmune(void* playerDI);
 bool IsPlayerOnGround(void* playerDI);
 
 } // namespace YamatoPortalEngine
