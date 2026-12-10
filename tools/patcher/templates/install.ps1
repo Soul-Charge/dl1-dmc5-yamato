@@ -6,6 +6,8 @@
     [string]$UiLang = "",
     [ValidateRange(-1, 2)]
     [int]$PurpleOrbPreset = -1,
+    [ValidateRange(-1, 2)]
+    [int]$BlueOrbPreset = -1,
     [switch]$NonInteractive
 )
 
@@ -227,14 +229,14 @@ Write-Host ""
 
 # 2b. Choose Purple Orb requirement preset for DT Gauge expansion (3->10 runes)
 $presetNamesCn = @{
-    0 = "稳健档 (满10格共 55 颗)"
-    1 = "耐玩档 (满10格共 80 颗 · 默认)"
-    2 = "硬核档 (满10格共 125 颗)"
+    0 = "稳健档 (满10格共 18 颗)"
+    1 = "耐玩档 (满10格共 26 颗 · 默认)"
+    2 = "硬核档 (满10格共 45 颗)"
 }
 $presetNamesEn = @{
-    0 = "Steady (55 Purple Orbs total)"
-    1 = "Standard (80 Purple Orbs total, default)"
-    2 = "Hardcore (125 Purple Orbs total)"
+    0 = "Steady (18 Purple Orbs total)"
+    1 = "Standard (26 Purple Orbs total, default)"
+    2 = "Hardcore (45 Purple Orbs total)"
 }
 
 if ($PurpleOrbPreset -lt 0) {
@@ -243,9 +245,9 @@ if ($PurpleOrbPreset -lt 0) {
     } else {
         if ($isEn) {
             Write-Host "Select Purple Orb requirement preset for DT Gauge expansion (3->10 runes):" -ForegroundColor Cyan
-            Write-Host "  [0] Steady   ( 55 Purple Orbs total : 2 / 3 /  5 /  8 / 10 / 12 / 15)"
-            Write-Host "  [1] Standard ( 80 Purple Orbs total : 2 / 4 /  6 / 10 / 14 / 20 / 24)  [Default, press Enter]"
-            Write-Host "  [2] Hardcore (125 Purple Orbs total : 3 / 5 / 10 / 15 / 22 / 30 / 40)"
+            Write-Host "  [0] Steady   ( 18 Purple Orbs total : 1 / 1 / 2 / 2 / 3 / 4 /  5)"
+            Write-Host "  [1] Standard ( 26 Purple Orbs total : 1 / 2 / 2 / 3 / 4 / 6 /  8)  [Default, press Enter]"
+            Write-Host "  [2] Hardcore ( 45 Purple Orbs total : 2 / 3 / 4 / 5 / 7 / 10 / 14)"
             Write-Host "  (Note: Can be changed later via Configure_Mod.bat; never shrinks unlocked DT runes.)" -ForegroundColor Gray
             while ($true) {
                 $pAns = (Read-Host "Select preset [0/1/2, default 1]").Trim()
@@ -255,14 +257,59 @@ if ($PurpleOrbPreset -lt 0) {
             }
         } else {
             Write-Host "请选择魔人槽 (DT 3→10 格) 紫魔魂石扩容需求档位:" -ForegroundColor Cyan
-            Write-Host "  [0] 稳健档  (满10格共  55 颗 : 2 / 3 /  5 /  8 / 10 / 12 / 15)"
-            Write-Host "  [1] 耐玩档  (满10格共  80 颗 : 2 / 4 /  6 / 10 / 14 / 20 / 24)  [默认，直接按 Enter]"
-            Write-Host "  [2] 硬核档  (满10格共 125 颗 : 3 / 5 / 10 / 15 / 22 / 30 / 40)"
+            Write-Host "  [0] 稳健档  (满10格共 18 颗 : 1 / 1 / 2 / 2 / 3 / 4 /  5)"
+            Write-Host "  [1] 耐玩档  (满10格共 26 颗 : 1 / 2 / 2 / 3 / 4 / 6 /  8)  [默认，直接按 Enter]"
+            Write-Host "  [2] 硬核档  (满10格共 45 颗 : 2 / 3 / 4 / 5 / 7 / 10 / 14)"
             Write-Host "  (说明: 安装后也可运行 Configure_Mod.bat 修改，调整绝不回退已扩容格数。)" -ForegroundColor Gray
             while ($true) {
                 $pAns = (Read-Host "请输入档位序号 [0/1/2，直接回车默认 1]").Trim()
                 if ([string]::IsNullOrWhiteSpace($pAns)) { $PurpleOrbPreset = 1; break }
                 if ($pAns -match '^[012]$') { $PurpleOrbPreset = [int]$pAns; break }
+                Write-Host "  请输入 0、1 或 2（直接按 Enter 选择默认档位 1）。" -ForegroundColor Yellow
+            }
+        }
+        Write-Host ""
+    }
+}
+
+# 2c. Choose Blue Orb requirement preset for max-HP expansion (Lv.0->10)
+$bluePresetNamesCn = @{
+    0 = "稳健档 (满10级共 25 颗)"
+    1 = "耐玩档 (满10级共 42 颗 · 默认)"
+    2 = "硬核档 (满10级共 76 颗)"
+}
+$bluePresetNamesEn = @{
+    0 = "Steady (25 Blue Orbs total)"
+    1 = "Standard (42 Blue Orbs total, default)"
+    2 = "Hardcore (76 Blue Orbs total)"
+}
+
+if ($BlueOrbPreset -lt 0) {
+    if ($NonInteractive) {
+        $BlueOrbPreset = 1
+    } else {
+        if ($isEn) {
+            Write-Host "Select Blue Orb requirement preset for max-HP expansion (Lv.0->10):" -ForegroundColor Cyan
+            Write-Host "  [0] Steady   ( 25 Blue Orbs total : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
+            Write-Host "  [1] Standard ( 42 Blue Orbs total : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [Default, press Enter]"
+            Write-Host "  [2] Hardcore ( 76 Blue Orbs total : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+            Write-Host "  (Note: Can be changed later via Configure_Mod.bat; never shrinks unlocked max-HP levels.)" -ForegroundColor Gray
+            while ($true) {
+                $bAns = (Read-Host "Select preset [0/1/2, default 1]").Trim()
+                if ([string]::IsNullOrWhiteSpace($bAns)) { $BlueOrbPreset = 1; break }
+                if ($bAns -match '^[012]$') { $BlueOrbPreset = [int]$bAns; break }
+                Write-Host "  Please enter 0, 1, or 2 (or press Enter for default 1)." -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "请选择最大生命扩容 (Lv.0→10) 蓝魔魂石需求档位:" -ForegroundColor Cyan
+            Write-Host "  [0] 稳健档  (满10级共 25 颗 : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
+            Write-Host "  [1] 耐玩档  (满10级共 42 颗 : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [默认，直接按 Enter]"
+            Write-Host "  [2] 硬核档  (满10级共 76 颗 : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+            Write-Host "  (说明: 安装后也可运行 Configure_Mod.bat 修改，调整绝不回退已扩容等级。)" -ForegroundColor Gray
+            while ($true) {
+                $bAns = (Read-Host "请输入档位序号 [0/1/2，直接回车默认 1]").Trim()
+                if ([string]::IsNullOrWhiteSpace($bAns)) { $BlueOrbPreset = 1; break }
+                if ($bAns -match '^[012]$') { $BlueOrbPreset = [int]$bAns; break }
                 Write-Host "  请输入 0、1 或 2（直接按 Enter 选择默认档位 1）。" -ForegroundColor Yellow
             }
         }
@@ -413,6 +460,9 @@ $iniPath = Join-Path $GameRoot "dmc5_yamato.ini"
 Set-IniVal -Path $iniPath -Section "Progression" -Key "PurpleOrbPreset" -Value "$PurpleOrbPreset"
 $presetDesc = if ($isEn) { $presetNamesEn[$PurpleOrbPreset] } else { $presetNamesCn[$PurpleOrbPreset] }
 Write-Host (Msg "  [OK] 已写入紫魔魂石扩容档位 -> dmc5_yamato.ini [Progression] PurpleOrbPreset=$PurpleOrbPreset ($presetDesc)" "  [OK] Saved Purple Orb preset -> dmc5_yamato.ini [Progression] PurpleOrbPreset=$PurpleOrbPreset ($presetDesc)") -ForegroundColor Green
+Set-IniVal -Path $iniPath -Section "Progression" -Key "BlueOrbPreset" -Value "$BlueOrbPreset"
+$bluePresetDesc = if ($isEn) { $bluePresetNamesEn[$BlueOrbPreset] } else { $bluePresetNamesCn[$BlueOrbPreset] }
+Write-Host (Msg "  [OK] 已写入蓝魔魂石扩容档位 -> dmc5_yamato.ini [Progression] BlueOrbPreset=$BlueOrbPreset ($bluePresetDesc)" "  [OK] Saved Blue Orb preset -> dmc5_yamato.ini [Progression] BlueOrbPreset=$BlueOrbPreset ($bluePresetDesc)") -ForegroundColor Green
 
 # 5. Dynamic Multi-Mod DLMM VFS Merger (Zero Python Required!)
 Write-Host ""
@@ -687,7 +737,7 @@ if (Test-Path -LiteralPath $dlmmIni) {
 }
 
 $manifestPath = Join-Path $modSubDir "install_manifest.json"
-$manifestJson = "{`n  `"version`": `"0.3.0`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"purple_orb_preset`": $PurpleOrbPreset,`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
+$manifestJson = "{`n  `"version`": `"0.3.0`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"purple_orb_preset`": $PurpleOrbPreset,`n  `"blue_orb_preset`": $BlueOrbPreset,`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
 [System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host ""
@@ -698,11 +748,13 @@ if ($isEn) {
     Write-Host "  [Tower Rooftop Shrine & Progression]" -ForegroundColor Cyan
     Write-Host "  Find Vergil's white plastic chair on the Slums Tower Rooftop and press [F] to take the sheathed Yamato."
     Write-Host "  Purple Orb DT preset: $presetDesc (re-run Configure_Mod.bat anytime to adjust)."
+    Write-Host "  Blue Orb max-HP preset: $bluePresetDesc (re-run Configure_Mod.bat anytime to adjust)."
     Write-Host "  Legacy crafting blueprints have been retired into hidden save-compatibility stubs (zero save crashes)."
 } else {
     Write-Host "  【获取方式、成长档位与旧档兼容说明】" -ForegroundColor Cyan
     Write-Host "  前往贫民窟【塔楼楼顶】即可找到维吉尔的白色塑料椅与左侧斜靠的收鞘阎魔刀，靠近按 [F] 即可入手。"
     Write-Host "  当前紫魔魂石扩容档位: $presetDesc（后续可随时运行 Configure_Mod.bat 修改）。"
+    Write-Host "  当前蓝魔魂石扩容档位: $bluePresetDesc（后续可随时运行 Configure_Mod.bat 修改）。"
     Write-Host "  已停用并清理旧版锻造/共鸣蓝图，改为隐藏旧档兼容桩（旧存档读档零崩溃，进图自动清理残留蓝图）。"
 }
 exit 0

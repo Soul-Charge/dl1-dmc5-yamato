@@ -2,6 +2,15 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+// SRWLOCK / GetTickCount64 / SleepConditionVariableSRW require Vista+ targets.
+// The build system already passes -D_WIN32_WINNT=0x0601; these guards keep a
+// standalone `g++ -fsyntax-only` of this translation unit self-contained.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +27,10 @@ inline constexpr int kMaxDtRunes       = 10;
 inline constexpr int kDtExpandTiers    = kMaxDtRunes - kMinDtRunes; // 7 tiers (3->4 .. 9->10)
 inline constexpr int kDtPresetCount    = 3;
 inline constexpr int kMirageSkillCount = 4;   // Mirage Blade family ONLY (index 0..3 / mask bit 0..3)
+inline constexpr int kMaxBlueHpLevel   = 10;
+inline constexpr float kBlueHpPerLevel = 30.0f;
+inline constexpr int kBluePresetCount  = 3;
+inline constexpr int kVolatilePurplePity = 3;
 // Total number of skill-tree unlockable entries across ALL categories.
 // kMirageSkillCount (4) covers the "幻影剑招式" category ONLY; index 4 belongs to the
 // "其他" (Other) category (Spatial Portal) and MUST NOT be listed under the Mirage category.
@@ -51,56 +64,58 @@ inline constexpr double kSurvivorOrbMul[kMaxSurvivorLevel] = {
     8.64, 9.42, 10.24, 11.10, 12.00
 };
 
-// Yamato Body Damage: 12 tiers (Lv.1..12), total cost = 2,600,000 Red Orbs
+// Yamato Body Damage: 12 tiers (Lv.1..12)
 inline constexpr float kBodyDmg[kMaxDamageLevel] = {
-    35.0f, 60.0f, 105.0f, 185.0f, 320.0f, 560.0f,
-    980.0f, 1650.0f, 2700.0f, 4000.0f, 5400.0f, 9000.0f
+    30.0f, 48.0f, 75.0f, 115.0f, 175.0f, 270.0f,
+    420.0f, 660.0f, 1050.0f, 1700.0f, 4000.0f, 10000.0f
 };
 // kBodyCost[lv - 1] = Red Orbs required to upgrade from (lv - 1) -> lv (kBodyCost[0] = 0 for initial Lv.1)
 inline constexpr int64_t kBodyCost[kMaxDamageLevel] = {
-    0, 800, 2200, 6000, 15000, 36000,
-    75000, 145000, 270000, 400000, 650000, 1000000
+    0, 2500, 5500, 10000, 18000, 28000,
+    42000, 54000, 80000, 120000, 540000, 1300000
 };
 
-// Mirage Blade Base Damage (M): 12 tiers (Lv.1..12), total cost = 1,950,000 Red Orbs
+// Mirage Blade Base Damage (M): 12 tiers (Lv.1..12)
 inline constexpr float kMirageDmg[kMaxDamageLevel] = {
-    4.0f, 6.0f, 10.0f, 18.0f, 30.0f, 52.0f,
-    90.0f, 150.0f, 240.0f, 350.0f, 470.0f, 750.0f
+    3.0f, 5.0f, 8.0f, 12.0f, 18.0f, 28.0f,
+    43.0f, 66.0f, 105.0f, 165.0f, 360.0f, 800.0f
 };
 // kMirageCost[lv - 1] = Red Orbs required to upgrade from (lv - 1) -> lv (kMirageCost[0] = 0 for initial Lv.1)
 inline constexpr int64_t kMirageCost[kMaxDamageLevel] = {
-    0, 600, 1900, 4500, 11000, 27000,
-    55000, 110000, 210000, 300000, 480000, 750000
+    0, 1800, 4200, 7500, 13500, 21000,
+    30000, 42000, 60000, 80000, 420000, 1000000
 };
 
-// Mirage Blade 1-DT Skill Unlock Costs (total = 150,000 Red Orbs)
+// Mirage Blade 1-DT Skill Unlock Costs
 inline constexpr int64_t kSkillUnlockCost[kMirageSkillCount] = {
-    3000,   // [0] Spiral Blades
-    12000,  // [1] Blistering Blades
-    35000,  // [2] Storm Blades
-    100000  // [3] Heavy Rain Blades
+    2500, 7500, 18000, 32000
 };
 
-// Spatial Portal (空间传送门) unlock price: 500,000 Red Orbs (one-off, "其他" category)
-inline constexpr int64_t kPortalUnlockCost = 500000;
+// Spatial Portal (空间传送门) unlock price (one-off, "其他" category)
+inline constexpr int64_t kPortalUnlockCost = 400000;
 
 // Mirage Blade Multipliers relative to single-shot base damage M
 inline constexpr float kMirageNormalDmgMul = 1.0f;
 inline constexpr float kMirageSkillDmgMul[kMirageSkillCount] = {
-    1.8f,   // [0] Spiral Blades (per hit, up to 6x3=18 hits -> 32.4x M)
-    4.0f,   // [1] Blistering Blades (per blade, 8 symmetric blades -> 32.0x M)
-    3.5f,   // [2] Storm Blades (per blade, 6 blades -> 21.0x M)
-    2.0f    // [3] Heavy Rain Blades (per blade, 17 blades)
+    1.1f, 8.5f, 3.5f, 2.0f
 };
 
-// Purple Orb DT Gauge Expansion Costs: Preset 0=55, Preset 1=80 (default), Preset 2=125
+// Purple Orb DT Gauge Expansion Costs: three installer presets
 // Column index tier = (currentDtMaxRunes - 3), 0..6 for 3->4 through 9->10
 inline constexpr int32_t kDtExpandCost[kDtPresetCount][kDtExpandTiers] = {
-    { 2, 3,  5,  8, 10, 12, 15 }, // Preset 0: Steady / 稳健档 (total 55)
-    { 2, 4,  6, 10, 14, 20, 24 }, // Preset 1: Standard / 耐玩档 (total 80, default)
-    { 3, 5, 10, 15, 22, 30, 40 }  // Preset 2: Hardcore / 长线硬核档 (total 125)
+    { 1, 1, 2, 2, 3,  4,  5 },
+    { 1, 2, 2, 3, 4,  6,  8 },
+    { 2, 3, 4, 5, 7, 10, 14 }
 };
-inline constexpr int32_t kDtPresetTotalCost[kDtPresetCount] = { 55, 80, 125 };
+inline constexpr int32_t kDtPresetTotalCost[kDtPresetCount] = { 18, 26, 45 };
+
+// Blue Orb max-HP expansion: index is the tier being purchased (0 -> 1 .. 9 -> 10).
+inline constexpr int32_t kBlueExpandCost[kBluePresetCount][kMaxBlueHpLevel] = {
+    { 1, 1, 1, 1, 2, 2, 3,  4,  5,  5 },
+    { 1, 1, 2, 2, 3, 4, 5,  6,  8, 10 },
+    { 1, 2, 3, 4, 5, 7, 9, 12, 15, 18 }
+};
+inline constexpr int32_t kBluePresetTotalCost[kBluePresetCount] = { 25, 42, 76 };
 
 // Enemy orb drop classification matching Section 3.3 & 3.4 of the spec
 enum class EnemyOrbCategory : int32_t {
@@ -127,6 +142,7 @@ enum class EnemyOrbCategory : int32_t {
 struct EnemyOrbBaseReward {
     int32_t baseRedOrbs    = 0;
     int32_t basePurpleOrbs = 0; // Never multiplied by Survivor Level!
+    int32_t baseBlueOrbs   = 0; // Never multiplied by enemy scaling!
 };
 
 enum class UpgradeResult : int32_t {
@@ -134,6 +150,7 @@ enum class UpgradeResult : int32_t {
     AlreadyMaxOrUnlocked,
     InsufficientRedOrbs,
     InsufficientPurpleOrbs,
+    InsufficientBlueOrbs,
     InvalidArgument,
     NothingToRefund
 };
@@ -141,32 +158,41 @@ enum class UpgradeResult : int32_t {
 struct ProgressionSnapshot {
     int64_t  redOrbs              = 0;
     int32_t  purpleOrbs           = 0;
+    int32_t  blueOrbs             = 0;
     int32_t  yamatoDamageLevel    = 1;     // 1..12
     int32_t  mirageDamageLevel    = 1;     // 1..12
     uint32_t unlockedSkillsMask   = 0;     // bit0=Spiral, bit1=Blistering, bit2=Storm, bit3=HeavyRain, bit4=Portal
     int32_t  dtMaxRunes           = 3;     // 3..10
-    int32_t  purpleOrbPreset      = 1;     // 0=55, 1=80 (default), 2=125
+    int32_t  purpleOrbPreset      = 1;     // 0..2
     int32_t  dtTierPaidCost[kDtExpandTiers] = {}; // Exact paid Purple Orbs per bought tier 0..6 (anti-exploit)
+    int32_t  blueHpLevel          = 0;     // 0..10
+    int32_t  blueOrbPreset        = 1;     // 0..2
+    int32_t  blueTierPaidCost[kMaxBlueHpLevel] = {}; // Exact paid Blue Orbs per bought tier
+    int32_t  volatilePityCount    = 0;     // 0..kVolatilePurplePity-1
 
     // Convenience derived values for UI/HUD rendering (consistent with raw fields above)
-    float    currentBodyDamage    = 35.0f;
-    float    nextBodyDamage       = 60.0f; // equals currentBodyDamage at max level
-    int64_t  nextBodyCost         = 800;   // 0 at max level
-    float    currentMirageDamage  = 4.0f;
-    float    nextMirageDamage     = 6.0f; // equals currentMirageDamage at max level
-    int64_t  nextMirageCost       = 600;   // 0 at max level
-    int32_t  nextDtExpandCost     = 2;     // 0 at max (10 runes)
+    float    currentBodyDamage    = 30.0f;
+    float    nextBodyDamage       = 48.0f; // equals currentBodyDamage at max level
+    int64_t  nextBodyCost         = 2500;  // 0 at max level
+    float    currentMirageDamage  = 3.0f;
+    float    nextMirageDamage     = 5.0f; // equals currentMirageDamage at max level
+    int64_t  nextMirageCost       = 1800;  // 0 at max level
+    int32_t  nextDtExpandCost     = 1;     // 0 at max (10 runes)
+    float    currentBlueBonusHp   = 0.0f;
+    int32_t  nextBlueExpandCost   = 1;     // 0 at max (level 10)
     int32_t  unlockedSkillCount   = 0;     // 0..4 (Mirage family ONLY — the Spatial Portal is NOT counted here)
     bool     portalUnlocked       = false; // Spatial Portal unlocked (bit4 of unlockedSkillsMask)
-    int64_t  lastPortalRefundCost = 0;     // kPortalUnlockCost (500,000) when unlocked, else 0
+    int64_t  lastPortalRefundCost = 0;     // kPortalUnlockCost when unlocked, else 0
 
     // Exact refund preview values (100% immune to preset-switch exploits)
     int64_t  totalSpentRedOrbs    = 0;     // Sum of all currently invested Red Orbs (body + mirage + skills)
     int32_t  totalSpentPurpleOrbs = 0;     // Sum of dtTierPaidCost[0..dtMaxRunes-4]
+    int32_t  totalSpentBlueOrbs   = 0;     // Sum of blueTierPaidCost[0..blueHpLevel-1]
     int64_t  lastBodyRefundCost   = 0;     // 0 if Lv.1, else kBodyCost[yamatoDamageLevel - 1]
     int64_t  lastMirageRefundCost = 0;     // 0 if Lv.1, else kMirageCost[mirageDamageLevel - 1]
     int32_t  lastDtRefundCost     = 0;     // 0 if 3 runes, else dtTierPaidCost[dtMaxRunes - 4]
-    bool     hasAnyUpgrade        = false; // True if any level > 1, skill unlocked, or dtMaxRunes > 3
+    int32_t  lastBlueRefundCost   = 0;     // 0 at level 0, else exact last paid Blue Orb cost
+    bool     hasAnyUpgrade        = false; // Includes blueHpLevel > 0
     int64_t  lastExternalCmdSeq   = 0;     // Highest Seq executed from yamato_orb_cmd.ini
 };
 
@@ -176,14 +202,19 @@ struct OrbHudEventState {
     uint64_t  gainSeq           = 0;     // Monotonic seq incremented strictly on gameplay orb drops/gains (NEVER on refunds!)
     int64_t   currentRedOrbs    = 0;
     int32_t   currentPurpleOrbs = 0;
+    int32_t   currentBlueOrbs   = 0;
     int64_t   lastRedDelta      = 0;     // Signed delta of last mutation (+gain/+refund / -spend)
     int32_t   lastPurpleDelta   = 0;     // Signed delta of last mutation (+gain/+refund / -spend)
+    int32_t   lastBlueDelta     = 0;
     int64_t   totalRedGained    = 0;     // Cumulative monotonic gameplay gained red orbs (unchanged on refunds)
     int64_t   totalPurpleGained = 0;     // Cumulative monotonic gameplay gained purple orbs (unchanged on refunds)
+    int64_t   totalBlueGained   = 0;
     int64_t   totalRedSpent     = 0;     // Cumulative net spent red orbs
     int64_t   totalPurpleSpent  = 0;     // Cumulative net spent purple orbs
+    int64_t   totalBlueSpent    = 0;
     bool      redChanged        = false; // True if last mutation changed RedOrbs
     bool      purpleChanged     = false; // True if last mutation changed PurpleOrbs
+    bool      blueChanged       = false;
     bool      lastWasSpend      = false; // True if last mutation was an upgrade purchase
     bool      lastFromUpgradeUi = false; // True if last mutation was an Upgrade UI purchase, undo, or full reset (never pop gameplay HUD!)
     ULONGLONG lastChangeTickMs  = 0;     // GetTickCount64() timestamp of last mutation
@@ -195,6 +226,8 @@ struct OrbHudEventState {
 EnemyOrbBaseReward GetBaseRewardForCategory(EnemyOrbCategory cat);
 double   GetSurvivorOrbMultiplier(int statusLevel);
 int64_t  ComputeScaledRedOrbs(int32_t baseRedOrbs, int statusLevel);
+float    ComputeEnemyOrbMultiplier(int enemyLevel, bool isNgPlus, EnemyOrbCategory cat, float actualMaxHp);
+int64_t  ComputeScaledRedOrbsV3(int64_t baseRedOrbs, int enemyLevel, bool isNgPlus, EnemyOrbCategory cat, float actualMaxHp);
 float    GetBodyDamageForLevel(int level);
 int64_t  GetBodyUpgradeCostForNextLevel(int currentLevel);
 float    GetMirageDamageForLevel(int level);
@@ -203,6 +236,8 @@ int64_t  GetSkillUnlockCost(int idx);
 float    GetMirageSkillDamageMul(int idx);
 int32_t  GetDtExpandCostForNextRune(int currentMaxRunes, int preset);
 int32_t  GetDtPresetTotalCost(int preset);
+int32_t  GetBlueExpandCostForNextLevel(int32_t curLevel, int preset);
+int32_t  GetBluePresetTotalCost(int preset);
 const char* GetSkillDisplayNameEn(int idx);
 const char* GetSkillDisplayNameZh(int idx);
 
@@ -242,18 +277,19 @@ OrbHudEventState    GetOrbHudEventState();
 // Lock-free fast getters for combat hot paths
 float    GetCurrentBodyDamage();
 float    GetCurrentMirageBaseDamage();
+float    GetCurrentBlueBonusMaxHp();
 int32_t  GetCurrentDtMaxRunes();
 bool     IsSkillUnlocked(int idx); // Mirage family only (idx 0..kMirageSkillCount-1)
 
-// Spatial Portal ("其他" category) — one-off unlock for 500,000 Red Orbs.
+// Spatial Portal ("其他" category) — one-off unlock for 400,000 Red Orbs.
 // The unlock state lives in bit4 (kSkillBitPortal) of unlockedSkillsMask, so it is
 // persisted through the very same "UnlockedSkillsMask" INI key (save-slot compatible:
 // legacy saves simply have bit4 = 0 => portal locked).
 bool     IsPortalUnlocked();                       // lock-free read of g_fastSkillMask bit4
-int64_t  GetPortalUnlockCost();                    // kPortalUnlockCost (500,000)
+int64_t  GetPortalUnlockCost();                    // kPortalUnlockCost (400,000)
 // Primary API: the UpgradeResult is returned directly.
-UpgradeResult TryUnlockPortal();                   // spends 500,000 Red Orbs, sets bit4, persists
-UpgradeResult TryRefundPortal();                   // refunds 500,000 Red Orbs, clears bit4, persists
+UpgradeResult TryUnlockPortal();                   // spends 400,000 Red Orbs, sets bit4, persists
+UpgradeResult TryRefundPortal();                   // refunds 400,000 Red Orbs, clears bit4, persists
 // Out-param compatibility overloads (identical semantics). The FIRST parameter has NO
 // default value, so the zero-argument overloads above stay unambiguous.
 bool     TryUnlockPortal(UpgradeResult* outResult, int64_t* outDeficit = nullptr);
@@ -264,18 +300,30 @@ bool TryUpgradeBodyDamage(UpgradeResult* outResult = nullptr, int64_t* outDefici
 bool TryUpgradeMirageDamage(UpgradeResult* outResult = nullptr, int64_t* outDeficit = nullptr);
 bool TryUnlockMirageSkill(int idx, UpgradeResult* outResult = nullptr, int64_t* outDeficit = nullptr);
 bool TryExpandDtGauge(UpgradeResult* outResult = nullptr, int32_t* outDeficit = nullptr);
+UpgradeResult TryExpandBlueHp();
+UpgradeResult TryRefundBlueHp(int32_t* outRefundedOrbs = nullptr);
 
 // Per-item undo (single step / single skill) & full reset (zero-exploit exact refunds, atomic save)
 bool TryRefundBodyDamage(UpgradeResult* outRes = nullptr, int64_t* outRefunded = nullptr);
 bool TryRefundMirageDamage(UpgradeResult* outRes = nullptr, int64_t* outRefunded = nullptr);
 bool TryRefundMirageSkill(int skillIdx, UpgradeResult* outRes = nullptr, int64_t* outRefunded = nullptr);
 bool TryRefundDtGauge(UpgradeResult* outRes = nullptr, int32_t* outRefunded = nullptr);
-bool TryResetAllUpgrades(UpgradeResult* outRes = nullptr, int64_t* outRedRefunded = nullptr, int32_t* outPurpleRefunded = nullptr);
+// Full reset of every purchased upgrade (zero-exploit exact refunds, atomic save).
+// Primary API (BalanceRevision=3): returns the UpgradeResult directly and refunds
+// Red + Purple + Blue Orbs exactly.
+UpgradeResult TryResetAllUpgrades(int64_t* outRedRefunded = nullptr, int32_t* outPurpleRefunded = nullptr, int32_t* outBlueRefunded = nullptr);
+// Out-param compatibility overload (legacy callers expecting a bool + UpgradeResult out-param).
+// The FIRST parameter carries NO default value, so the zero-argument overload above stays unambiguous.
+bool TryResetAllUpgrades(UpgradeResult* outRes, int64_t* outRedRefunded = nullptr, int32_t* outPurpleRefunded = nullptr, int32_t* outBlueRefunded = nullptr);
 
-// Switches Purple Orb preset (0=55, 1=80, 2=125). Only affects future DT tiers; never shrinks DtMaxRunes or alters dtTierPaidCost.
+// Preset switches only affect future tiers; they never shrink purchased levels or alter paid costs.
 bool SetPurpleOrbPreset(int preset);
+void SetBlueOrbPreset(int preset);
 
-// Awards (or adjusts) Red and/or Purple Orbs, updates OrbHudEventState, and triggers atomic save.
-void AddOrbs(int64_t red, int32_t purple);
+// Advances and persists the normal Volatile purple pity counter; true exactly every third call.
+bool ConsumeVolatilePurplePity();
+
+// Awards (or adjusts) Red, Purple and/or Blue Orbs, updates OrbHudEventState, and triggers atomic save.
+void AddOrbs(int64_t red, int32_t purple, int32_t blue = 0);
 
 } // namespace YamatoProgression

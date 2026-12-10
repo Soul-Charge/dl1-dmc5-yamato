@@ -141,6 +141,13 @@ int ReadIniInt(const char* sec, const char* key, int defVal) {
     return static_cast<int>(GetPrivateProfileIntA(sec, key, defVal, g_iniPath));
 }
 
+// Returns true when the key physically exists in the INI file (even with an empty value).
+bool IniKeyExists(const char* sec, const char* key) {
+    char outBuf[8] = {};
+    DWORD n = GetPrivateProfileStringA(sec, key, nullptr, outBuf, static_cast<DWORD>(sizeof(outBuf)), g_iniPath);
+    return (n != 0);
+}
+
 void ReadIniString(const char* sec, const char* key, const char* defVal, char* outBuf, size_t outCap) {
     if (!outBuf || outCap == 0) return;
     GetPrivateProfileStringA(sec, key, defVal ? defVal : "", outBuf, static_cast<DWORD>(outCap), g_iniPath);
@@ -184,6 +191,7 @@ void WriteOrbHudAndUiSections() {
     WriteIniInt("UpgradeUI", "AllowWithoutYamato", g_cfg.upgradeUiAllowWithoutYamato ? 1 : 0);
     WriteIniInt("UpgradeUI", "EscPauseMainScreenId", g_cfg.escPauseMainScreenIdOverride);
     WriteIniInt("Progression", "PurpleOrbPreset", g_cfg.purpleOrbPreset);
+    WriteIniInt("Progression", "BlueOrbPreset", g_cfg.blueOrbPreset);
     WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
 }
 
@@ -207,6 +215,64 @@ void WritePortalSection() {
     WriteIniFloat("Portal", "OpenDurationSec", g_cfg.portalOpenDurationSec);
     WriteIniFloat("Portal", "Volume", g_cfg.portalVolume);
     WriteIniInt("Portal", "AllowInSafezone", g_cfg.portalAllowInSafezone ? 1 : 0);
+}
+
+// Balance migration rev 1 -> rev 2: only untouched legacy defaults are upgraded,
+// any value the user edited by hand is preserved.
+void MigrateBalanceRev1To2(int fileBalanceRev) {
+    int migrated = 0;
+    auto migrateIfOld = [&](float& field, const char* sec, const char* key,
+                            float oldDef1, float oldDef2, float newDef) {
+        if (std::fabs(field - oldDef1) < 1e-3f || std::fabs(field - oldDef2) < 1e-3f) {
+            field = newDef;
+            WriteIniFloat(sec, key, field);
+            ++migrated;
+        }
+    };
+    // Migrate only untouched legacy defaults (v0.2.1 0.90 & v0.2.2 1.00 for ComboA1), preserving user edits
+    migrateIfOld(g_cfg.comboA1DamageMul,      "YamatoMoves",  "ComboA1DamageMul",      1.00f, 0.90f, 0.65f);
+    migrateIfOld(g_cfg.rapidSlashDamageMul,   "YamatoMoves",  "RapidSlashDamageMul",   1.35f, 1.35f, 1.00f);
+    migrateIfOld(g_cfg.jcBaseDamageMul,       "JudgementCut", "NormalDamageMul",       1.10f, 1.10f, 2.00f);
+    migrateIfOld(g_cfg.jjc12DamageMul,        "JudgementCut", "Jjc12DamageMul",        3.30f, 3.30f, 5.00f);
+    migrateIfOld(g_cfg.jjc3FinisherDamageMul, "JudgementCut", "Jjc3FinisherDamageMul", 3.60f, 3.60f, 5.60f);
+    g_cfg.balanceRevision = 2;
+    WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
+    LogMsg("Config balance migration rev %d -> 2: migrated=%d/5 (A1=%.2f Rapid=%.2f JC=%.2f JJC12=%.2f JJC3=%.2f)",
+           fileBalanceRev, migrated,
+           g_cfg.comboA1DamageMul, g_cfg.rapidSlashDamageMul,
+           g_cfg.jcBaseDamageMul, g_cfg.jjc12DamageMul, g_cfg.jjc3FinisherDamageMul);
+}
+
+// Balance migration rev 2 -> rev 3: only values still sitting on the Rev-2 defaults are
+// upgraded to the Rev-3 defaults. Hand-tuned values keep their number (no rollback of
+// mirageNormalCooldownSec / mirageProjectileSpeed / jceAttackRadius / jceFieldRadius /
+// jceStormTotalDmgMul / jceFinisherDmgMul / dtGainHitMirage, which are not part of this list).
+void MigrateBalanceRev2To3(int fileBalanceRev) {
+    int migrated = 0;
+    auto migrateRev3 = [&](float& field, const char* sec, const char* key,
+                           float oldDef, float newDef) {
+        if (std::fabs(field - oldDef) < 1e-4f) {
+            field = newDef;
+            WriteIniFloat(sec, key, field);
+            ++migrated;
+        } else if (!IniKeyExists(sec, key)) {
+            WriteIniFloat(sec, key, field); // key was absent: persist the effective Rev-3 default
+        }
+    };
+    migrateRev3(g_cfg.dtGainHitSlash,         "DevilTrigger",  "GainHitSlash",         0.08f, 0.12f);
+    migrateRev3(g_cfg.jcBaseDamageMul,        "JudgementCut", "NormalDamageMul",       2.00f, 1.50f);
+    migrateRev3(g_cfg.jjc12DamageMul,         "JudgementCut", "Jjc12DamageMul",        5.00f, 3.00f);
+    migrateRev3(g_cfg.jjc3FinisherDamageMul,  "JudgementCut", "Jjc3FinisherDamageMul", 5.60f, 3.60f);
+    migrateRev3(g_cfg.comboA1DamageMul,      "YamatoMoves",  "ComboA1DamageMul",      0.65f, 0.85f);
+    migrateRev3(g_cfg.rapidSlashDamageMul,   "YamatoMoves",  "RapidSlashDamageMul",   1.00f, 1.50f);
+    migrateRev3(g_cfg.rapidSlashCooldownSec, "YamatoMoves",  "RapidSlashCooldownSec", 1.00f, 1.80f);
+    g_cfg.balanceRevision = 3;
+    WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
+    LogMsg("Config balance migration rev %d -> 3: migrated=%d/7 (Slash=%.2f JC=%.2f JJC12=%.2f JJC3=%.2f A1=%.2f Rapid=%.2f RapidCD=%.2f)",
+           fileBalanceRev, migrated,
+           g_cfg.dtGainHitSlash, g_cfg.jcBaseDamageMul, g_cfg.jjc12DamageMul,
+           g_cfg.jjc3FinisherDamageMul, g_cfg.comboA1DamageMul,
+           g_cfg.rapidSlashDamageMul, g_cfg.rapidSlashCooldownSec);
 }
 
 } // namespace
@@ -441,7 +507,7 @@ void LoadConfig() {
     // dtMaxRunes is driven authoritatively by YamatoProgression::LoadProgression() below (3..10, default 3).
     g_cfg.dtMaxRunes            = 3;
     g_cfg.dtInitialRunes        = ReadIniFloat("DevilTrigger", "InitialRunes", 3.0f);
-    g_cfg.dtGainHitSlash        = ReadIniFloat("DevilTrigger", "GainHitSlash", 0.08f);
+    g_cfg.dtGainHitSlash        = ReadIniFloat("DevilTrigger", "GainHitSlash", 0.12f);
     g_cfg.dtGainHitMirage       = hasOrbHudSec
         ? ReadIniFloat("DevilTrigger", "GainHitMirage", 0.0f)
         : 0.0f; // One-time migration from legacy v0.2.1 (0.04 -> 0.0 per locked spec)
@@ -450,11 +516,22 @@ void LoadConfig() {
     g_cfg.dtGainNotoFull        = ReadIniFloat("DevilTrigger", "GainNotoFull", 1.20f);
     g_cfg.dtGainNotoSkill       = ReadIniFloat("DevilTrigger", "GainNotoSkill", 0.85f);
 
+    // [DevilTrigger] Rev 3 auto-heal (DT -> HP exchange with a hard DT reserve floor)
+    g_cfg.dtAutoHealEnable       = ReadIniInt("DevilTrigger", "AutoHealEnable", 1) != 0;
+    g_cfg.dtAutoHealHpThreshold  = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealHpThreshold", 0.80f),
+                                               0.10f, 1.00f, 0.80f);
+    g_cfg.dtAutoHealMinReserveDt = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealMinReserveDt", 1.00f),
+                                               0.0f, 10.0f, 1.00f);
+    g_cfg.dtAutoHealDtPerSec     = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealDtPerSec", 0.25f),
+                                               0.01f, 5.0f, 0.25f);
+    g_cfg.dtAutoHealHpFracPerSec = ClampFinite(ReadIniFloat("DevilTrigger", "AutoHealHpFracPerSec", 0.08f),
+                                               0.005f, 1.0f, 0.08f);
+
     g_cfg.jcChargeThresholdMs   = ReadIniFloat("JudgementCut", "ChargeThresholdMs", 500.0f);
     g_cfg.jjcMaxChain           = ReadIniInt("JudgementCut", "JjcMaxChain", 3);
-    g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 2.00f);
-    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 5.00f);
-    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 5.60f);
+    g_cfg.jcBaseDamageMul       = ReadIniFloat("JudgementCut", "NormalDamageMul", 1.50f);
+    g_cfg.jjc12DamageMul        = ReadIniFloat("JudgementCut", "Jjc12DamageMul", 3.00f);
+    g_cfg.jjc3FinisherDamageMul = ReadIniFloat("JudgementCut", "Jjc3FinisherDamageMul", 3.60f);
     g_cfg.jcNormalRadius        = ReadIniFloat("JudgementCut", "NormalRadius", 2.5f);
     g_cfg.jjc12Radius           = ReadIniFloat("JudgementCut", "Jjc12Radius", 3.0f);
     g_cfg.jjc3Radius            = ReadIniFloat("JudgementCut", "Jjc3Radius", 3.3f);
@@ -480,14 +557,14 @@ void LoadConfig() {
     g_cfg.portalVolume          = ClampFinite(ReadIniFloat("Portal", "Volume", 1.0f), 0.0f, 1.0f, 1.0f);
     g_cfg.portalAllowInSafezone = ReadIniInt("Portal", "AllowInSafezone", 1) != 0;
 
-    g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.65f);
+    g_cfg.comboA1DamageMul      = ReadIniFloat("YamatoMoves", "ComboA1DamageMul", 0.85f);
     // Legacy removed-move fields silently accepted for backwards INI compatibility
     g_cfg.comboA2DamageMul      = ReadIniFloat("YamatoMoves", "ComboA2DamageMul", 1.05f);
     g_cfg.comboA3DamageMul      = ReadIniFloat("YamatoMoves", "ComboA3DamageMul", 1.65f);
-    g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.00f);
+    g_cfg.rapidSlashDamageMul   = ReadIniFloat("YamatoMoves", "RapidSlashDamageMul", 1.50f);
     g_cfg.rapidSlashDashDist    = ReadIniFloat("YamatoMoves", "RapidSlashDashDist", 15.0f);
     const float fileRapidCd     = ReadIniFloat("YamatoMoves", "RapidSlashCooldownSec", -1.0f);
-    g_cfg.rapidSlashCooldownSec = std::max(0.0f, std::min(10.0f, (fileRapidCd >= 0.0f) ? fileRapidCd : 1.00f));
+    g_cfg.rapidSlashCooldownSec = std::max(0.0f, std::min(10.0f, (fileRapidCd >= 0.0f) ? fileRapidCd : 1.80f));
     const int   fileRapidRev    = ReadIniInt("YamatoMoves", "RapidSlashRevision", 0);
     g_cfg.upperSlashDamageMul   = ReadIniFloat("YamatoMoves", "UpperSlashDamageMul", 1.30f);
     g_cfg.voidSlashDamageMul    = ReadIniFloat("YamatoMoves", "VoidSlashDamageMul", 1.40f);
@@ -524,8 +601,11 @@ void LoadConfig() {
     g_cfg.upgradeUiAllowWithoutYamato  = ReadIniInt("UpgradeUI", "AllowWithoutYamato", 0) != 0;
     g_cfg.escPauseMainScreenIdOverride = ReadIniInt("UpgradeUI", "EscPauseMainScreenId", -1);
     g_cfg.purpleOrbPreset              = std::max(0, std::min(2, ReadIniInt("Progression", "PurpleOrbPreset", 1)));
+    g_cfg.blueOrbPreset                = std::max(0, std::min(2, ReadIniInt("Progression", "BlueOrbPreset", 1)));
     const int fileBalanceRev           = ReadIniInt("Progression", "BalanceRevision", 1);
-    g_cfg.balanceRevision              = (exists && fileBalanceRev >= 2) ? fileBalanceRev : 2;
+    // Rev 3 schema. An older file still loads its stored (user) values; the migration
+    // helpers below upgrade untouched legacy defaults in place.
+    g_cfg.balanceRevision              = (exists && fileBalanceRev >= 3) ? fileBalanceRev : 3;
 
     ReloadShrineConfig();
 
@@ -540,30 +620,25 @@ void LoadConfig() {
 
     bool hasUiSec = (ReadIniInt("UI", "EnableOverlay", -1) >= 0);
     if (!exists || !hasUiSec) {
+        // Partial / missing INI: upgrade an old balance revision before writing defaults.
+        if (exists && fileBalanceRev < 2) MigrateBalanceRev1To2(fileBalanceRev);
+        if (exists && fileBalanceRev < 3) MigrateBalanceRev2To3(fileBalanceRev);
         SaveConfig();
     } else {
-        if (fileBalanceRev < 2) {
-            int migrated = 0;
-            auto migrateIfOld = [&](float& field, const char* sec, const char* key,
-                                    float oldDef1, float oldDef2, float newDef) {
-                if (std::fabs(field - oldDef1) < 1e-3f || std::fabs(field - oldDef2) < 1e-3f) {
-                    field = newDef;
-                    WriteIniFloat(sec, key, field);
-                    ++migrated;
-                }
-            };
-            // Migrate only untouched legacy defaults (v0.2.1 0.90 & v0.2.2 1.00 for ComboA1), preserving user edits
-            migrateIfOld(g_cfg.comboA1DamageMul,      "YamatoMoves",  "ComboA1DamageMul",      1.00f, 0.90f, 0.65f);
-            migrateIfOld(g_cfg.rapidSlashDamageMul,   "YamatoMoves",  "RapidSlashDamageMul",   1.35f, 1.35f, 1.00f);
-            migrateIfOld(g_cfg.jcBaseDamageMul,       "JudgementCut", "NormalDamageMul",       1.10f, 1.10f, 2.00f);
-            migrateIfOld(g_cfg.jjc12DamageMul,        "JudgementCut", "Jjc12DamageMul",        3.30f, 3.30f, 5.00f);
-            migrateIfOld(g_cfg.jjc3FinisherDamageMul, "JudgementCut", "Jjc3FinisherDamageMul", 3.60f, 3.60f, 5.60f);
-            g_cfg.balanceRevision = 2;
-            WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
-            LogMsg("Config balance migration rev %d -> 2: migrated=%d/5 (A1=%.2f Rapid=%.2f JC=%.2f JJC12=%.2f JJC3=%.2f)",
-                   fileBalanceRev, migrated,
-                   g_cfg.comboA1DamageMul, g_cfg.rapidSlashDamageMul,
-                   g_cfg.jcBaseDamageMul, g_cfg.jjc12DamageMul, g_cfg.jjc3FinisherDamageMul);
+        // One-shot balance migrations: rev 1 -> 2 first, then rev 2 -> 3 on top of it.
+        if (fileBalanceRev < 2) MigrateBalanceRev1To2(fileBalanceRev);
+        if (fileBalanceRev < 3) MigrateBalanceRev2To3(fileBalanceRev);
+        // Back-fill the Rev-3 [DevilTrigger] auto-heal keys and [Progression] BlueOrbPreset
+        // for INI files created before they existed (never overwrites an existing key).
+        if (!IniKeyExists("DevilTrigger", "AutoHealEnable")) {
+            WriteIniInt("DevilTrigger", "AutoHealEnable", g_cfg.dtAutoHealEnable ? 1 : 0);
+            WriteIniFloat("DevilTrigger", "AutoHealHpThreshold", g_cfg.dtAutoHealHpThreshold);
+            WriteIniFloat("DevilTrigger", "AutoHealMinReserveDt", g_cfg.dtAutoHealMinReserveDt);
+            WriteIniFloat("DevilTrigger", "AutoHealDtPerSec", g_cfg.dtAutoHealDtPerSec);
+            WriteIniFloat("DevilTrigger", "AutoHealHpFracPerSec", g_cfg.dtAutoHealHpFracPerSec);
+        }
+        if (!IniKeyExists("Progression", "BlueOrbPreset")) {
+            WriteIniInt("Progression", "BlueOrbPreset", g_cfg.blueOrbPreset);
         }
         if (ReadIniInt("Shrine", "Enabled", -1) < 0) {
             WriteShrineSection();
@@ -648,6 +723,11 @@ void SaveConfig() {
     WriteIniFloat("DevilTrigger", "GainNotoShort", g_cfg.dtGainNotoShort);
     WriteIniFloat("DevilTrigger", "GainNotoFull", g_cfg.dtGainNotoFull);
     WriteIniFloat("DevilTrigger", "GainNotoSkill", g_cfg.dtGainNotoSkill);
+    WriteIniInt("DevilTrigger", "AutoHealEnable", g_cfg.dtAutoHealEnable ? 1 : 0);
+    WriteIniFloat("DevilTrigger", "AutoHealHpThreshold", g_cfg.dtAutoHealHpThreshold);
+    WriteIniFloat("DevilTrigger", "AutoHealMinReserveDt", g_cfg.dtAutoHealMinReserveDt);
+    WriteIniFloat("DevilTrigger", "AutoHealDtPerSec", g_cfg.dtAutoHealDtPerSec);
+    WriteIniFloat("DevilTrigger", "AutoHealHpFracPerSec", g_cfg.dtAutoHealHpFracPerSec);
 
     WriteIniFloat("JudgementCut", "ChargeThresholdMs", g_cfg.jcChargeThresholdMs);
     WriteIniInt("JudgementCut", "JjcMaxChain", g_cfg.jjcMaxChain);
