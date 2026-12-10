@@ -4206,7 +4206,9 @@ void SpawnSingleMirageBlade(void* player, double nowSec) {
     b.skillIdx    = -1;
     g_mirage.blades.push_back(b);
 
-    PlaySfx(g_sfx.mirageShot, 0.88f, RandRange(0.96f, 1.05f));
+    // DMC5 original "weng" (mirage_spawn.wav / SND_DF_WP08_000_GENEIKEN_AP) plays the moment the
+    // blade materializes; the air-cutting whoosh (mirageShot) is played when it launches.
+    PlaySfx(g_sfx.mirageSpawn, 0.86f, RandRange(0.97f, 1.04f));
     LogMsg("Mirage cast: SingleBlade (side=%s tgt=%p active=%zu)",
            sideSign < 0.0f ? "L" : "R", tgt, g_mirage.blades.size());
 }
@@ -4883,6 +4885,12 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                     if (isBlistering && VLen(b.localOffset) > 0.01f && !blisterSfxPlayed) {
                         blisterSfxPlayed = true;
                         PlaySfx(g_sfx.blisterVolley, 0.92f);
+                    } else if (b.skillIdx < 0 && !b.isRainBlade) {
+                        // Normal single shot ONLY (skillIdx == -1). Blistering carries
+                        // kSkillBlistering, Storm is routed through the isStormBlade branch above,
+                        // Spiral never enters Condensing and HeavyRain spawns straight into Flying,
+                        // so no skill blade can reach this whoosh.
+                        PlaySfx(g_sfx.mirageShot, 0.88f, RandRange(0.96f, 1.05f));
                     }
                 }
             }
