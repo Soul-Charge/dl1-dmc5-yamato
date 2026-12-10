@@ -102,9 +102,11 @@ bool g_prevNavKeys[kNumPolledNavKeys] = {};
 bool g_wasUiOpenPrevFrame = false;
 
 // Upgrade UI state (Render thread only)
-// Left sidebar categories: 0=Body, 1=MirageDmg, 2=MirageSkills, 3=DT, 4=Other (Spatial Portal)
-constexpr int     kCategoryCount     = 5;
+// Left sidebar categories: 0=Body, 1=MirageDmg, 2=MirageSkills, 3=DT, 4=Other (Spatial Portal),
+//                         5=Blue Orb MaxHP Expansion (BalanceRevision=3)
+constexpr int     kCategoryCount     = 6;
 constexpr int     kCatOther          = 4;
+constexpr int     kCatBlueHp         = 5;
 // Local alias for the Spatial Portal unlock bit (bit4 of unlockedSkillsMask).
 constexpr uint32_t kSkillMaskPortal  = YamatoProgression::kSkillBitPortal;
 int               g_selectedCategory  = 0;
@@ -744,6 +746,25 @@ void ExecuteCurrentAction() {
         } else if (res == UpgradeResult::AlreadyMaxOrUnlocked) {
             TriggerPurchaseDeny(L"空间传送门已解锁");
         }
+    } else if (g_selectedCategory == kCatBlueHp) {
+        // BalanceRevision=3: Blue Orb MaxHP expansion (Lv.0..10, +30 MaxHP per level)
+        const UpgradeResult bres = TryExpandBlueHp();
+        if (bres == UpgradeResult::Ok) {
+            ProgressionSnapshot s = GetProgressionSnapshot();
+            wchar_t buf[160];
+            std::swprintf(buf, 160, L"扩容成功！生命上限 Lv.%d / %d（+%.0f MaxHP）",
+                          s.blueHpLevel, kMaxBlueHpLevel,
+                          static_cast<double>(s.currentBlueBonusHp));
+            TriggerPurchaseSuccess(buf);
+        } else if (bres == UpgradeResult::InsufficientBlueOrbs) {
+            ProgressionSnapshot s = GetProgressionSnapshot();
+            int64_t deficit = static_cast<int64_t>(s.nextBlueExpandCost) - static_cast<int64_t>(s.blueOrbs);
+            TriggerPurchaseDeny(L"蓝魔魂石不足，还差 " + FormatCommaInt64(deficit > 0 ? deficit : 0) + L" 颗");
+        } else if (bres == UpgradeResult::AlreadyMaxOrUnlocked) {
+            TriggerPurchaseDeny(L"生命上限扩容已达到满级 Lv.10（+300 MaxHP）");
+        } else {
+            TriggerPurchaseDeny(L"当前无法扩容生命上限");
+        }
     }
 }
 
@@ -804,6 +825,19 @@ void ExecuteCurrentUndo() {
         } else {
             TriggerPurchaseDeny(L"空间传送门尚未解锁，无需撤销");
         }
+    } else if (g_selectedCategory == kCatBlueHp) {
+        // BalanceRevision=3: single-step Blue Orb MaxHP refund (exact paid cost of the last tier)
+        int32_t refunded = 0;
+        const UpgradeResult bres = TryRefundBlueHp(&refunded);
+        if (bres == UpgradeResult::Ok) {
+            ProgressionSnapshot s = GetProgressionSnapshot();
+            wchar_t buf[160];
+            std::swprintf(buf, 160, L"已撤销一阶！精确退还 %ls 颗蓝魔魂石（生命上限 Lv.%d / %d）",
+                          FormatCommaInt64(refunded).c_str(), s.blueHpLevel, kMaxBlueHpLevel);
+            TriggerPurchaseSuccess(buf);
+        } else {
+            TriggerPurchaseDeny(L"生命上限扩容处于初始 Lv.0，无可撤销阶数");
+        }
     }
 }
 
@@ -819,40 +853,60 @@ void HandleResetAllTrigger() {
         g_resetAllArmed    = true;
         g_resetAllArmTimer = 4.0f;
         YamatoCombat::PlayUiMoveSfx();
-        wchar_t buf[192];
-        std::swprintf(buf, 192, L"再次点击或按 R 确认重置全部升级（将精确退还 %ls 红魂 / %ls 紫魂）",
+        wchar_t buf[224];
+        std::swprintf(buf, 224, L"再次点击或按 R 确认重置全部升级（将精确退还 %ls 红魂 / %ls 紫魂 / %ls 蓝魂）",
                       FormatCommaInt64(prog.totalSpentRedOrbs).c_str(),
-                      FormatCommaInt64(prog.totalSpentPurpleOrbs).c_str());
+                      FormatCommaInt64(prog.totalSpentPurpleOrbs).c_str(),
+                      FormatCommaInt64(prog.totalSpentBlueOrbs).c_str());
         SetFeedback(buf, false, false);
         g_feedbackTimerSec = 4.0f;
         return;
     }
 
     DisarmResetAll();
-    UpgradeResult res = UpgradeResult::InvalidArgument;
-    int64_t redRef = 0;
+    int64_t redRef  = 0;
     int32_t purpRef = 0;
-    if (TryResetAllUpgrades(&res, &redRef, &purpRef)) {
+    int32_t blueRef = 0;
+    // BalanceRevision=3 three-color signature: Red + Purple + Blue exact refunds
+    const UpgradeResult res = TryResetAllUpgrades(&redRef, &purpRef, &blueRef);
+    if (res == UpgradeResult::Ok) {
         YamatoCombat::SyncDtCapFromProgression(false);
-        wchar_t buf[192];
-        std::swprintf(buf, 192, L"已重置全部升级！精确退还 %ls 红魔魂石 / %ls 颗紫魔魂石",
+        wchar_t buf[224];
+        std::swprintf(buf, 224, L"已重置全部升级！精确退还 %ls 红魔魂石 / %ls 颗紫魔魂石 / %ls 颗蓝魔魂石",
                       FormatCommaInt64(redRef).c_str(),
-                      FormatCommaInt64(purpRef).c_str());
+                      FormatCommaInt64(purpRef).c_str(),
+                      FormatCommaInt64(blueRef).c_str());
         TriggerPurchaseSuccess(buf);
     } else {
         TriggerPurchaseDeny(L"当前无任何已购升级，无需重置");
     }
 }
 
-void DrawSmallOrbIcon(Ui2DRenderer& ui, const YfxTextureTable& tex, float x, float y, float sz, bool isPurple, float alpha) {
-    int slot = isPurple ? YFX_UI_PURPLE_ORB : YFX_UI_RED_ORB;
+enum class OrbKind : uint8_t { Red = 0, Purple = 1, Blue = 2 };
+
+void DrawSmallOrbIcon(Ui2DRenderer& ui, const YfxTextureTable& tex, float x, float y, float sz, OrbKind kind, float alpha) {
+    if (kind == OrbKind::Blue) {
+        // No YFX1 blue-orb sprite exists yet: draw an ice-blue / indigo faceted crystal that matches
+        // the red/purple sprite footprint and the UI's ice-cyan visual language.
+        float cx = x + sz * 0.5f, cy = y + sz * 0.5f, r = sz * 0.46f;
+        UiColor indigo = UiColor::FromHex(0x2E4BFF, alpha);
+        UiColor ice    = UiColor::FromHex(0x4FA8FF, alpha);
+        UiColor glint  = UiColor::FromHex(0xC4F4FF, alpha);
+        ui.DrawTri(cx, cy - r, cx + r * 0.72f, cy, cx, cy + r, ice);
+        ui.DrawTri(cx, cy - r, cx, cy + r, cx - r * 0.72f, cy, indigo);
+        float r2 = r * 0.50f;
+        ui.DrawTri(cx, cy - r2, cx + r2 * 0.72f, cy, cx, cy + r2, glint.MulAlpha(0.85f));
+        ui.DrawTri(cx, cy - r2, cx, cy + r2, cx - r2 * 0.72f, cy, ice.MulAlpha(0.90f));
+        return;
+    }
+    int slot = (kind == OrbKind::Purple) ? YFX_UI_PURPLE_ORB : YFX_UI_RED_ORB;
     ID3D11ShaderResourceView* srv = tex.Get(slot);
     if (srv) {
         ui.DrawSprite(srv, x, y, sz, sz, 0.0f, 0.0f, 1.0f, 1.0f,
                       UiColor{1.0f, 1.0f, 1.0f, alpha}, UiBlend::Premul, true);
     } else {
         float cx = x + sz * 0.5f, cy = y + sz * 0.5f, r = sz * 0.42f;
-        UiColor c = isPurple ? UiColor::FromHex(0xB45EFF, alpha) : UiColor::FromHex(0xE83044, alpha);
+        UiColor c = (kind == OrbKind::Purple) ? UiColor::FromHex(0xB45EFF, alpha) : UiColor::FromHex(0xE83044, alpha);
         ui.DrawTri(cx, cy - r, cx + r * 0.75f, cy, cx, cy + r, c);
         ui.DrawTri(cx, cy - r, cx, cy + r, cx - r * 0.75f, cy, c.MulAlpha(0.85f));
     }
@@ -902,22 +956,44 @@ const wchar_t* GetSkillInputW(int idx) {
 }
 
 const wchar_t* GetSkillSummaryW(int idx) {
+    // BalanceRevision=3 per-hit / per-blade multipliers: 1.1x / 8.5x / 3.5x / 2.0x (kMirageSkillDmgMul)
     switch (idx) {
-        case 0: return L"8把环绕护盾 · 最多24段 · 1.8x M/段";
-        case 1: return L"8把左右对称齐射（无中轴挡准星）· 4.0x M/把";
-        case 2: return L"6把环绕众剑齐发 + 强力击飞 · 3.5x M/把";
-        case 3: return L"17把高空剑雨 + 2.8s 封在原地 · 2.0x M/把";
+        case 0: return L"8把环绕护盾 · 最多24段 · 1.1x M/段（全中 26.4x M）";
+        case 1: return L"8把左右对称齐射（无中轴挡准星）· 8.5x M/把（全中 68.0x M）";
+        case 2: return L"6把环绕众剑齐发 + 强力击飞 · 3.5x M/把（全中 21.0x M）";
+        case 3: return L"17把高空剑雨 + 2.8s 封在原地 · 2.0x M/把（单体 10 把 20.0x M）";
         default: return L"";
     }
 }
 
 const wchar_t* GetSkillDetailW(int idx) {
+    // BalanceRevision=3: prices 2,500 / 7,500 / 18,000 / 32,000 (kSkillUnlockCost) & multipliers 1.1x / 8.5x / 3.5x / 2.0x
     switch (idx) {
-        case 0: return L"在自身周围形成 8 把幻影剑作为护盾高速旋转 9 秒，每把最多命中 3 次（满 24 段总计 43.2x M）。";
-        case 1: return L"在身侧左右各 4 把对称形成众多幻影剑（无中轴挡准星），逐一高速射向敌人，单剑 4.0x M（全中 32.0x M）。";
-        case 2: return L"令 6 把幻影剑环绕锁定目标，蓄势后众剑齐发向心穿刺并强力击飞敌人，全中总倍率 21.0x M。";
-        case 3: return L"在目标上方制造 17 把致命剑雨，暂时将敌封在原地 2.8 秒，单体常规吃满 8~12 把（16.0~24.0x M）。";
+        case 0: return L"在自身周围形成 8 把幻影剑作为护盾高速旋转 9 秒，每把最多命中 3 次（单段 1.1x M，满 24 段总计 26.4x M）。";
+        case 1: return L"在身侧左右各 4 把对称形成众多幻影剑（无中轴挡准星），逐一高速射向敌人，单剑 8.5x M（8 把全中 68.0x M）。";
+        case 2: return L"令 6 把幻影剑环绕锁定目标，蓄势后众剑齐发向心穿刺并强力击飞敌人，单剑 3.5x M（全中总倍率 21.0x M）。";
+        case 3: return L"在目标上方制造 17 把致命剑雨，暂时将敌封在原地 2.8 秒，单剑 2.0x M，单体常规吃满 8~12 把（16.0~24.0x M）。";
         default: return L"";
+    }
+}
+
+// Blue Orb preset display names (BalanceRevision=3 totals: 稳健 25 / 耐玩 42 / 硬核 76)
+const wchar_t* GetBluePresetNameW(int preset) {
+    switch (preset) {
+        case 0:  return L"稳健档";
+        case 1:  return L"耐玩档";
+        case 2:  return L"硬核档";
+        default: return L"未知档";
+    }
+}
+
+// Purple Orb preset display names (BalanceRevision=3 totals: 稳健 18 / 耐玩 26 / 硬核 45)
+const wchar_t* GetPurplePresetNameW(int preset) {
+    switch (preset) {
+        case 0:  return L"稳健档";
+        case 1:  return L"耐玩档";
+        case 2:  return L"硬核档";
+        default: return L"未知档";
     }
 }
 
@@ -1071,7 +1147,7 @@ void RenderEscPauseEntry(Ui2DRenderer& ui,
         float rightEdge = btnX + btnW - 16.0f * s;
         ui.DrawTextShadowW(rightEdge - numW, btnY + (btnH - numPx) * 0.48f, numPx,
                            orbTxt.c_str(), UiColor::FromHex(0xFFD6DC, 0.92f), true, true);
-        DrawSmallOrbIcon(ui, tex, rightEdge - numW - iconSz - 6.0f * s, btnY + (btnH - iconSz) * 0.5f, iconSz, false, 0.95f);
+        DrawSmallOrbIcon(ui, tex, rightEdge - numW - iconSz - 6.0f * s, btnY + (btnH - iconSz) * 0.5f, iconSz, OrbKind::Red, 0.95f);
     } else {
         const wchar_t* lockTag = ShouldUseChineseUi() ? L"未获取" : L"LOCKED";
         ui.DrawTextRightShadowW(btnX + btnW - 16.0f * s, btnY + (btnH - 15.0f * s) * 0.5f,
@@ -1208,6 +1284,27 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         46.0f * sc
     };
 
+    // Blue Orb MaxHP (category 6) upper-panel layout metrics — shared by click hit-testing and drawing
+    constexpr float kBlueCardH   = 118.0f;
+    constexpr float kBlueLadderH = 78.0f;
+    constexpr float kBlueChipH   = 44.0f;
+    RectF rBluePresetBtns[kBluePresetCount]{};
+    {
+        const float bRx = rightX + pad;
+        const float bRw = rightW - pad * 2.0f;
+        const float bCardY      = bodyY + pad + 26.0f * sc;
+        const float bLadderHdrY = bCardY + kBlueCardH * sc + 16.0f * sc;
+        const float bLadderY    = bLadderHdrY + 26.0f * sc;
+        const float bChipHdrY   = bLadderY + kBlueLadderH * sc + 16.0f * sc;
+        const float bChipY      = bChipHdrY + 26.0f * sc;
+        const float chipGap     = 10.0f * sc;
+        const float chipW       = (bRw - chipGap * static_cast<float>(kBluePresetCount - 1))
+                                / static_cast<float>(kBluePresetCount);
+        for (int i = 0; i < kBluePresetCount; ++i) {
+            rBluePresetBtns[i] = {bRx + static_cast<float>(i) * (chipW + chipGap), bChipY, chipW, kBlueChipH * sc};
+        }
+    }
+
     // 2. Process queued keyboard / wheel / click events
     bool closeRequested = false;
     bool closeViaClick  = false;
@@ -1302,6 +1399,25 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                     }
                 }
             }
+            if (!handled && g_selectedCategory == kCatBlueHp) {
+                // BlueOrbPreset switch item (BalanceRevision=3): only affects FUTURE tiers
+                for (int i = 0; i < kBluePresetCount; ++i) {
+                    if (rBluePresetBtns[i].Contains(ev.mx, ev.my)) {
+                        ProgressionSnapshot ps = GetProgressionSnapshot();
+                        if (ps.blueOrbPreset != i) {
+                            SetBlueOrbPreset(i);
+                            wchar_t pbuf[160];
+                            std::swprintf(pbuf, 160, L"蓝魔魂石档位已切换为：%ls（满 10 阶共 %d 颗）· 仅影响未解锁阶梯",
+                                          GetBluePresetNameW(i), GetBluePresetTotalCost(i));
+                            SetFeedback(pbuf, false, false);
+                            g_feedbackTimerSec = 3.4f;
+                            YamatoCombat::PlayUiMoveSfx();
+                        }
+                        handled = true;
+                        break;
+                    }
+                }
+            }
             if (!handled && rUndoBtn.Contains(ev.mx, ev.my)) {
                 ExecuteCurrentUndo();
                 handled = true;
@@ -1370,14 +1486,27 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                              17.0f * sc, L"[ESC 返回]",
                              closeHov ? UiColor::FromHex(0xFFFFFF, a) : UiColor::FromHex(0xC6DCF2, a), true, false);
 
-    // Live Purple Orb + Red Orb balances (left of [ESC 返回])
+    // Live Blue Orb + Purple Orb + Red Orb balances (left of [ESC 返回])
     {
         float orbNumPx = 24.0f * sc;
         float orbIconSz = 30.0f * sc;
         float rowCenterY = rCloseBtn.y + rCloseBtn.h * 0.5f;
         float rightCursor = rCloseBtn.x - 26.0f * sc;
 
+        // Blue Orbs (BalanceRevision=3) — ice-blue / indigo crystal pill, same pill metrics as Red/Purple
+        std::wstring blueStr = FormatCommaInt64(prog.blueOrbs);
+        float blueW = ui.MeasureTextW(blueStr.c_str(), orbNumPx, true, true);
+        float bluePillW = orbIconSz + 10.0f * sc + blueW + 26.0f * sc;
+        float bluePillX = rightCursor - bluePillW;
+        ui.DrawRect(bluePillX, rowCenterY - 19.0f * sc, bluePillW, 38.0f * sc, UiColor::FromHex(0x0A1430, 0.85f * a));
+        ui.DrawRectOutline(bluePillX, rowCenterY - 19.0f * sc, bluePillW, 38.0f * sc, 1.2f * sc,
+                           UiColor::FromHex(0x5AA8FF, (0.62f + 0.35f * g_orbCounterPulseT) * a));
+        DrawSmallOrbIcon(ui, tex, bluePillX + 10.0f * sc, rowCenterY - orbIconSz * 0.5f, orbIconSz, OrbKind::Blue, a);
+        ui.DrawTextShadowW(bluePillX + 10.0f * sc + orbIconSz + 8.0f * sc, rowCenterY - orbNumPx * 0.52f,
+                           orbNumPx, blueStr.c_str(), UiColor::FromHex(0xD6ECFF, a), true, true);
+
         // Purple Orbs
+        rightCursor = bluePillX - 16.0f * sc;
         std::wstring purpStr = FormatCommaInt64(prog.purpleOrbs);
         float purpW = ui.MeasureTextW(purpStr.c_str(), orbNumPx, true, true);
         float purpPillW = orbIconSz + 10.0f * sc + purpW + 24.0f * sc;
@@ -1385,7 +1514,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         ui.DrawRect(purpPillX, rowCenterY - 19.0f * sc, purpPillW, 38.0f * sc, UiColor::FromHex(0x160D28, 0.85f * a));
         ui.DrawRectOutline(purpPillX, rowCenterY - 19.0f * sc, purpPillW, 38.0f * sc, 1.2f * sc,
                            UiColor::FromHex(0xA45BFF, (0.62f + 0.35f * g_orbCounterPulseT) * a));
-        DrawSmallOrbIcon(ui, tex, purpPillX + 10.0f * sc, rowCenterY - orbIconSz * 0.5f, orbIconSz, true, a);
+        DrawSmallOrbIcon(ui, tex, purpPillX + 10.0f * sc, rowCenterY - orbIconSz * 0.5f, orbIconSz, OrbKind::Purple, a);
         ui.DrawTextShadowW(purpPillX + 10.0f * sc + orbIconSz + 8.0f * sc, rowCenterY - orbNumPx * 0.52f,
                            orbNumPx, purpStr.c_str(), UiColor::FromHex(0xEED8FF, a), true, true);
 
@@ -1398,7 +1527,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         ui.DrawRect(redPillX, rowCenterY - 19.0f * sc, redPillW, 38.0f * sc, UiColor::FromHex(0x240C14, 0.85f * a));
         ui.DrawRectOutline(redPillX, rowCenterY - 19.0f * sc, redPillW, 38.0f * sc, 1.2f * sc,
                            UiColor::FromHex(0xE8384C, (0.65f + 0.35f * g_orbCounterPulseT) * a));
-        DrawSmallOrbIcon(ui, tex, redPillX + 10.0f * sc, rowCenterY - orbIconSz * 0.5f, orbIconSz, false, a);
+        DrawSmallOrbIcon(ui, tex, redPillX + 10.0f * sc, rowCenterY - orbIconSz * 0.5f, orbIconSz, OrbKind::Red, a);
         ui.DrawTextShadowW(redPillX + 10.0f * sc + orbIconSz + 8.0f * sc, rowCenterY - orbNumPx * 0.52f,
                            orbNumPx, redStr.c_str(), UiColor::FromHex(0xFFE6EA, a), true, true);
     }
@@ -1417,7 +1546,8 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         L"[2] 幻影剑伤害",
         L"[3] 幻影剑技",
         L"[4] 魔人槽 (DT)",
-        L"[5] 其他"
+        L"[5] 其他",
+        L"[6] 蓝魂生命上限"
     };
     wchar_t catSubs[kCategoryCount][64];
     std::swprintf(catSubs[0], 64, L"Lv.%d / 12   ·  面板 %ls",
@@ -1427,6 +1557,9 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
     std::swprintf(catSubs[2], 64, L"%d / 4 已解锁", prog.unlockedSkillCount);
     std::swprintf(catSubs[3], 64, L"%d / %d 格", prog.dtMaxRunes, kMaxDtRunes);
     std::swprintf(catSubs[kCatOther], 64, L"%d / 1 已解锁", prog.portalUnlocked ? 1 : 0);
+    std::swprintf(catSubs[kCatBlueHp], 64, L"Lv.%d / %d   ·  +%ls MaxHP",
+                  prog.blueHpLevel, kMaxBlueHpLevel,
+                  FormatCommaInt64(static_cast<int64_t>(std::llround(prog.currentBlueBonusHp))).c_str());
 
     for (int i = 0; i < kCategoryCount; ++i) {
         const RectF& rc = rCatBtns[i];
@@ -1434,13 +1567,17 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         bool hov = rc.Contains(mx, my);
         bool isDtCat    = (i == 3);
         bool isOtherCat = (i == kCatOther);
+        bool isBlueCat  = (i == kCatBlueHp);
 
-        // DT keeps its purple accent; the "Other" category uses a warm gold accent.
+        // DT keeps its purple accent; the "Other" category uses a warm gold accent;
+        // the Blue Orb MaxHP category uses an indigo / ice-blue accent.
         UiColor accent = isDtCat    ? UiColor::FromHex(0xB86BFF, a)
                       : isOtherCat ? UiColor::FromHex(0xFFC866, a)
+                      : isBlueCat  ? UiColor::FromHex(0x6E9CFF, a)
                                    : UiColor::FromHex(0x4EE0FF, a);
         UiColor fTop = sel ? (isDtCat    ? UiColor::FromHex(0x261646, 0.96f * a)
                              : isOtherCat ? UiColor::FromHex(0x3A2A12, 0.96f * a)
+                             : isBlueCat  ? UiColor::FromHex(0x14224E, 0.96f * a)
                                           : UiColor::FromHex(0x142A48, 0.96f * a))
                      : hov ? UiColor::FromHex(0x111E33, 0.92f * a)
                            : UiColor::FromHex(0x0B1322, 0.84f * a);
@@ -1468,17 +1605,24 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         float barX = rc.x + 18.0f * sc;
         float barY = rc.y + rc.h - 22.0f * sc;
         float barW = rc.w - 36.0f * sc;
-        int totalTicks = (i == 0 || i == 1) ? 12 : (i == 2 ? 4 : (i == 3 ? 10 : 1));
+        int totalTicks = (i == 0 || i == 1) ? 12
+                       : (i == 2) ? 4
+                       : (i == 3) ? 10
+                       : (i == kCatBlueHp) ? kMaxBlueHpLevel
+                                           : 1;
         int filledTicks = (i == 0) ? prog.yamatoDamageLevel
                         : (i == 1) ? prog.mirageDamageLevel
                         : (i == 2) ? prog.unlockedSkillCount
                         : (i == 3) ? prog.dtMaxRunes
+                        : (i == kCatBlueHp) ? prog.blueHpLevel
                                    : (prog.portalUnlocked ? 1 : 0);
         float tgap = 3.0f * sc;
         float tw = (barW - tgap * static_cast<float>(totalTicks - 1)) / static_cast<float>(totalTicks);
         for (int t = 0; t < totalTicks; ++t) {
             bool lit = (t < filledTicks);
-            UiColor tc = lit ? (isDtCat ? UiColor::FromHex(0xB466FF, 0.92f * a) : UiColor::FromHex(0x46D4FF, 0.92f * a))
+            UiColor tc = lit ? (isDtCat   ? UiColor::FromHex(0xB466FF, 0.92f * a)
+                              : isBlueCat ? UiColor::FromHex(0x6E9CFF, 0.92f * a)
+                                          : UiColor::FromHex(0x46D4FF, 0.92f * a))
                              : UiColor::FromHex(0x1E2A3E, 0.80f * a);
             ui.DrawRect(barX + t * (tw + tgap), barY, tw, 6.0f * sc, tc);
         }
@@ -1517,10 +1661,11 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         if (armed) {
             ui.DrawTextCenterShadowW(rResetAllBtn.x + rResetAllBtn.w * 0.5f, rResetAllBtn.y + 7.0f * sc,
                                      16.0f * sc, L"确认重置全部? (再点 / 按 R)", rTxt, true, false);
-            wchar_t refLine[96];
-            std::swprintf(refLine, 96, L"退还 %ls红 / %ls紫",
+            wchar_t refLine[128];
+            std::swprintf(refLine, 128, L"退还 %ls红 / %ls紫 / %ls蓝",
                           FormatCommaInt64(prog.totalSpentRedOrbs).c_str(),
-                          FormatCommaInt64(prog.totalSpentPurpleOrbs).c_str());
+                          FormatCommaInt64(prog.totalSpentPurpleOrbs).c_str(),
+                          FormatCommaInt64(prog.totalSpentBlueOrbs).c_str());
             ui.DrawTextCenterShadowW(rResetAllBtn.x + rResetAllBtn.w * 0.5f, rResetAllBtn.y + 30.0f * sc,
                                      15.0f * sc, refLine, UiColor::FromHex(0xFFD68A, a), true, true);
         } else {
@@ -1613,7 +1758,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             float rightEdge = rx + rw - 22.0f * sc;
             UiColor cCol = actionCanAfford ? UiColor::FromHex(0xFFE6EC, a) : UiColor::FromHex(0xFF5C6E, a);
             ui.DrawTextShadowW(rightEdge - cw, cardY + 18.0f * sc, cpx, costStr.c_str(), cCol, true, true);
-            DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 8.0f * sc, cardY + 16.0f * sc, isz, false, a);
+            DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 8.0f * sc, cardY + 16.0f * sc, isz, OrbKind::Red, a);
         } else {
             ui.DrawTextRightShadowW(rx + rw - 22.0f * sc, cardY + 20.0f * sc, 20.0f * sc,
                                     L"已满级", UiColor::FromHex(0x76F2B8, a), true, false);
@@ -1690,8 +1835,13 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         }
     } else if (g_selectedCategory == 2) {
         // Category 2: 4 Mirage Blade 1-DT Skill Cards
+        int64_t skillTotalCost = 0;
+        for (int i = 0; i < kMirageSkillCount; ++i) skillTotalCost += kSkillUnlockCost[i];
+        wchar_t skillHdr[160];
+        std::swprintf(skillHdr, 160, L"幻影剑技解锁 · 4 招 1-DT 阵型重火力（总计 %ls 红魂）",
+                      FormatCommaInt64(skillTotalCost).c_str());
         ui.DrawTextShadowW(rx, bodyY + pad - 2.0f * sc, 16.0f * sc,
-                           L"幻影剑技解锁 · 4 招 1-DT 阵型重火力（总计 150,000 红魂）",
+                           skillHdr,
                            UiColor::FromHex(0x7DAAD4, a), true, false);
 
         for (int i = 0; i < 4; ++i) {
@@ -1759,7 +1909,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
                 float isz = 24.0f * sc;
                 UiColor cCol = afford ? UiColor::FromHex(0xFFE2E8, a) : UiColor::FromHex(0xFF5A6C, a);
                 ui.DrawTextShadowW(rightEdge - cw, rc.y + (rc.h - cpx) * 0.46f, cpx, cStr.c_str(), cCol, true, true);
-                DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 7.0f * sc, rc.y + (rc.h - isz) * 0.5f, isz, false, a);
+                DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 7.0f * sc, rc.y + (rc.h - isz) * 0.5f, isz, OrbKind::Red, a);
             }
         }
     } else if (g_selectedCategory == 3) {
@@ -1803,7 +1953,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             float rightEdge = rx + rw - 18.0f * sc;
             UiColor cCol = actionCanAfford ? UiColor::FromHex(0xEED8FF, a) : UiColor::FromHex(0xFF5C6E, a);
             ui.DrawTextShadowW(rightEdge - cw, prevY + 12.0f * sc, cpx, cStr.c_str(), cCol, true, true);
-            DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 7.0f * sc, prevY + 10.0f * sc, isz, true, a);
+            DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 7.0f * sc, prevY + 10.0f * sc, isz, OrbKind::Purple, a);
         }
 
         // Authentic DMC5 Vergil DT Gauge preview centered inside preview box
@@ -1828,16 +1978,11 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
 
         // Read-only display of the installed Purple Orb preset & its 7-tier (3->10 runes) cost table
         const int activePreset = std::max(0, std::min(kDtPresetCount - 1, prog.purpleOrbPreset));
-        static const wchar_t* kPresetDisplayNames[3] = {
-            L"稳健档（满 10 格共 55 颗）",
-            L"耐玩档（满 10 格共 80 颗 · 默认）",
-            L"硬核档（满 10 格共 125 颗）"
-        };
 
         float tblHdrY = prevY + prevH + 16.0f * sc;
-        wchar_t presetHdr[128];
-        std::swprintf(presetHdr, 128, L"当前已安装紫魔魂石档位：%ls  ·  7 阶（3→10 格）消耗表",
-                      kPresetDisplayNames[activePreset]);
+        wchar_t presetHdr[160];
+        std::swprintf(presetHdr, 160, L"当前已安装紫魔魂石档位：%ls（满 10 格共 %d 颗）  ·  7 阶（3→10 格）消耗表",
+                      GetPurplePresetNameW(activePreset), GetDtPresetTotalCost(activePreset));
         ui.DrawTextShadowW(rx, tblHdrY, 16.5f * sc, presetHdr, UiColor::FromHex(0xDEC0FF, a), true, false);
 
         float cardY = tblHdrY + 28.0f * sc;
@@ -1897,7 +2042,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         ui.DrawTextShadowW(rx, hintY, 15.0f * sc,
                            L"如需变更紫魂档位，请重新运行安装/配置脚本（Install_Mod.bat / Configure_Mod.bat，仅影响未解锁阶梯）。",
                            UiColor::FromHex(0x9AA8C4, a), false, false);
-    } else {
+    } else if (g_selectedCategory == kCatOther) {
         // Category 4: Other - Yamato Portal
         const bool unlocked = ((prog.unlockedSkillsMask & kSkillMaskPortal) != 0);
         actionIsMaxed   = unlocked;
@@ -1943,7 +2088,175 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             float isz = 26.0f * sc;
             UiColor cCol = actionCanAfford ? UiColor::FromHex(0xFFE2E8, a) : UiColor::FromHex(0xFF5C6E, a);
             ui.DrawTextShadowW(pRightEdge - cw, pCardY + 20.0f * sc, cpx, cStr.c_str(), cCol, true, true);
-            DrawSmallOrbIcon(ui, tex, pRightEdge - cw - isz - 7.0f * sc, pCardY + 18.0f * sc, isz, false, a);
+            DrawSmallOrbIcon(ui, tex, pRightEdge - cw - isz - 7.0f * sc, pCardY + 18.0f * sc, isz, OrbKind::Red, a);
+        }
+    } else if (g_selectedCategory == kCatBlueHp) {
+        // Category 6: Blue Orb MaxHP Expansion (BalanceRevision=3; Lv.0..10, +30 MaxHP per level)
+        const bool isMax     = (prog.blueHpLevel >= kMaxBlueHpLevel);
+        const int32_t cost   = prog.nextBlueExpandCost;
+        const int64_t curHp  = static_cast<int64_t>(std::llround(prog.currentBlueBonusHp));
+        const int64_t stepHp = static_cast<int64_t>(std::llround(kBlueHpPerLevel));
+        const int64_t maxHp  = static_cast<int64_t>(std::llround(static_cast<float>(kMaxBlueHpLevel) * kBlueHpPerLevel));
+
+        actionIsMaxed   = isMax;
+        actionCanAfford = (!isMax && prog.blueOrbs >= cost);
+        actionBtnLabel  = isMax ? L"生命上限已满 Lv.10" : L"扩容生命上限 +30 MaxHP  (Enter / 点击)";
+        if (!isMax && !actionCanAfford) {
+            autoDeficitHint = L"蓝魔魂石不足，还差 " +
+                              FormatCommaInt64(static_cast<int64_t>(cost) - static_cast<int64_t>(prog.blueOrbs)) + L" 颗";
+        }
+
+        ui.DrawTextShadowW(rx, bodyY + pad - 2.0f * sc, 16.0f * sc,
+                           L"蓝魔魂石 · 生命上限扩容（10 阶 · 每阶 +30 MaxHP）",
+                           UiColor::FromHex(0x8EB8FF, a), true, false);
+
+        // Featured Upgrade Card (same metrics as the Body / Mirage cards)
+        float cardY = bodyY + pad + 26.0f * sc;
+        float cardH = kBlueCardH * sc;
+        ui.DrawAngularPanel(rx, cardY, rw, cardH, 10.0f * sc,
+                            UiColor::FromHex(0x121E44, 0.94f * a),
+                            UiColor::FromHex(0x0A1228, 0.96f * a),
+                            UiColor::FromHex(0x5A8CFF, (0.85f + 0.15f * g_purchasePulseT) * a),
+                            UiColor::FromHex(0x8EC0FF, a));
+
+        if (g_purchasePulseT > 0.01f) {
+            ui.DrawRect(rx + 2.0f, cardY + 2.0f, rw - 4.0f, cardH - 4.0f,
+                        UiColor::FromHex(0x8CC4FF, 0.24f * g_purchasePulseT * a));
+        }
+
+        wchar_t cardTitle[128];
+        if (isMax) {
+            std::swprintf(cardTitle, 128, L"● 生命上限扩容   Lv.%d / %d (MAX)",
+                          prog.blueHpLevel, kMaxBlueHpLevel);
+        } else {
+            std::swprintf(cardTitle, 128, L"● 生命上限扩容   Lv.%d / %d",
+                          prog.blueHpLevel, kMaxBlueHpLevel);
+        }
+        ui.DrawTextShadowW(rx + 20.0f * sc, cardY + 18.0f * sc, 25.0f * sc,
+                           cardTitle, UiColor::FromHex(0xFFFFFF, a), true, true);
+
+        // Next-tier Blue Orb cost badge (ice blue)
+        if (!isMax) {
+            std::wstring cStr = FormatCommaInt64(cost);
+            float cpx = 24.0f * sc;
+            float cw  = ui.MeasureTextW(cStr.c_str(), cpx, true, true);
+            float isz = 28.0f * sc;
+            float rightEdge = rx + rw - 22.0f * sc;
+            UiColor cCol = actionCanAfford ? UiColor::FromHex(0xBFE4FF, a) : UiColor::FromHex(0xFF5C6E, a);
+            ui.DrawTextShadowW(rightEdge - cw, cardY + 18.0f * sc, cpx, cStr.c_str(), cCol, true, true);
+            DrawSmallOrbIcon(ui, tex, rightEdge - cw - isz - 8.0f * sc, cardY + 16.0f * sc, isz, OrbKind::Blue, a);
+        } else {
+            ui.DrawTextRightShadowW(rx + rw - 22.0f * sc, cardY + 20.0f * sc, 20.0f * sc,
+                                    L"已满级", UiColor::FromHex(0x76F2B8, a), true, false);
+        }
+
+        // Stat transition row: +Y MaxHP -> +(Y+30) MaxHP   (MAX: +300 MaxHP (MAX))
+        float statY  = cardY + 66.0f * sc;
+        float statPx = 21.0f * sc;
+        if (isMax) {
+            std::wstring line = L"+" + FormatCommaInt64(maxHp) + L" MaxHP (MAX)";
+            ui.DrawTextShadowW(rx + 26.0f * sc, statY, statPx, line.c_str(),
+                               UiColor::FromHex(0x88F4C8, a), true, true);
+        } else {
+            std::wstring curStr = L"+" + FormatCommaInt64(curHp) + L" MaxHP";
+            std::wstring nxtStr = L"+" + FormatCommaInt64(curHp + stepHp) + L" MaxHP";
+            std::wstring dltStr = L"(+" + FormatCommaInt64(stepHp) + L")";
+            float cx = rx + 26.0f * sc;
+            ui.DrawTextShadowW(cx, statY, statPx, curStr.c_str(), UiColor::FromHex(0xEAF4FF, a), true, true);
+            cx += ui.MeasureTextW(curStr.c_str(), statPx, true, true);
+            const wchar_t* arrowTxt = L"    →    ";
+            ui.DrawTextShadowW(cx, statY, statPx, arrowTxt, UiColor::FromHex(0x6EB4E0, a), false, false);
+            cx += ui.MeasureTextW(arrowTxt, statPx, false, false);
+            ui.DrawTextShadowW(cx, statY, statPx, nxtStr.c_str(), UiColor::FromHex(0x8EC8FF, a), true, true);
+            cx += ui.MeasureTextW(nxtStr.c_str(), statPx, true, true) + 12.0f * sc;
+            ui.DrawTextShadowW(cx, statY, statPx, dltStr.c_str(), UiColor::FromHex(0x6CF2A8, a), true, true);
+        }
+
+        // 10-tier Blue Orb cost ladder under the installed preset
+        const int activePreset = std::max(0, std::min(kBluePresetCount - 1, prog.blueOrbPreset));
+        float ladderHdrY = cardY + cardH + 16.0f * sc;
+        wchar_t ladderHdr[160];
+        std::swprintf(ladderHdr, 160, L"10 阶蓝魂消耗一览  ·  当前档位：%ls（满 10 阶共 %d 颗）",
+                      GetBluePresetNameW(activePreset), GetBluePresetTotalCost(activePreset));
+        ui.DrawTextShadowW(rx, ladderHdrY, 15.5f * sc, ladderHdr, UiColor::FromHex(0x9CC0F0, a), false, false);
+
+        float ladderY = ladderHdrY + 26.0f * sc;
+        float ladderH = kBlueLadderH * sc;
+        float cellGap = 8.0f * sc;
+        float cellW   = (rw - cellGap * static_cast<float>(kMaxBlueHpLevel - 1)) / static_cast<float>(kMaxBlueHpLevel);
+        for (int t = 0; t < kMaxBlueHpLevel; ++t) {
+            float cx = rx + static_cast<float>(t) * (cellW + cellGap);
+            bool done = (t < prog.blueHpLevel);
+            bool cur  = (t == prog.blueHpLevel && !isMax);
+
+            UiColor cBg = done ? UiColor::FromHex(0x102621, 0.90f * a)
+                        : cur  ? UiColor::FromHex(0x16264E, 0.95f * a)
+                               : UiColor::FromHex(0x0E1428, 0.86f * a);
+            UiColor cBd = done ? UiColor::FromHex(0x46B88C, 0.82f * a)
+                        : cur  ? UiColor::FromHex(0x8EC8FF, 0.98f * a)
+                               : UiColor::FromHex(0x2E3A5C, 0.68f * a);
+            ui.DrawRect(cx, ladderY, cellW, ladderH, cBg);
+            ui.DrawRectOutline(cx, ladderY, cellW, ladderH, cur ? 1.8f * sc : 1.0f * sc, cBd);
+
+            wchar_t tierLbl[24];
+            std::swprintf(tierLbl, 24, L"Lv.%d", t + 1);
+            ui.DrawTextCenterShadowW(cx + cellW * 0.5f, ladderY + 6.0f * sc, 13.5f * sc, tierLbl,
+                                     done ? UiColor::FromHex(0x88DFBA, a)
+                                          : cur ? UiColor::FromHex(0xBFE4FF, a)
+                                                : UiColor::FromHex(0x9FAAC4, a),
+                                     cur, true);
+
+            wchar_t hpLbl[24];
+            std::swprintf(hpLbl, 24, L"+%d", static_cast<int>((t + 1) * stepHp));
+            ui.DrawTextCenterShadowW(cx + cellW * 0.5f, ladderY + 23.0f * sc, 13.0f * sc, hpLbl,
+                                     done ? UiColor::FromHex(0xA4F0CE, a)
+                                          : cur ? UiColor::FromHex(0xD6ECFF, a)
+                                                : UiColor::FromHex(0x8FA2C2, a),
+                                     false, true);
+
+            wchar_t costLbl[24];
+            std::swprintf(costLbl, 24, L"%d 颗", kBlueExpandCost[activePreset][t]);
+            ui.DrawTextCenterShadowW(cx + cellW * 0.5f, ladderY + 38.0f * sc, 18.0f * sc, costLbl,
+                                     done ? UiColor::FromHex(0xA4F0CE, a)
+                                          : cur ? UiColor::FromHex(0xEAF6FF, a)
+                                                : UiColor::FromHex(0xBFD4F4, a),
+                                     true, true);
+
+            const wchar_t* stTxt = done ? L"已解锁" : (cur ? L"下一阶" : L"未解锁");
+            UiColor stCol = done ? UiColor::FromHex(0x5CD6A2, a)
+                          : cur  ? UiColor::FromHex(0x8EC8FF, a)
+                                 : UiColor::FromHex(0x7682A0, a);
+            ui.DrawTextCenterShadowW(cx + cellW * 0.5f, ladderY + ladderH - 19.0f * sc, 12.5f * sc, stTxt, stCol, cur, false);
+        }
+
+        // BlueOrbPreset switch item (click to switch; only affects FUTURE tiers)
+        float chipHdrY = ladderY + ladderH + 16.0f * sc;
+        ui.DrawTextShadowW(rx, chipHdrY, 15.0f * sc,
+                           L"蓝魔魂石档位切换（点击切换 · 仅影响未解锁阶梯，已购阶数与实付花费永不变更）",
+                           UiColor::FromHex(0x9CC0F0, a), false, false);
+
+        for (int i = 0; i < kBluePresetCount; ++i) {
+            const RectF& rc = rBluePresetBtns[i];
+            bool active = (i == activePreset);
+            bool hov    = rc.Contains(mx, my);
+            UiColor fTop = active ? UiColor::FromHex(0x1A2C5C, 0.96f * a)
+                         : hov    ? UiColor::FromHex(0x141E3C, 0.92f * a)
+                                  : UiColor::FromHex(0x0C1428, 0.86f * a);
+            UiColor fBot = active ? UiColor::FromHex(0x101C3E, 0.96f * a) : UiColor::FromHex(0x080E1C, 0.90f * a);
+            UiColor bd   = active ? UiColor::FromHex(0x8EC8FF, 0.98f * a)
+                         : hov    ? UiColor::FromHex(0x5A84C8, 0.80f * a)
+                                  : UiColor::FromHex(0x2C3A5C, 0.62f * a);
+            ui.DrawAngularPanel(rc.x, rc.y, rc.w, rc.h, 7.0f * sc, fTop, fBot, bd,
+                                active ? UiColor::FromHex(0x8EC8FF, a) : UiColor{0, 0, 0, 0});
+
+            wchar_t chipTxt[64];
+            std::swprintf(chipTxt, 64, L"%ls · 满 10 阶 %d 颗%ls",
+                          GetBluePresetNameW(i), GetBluePresetTotalCost(i),
+                          (i == 1) ? L"（默认）" : L"");
+            ui.DrawTextCenterShadowW(rc.x + rc.w * 0.5f, rc.y + (rc.h - 16.0f * sc) * 0.46f, 16.0f * sc,
+                                     chipTxt,
+                                     active ? UiColor::FromHex(0xFFFFFF, a) : UiColor::FromHex(0xB8CCE8, a),
+                                     active, true);
         }
     }
 
@@ -1986,9 +2299,17 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         bool isMax = (prog.mirageDamageLevel >= kMaxDamageLevel);
         float cM = prog.currentMirageDamage;
         float nM = prog.nextMirageDamage;
-        ui.DrawTextShadowW(rx, dy, 18.0f * sc,
-                           L"幻影剑各招式伤害实算预览（普射 CD 0.18s · 击中回 DT=0）",
-                           UiColor::FromHex(0x78DCFF, a), true, false);
+        const float cd = (g_cfg.mirageNormalCooldownSec > 0.01f) ? g_cfg.mirageNormalCooldownSec : 0.12f;
+        // BalanceRevision=3 skill totals derived from kMirageSkillDmgMul (1.1x / 8.5x / 3.5x / 2.0x)
+        const float spiralFull  = 24.0f * kMirageSkillDmgMul[0];
+        const float blisterFull = 8.0f  * kMirageSkillDmgMul[1];
+        const float stormFull   = 6.0f  * kMirageSkillDmgMul[2];
+        const float rainFull    = 10.0f * kMirageSkillDmgMul[3];
+
+        wchar_t mHdr[160];
+        std::swprintf(mHdr, 160, L"幻影剑各招式伤害实算预览（普射 CD %.2fs · 击中回 DT=0）",
+                      static_cast<double>(cd));
+        ui.DrawTextShadowW(rx, dy, 18.0f * sc, mHdr, UiColor::FromHex(0x78DCFF, a), true, false);
         dy += 34.0f * sc;
 
         auto drawMPreview = [&](float lx, float ly, const wchar_t* lbl, float mul) {
@@ -1998,18 +2319,26 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             if (!isMax) sLine += L"  →  " + FormatCommaInt64(nv);
             ui.DrawTextShadowW(lx, ly, 17.5f * sc, sLine.c_str(), UiColor::FromHex(0xDCEBFF, a), false, true);
         };
+        wchar_t dpsLbl[64], spLbl[64], blLbl[64], stLbl[64], hrLbl[64];
+        std::swprintf(dpsLbl, 64, L"· 幻影剑极限 DPS (%.1f发/s)", static_cast<double>(1.0f / cd));
+        std::swprintf(spLbl,  64, L"· 环形幻剑阵满 24 段 (%.1fx M)", static_cast<double>(spiralFull));
+        std::swprintf(blLbl,  64, L"· 急袭幻剑阵 8 把全中 (%.1fx M)", static_cast<double>(blisterFull));
+        std::swprintf(stLbl,  64, L"· 怒风幻剑阵 6 把全中 (%.1fx M)", static_cast<double>(stormFull));
+        std::swprintf(hrLbl,  64, L"· 暴雨幻剑阵单体 10 把 (%.1fx M)", static_cast<double>(rainFull));
         float col2X = rx + rw * 0.50f;
-        drawMPreview(rx,    dy,              L"· 幻影剑单发 (1.0x M)", 1.0f);
-        drawMPreview(col2X, dy,              L"· 幻影剑极限 DPS (5.5发/s)", 5.5f);
-        drawMPreview(rx,    dy + 30.0f * sc, L"· 环形幻剑阵满 24 段 (43.2x M)", 43.2f);
-        drawMPreview(col2X, dy + 30.0f * sc, L"· 急袭幻剑阵 8 把全中 (32.0x M)", 32.0f);
-        drawMPreview(rx,    dy + 60.0f * sc, L"· 怒风幻剑阵 6 把全中 (21.0x M)", 21.0f);
-        drawMPreview(col2X, dy + 60.0f * sc, L"· 暴雨幻剑阵单体 10 把 (20.0x M)", 20.0f);
+        drawMPreview(rx,    dy,              L"· 幻影剑单发 (1.0x M)", kMirageNormalDmgMul);
+        drawMPreview(col2X, dy,              dpsLbl, 1.0f / cd);
+        drawMPreview(rx,    dy + 30.0f * sc, spLbl, spiralFull);
+        drawMPreview(col2X, dy + 30.0f * sc, blLbl, blisterFull);
+        drawMPreview(rx,    dy + 60.0f * sc, stLbl, stormFull);
+        drawMPreview(col2X, dy + 60.0f * sc, hrLbl, rainFull);
     } else if (g_selectedCategory == 2) {
         int idx = std::max(0, std::min(3, g_selectedSkill));
         float m = prog.currentMirageDamage;
         float perMul = kMirageSkillDmgMul[idx];
-        float fullMul = (idx == 0) ? 43.2f : (idx == 1) ? 32.0f : (idx == 2) ? 21.0f : 20.0f;
+        // BalanceRevision=3: hit/blade counts x per-hit multiplier (24 / 8 / 6 / 10 x 1.1 / 8.5 / 3.5 / 2.0)
+        const int hitCount = (idx == 0) ? 24 : (idx == 1) ? 8 : (idx == 2) ? 6 : 10;
+        float fullMul = static_cast<float>(hitCount) * perMul;
 
         std::wstring hdr = std::wstring(GetSkillNameZhW(idx)) + L" (" + GetSkillNameEnW(idx) + L")  ·  " + GetSkillInputW(idx);
         ui.DrawTextShadowW(rx, dy, 19.0f * sc, hdr.c_str(), UiColor::FromHex(0x78DCFF, a), true, false);
@@ -2042,15 +2371,49 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         ui.DrawTextShadowW(rx, dy + 56.0f * sc, 16.0f * sc,
                            L"· 严禁逃课：越野车撞死、尖刺摔落、枪械/爆炸物/燃烧瓶/NPC 击杀均不计入阎魔刀掉落。",
                            UiColor::FromHex(0x9CB4D0, a), false, false);
-    } else {
+        // BalanceRevision=3: purple preset totals + DT auto-heal description
+        ui.DrawTextShadowW(rx, dy + 84.0f * sc, 16.0f * sc,
+                           L"· 三档紫魂总计：稳健 18 / 耐玩 26（默认）/ 硬核 45 颗（档位仅影响未解锁阶梯）。",
+                           UiColor::FromHex(0xDEC0FF, a), false, true);
+        wchar_t healLine[224];
+        std::swprintf(healLine, 224,
+                      L"· DT 自动回血（Rev 3）%ls：HP < %.0f%% MaxHP 时每秒消耗 %.2f DT、恢复 %.0f%% MaxHP，始终保留 ≥ %.2f DT。",
+                      g_cfg.dtAutoHealEnable ? L"已启用" : L"已关闭",
+                      static_cast<double>(g_cfg.dtAutoHealHpThreshold) * 100.0,
+                      static_cast<double>(g_cfg.dtAutoHealDtPerSec),
+                      static_cast<double>(g_cfg.dtAutoHealHpFracPerSec) * 100.0,
+                      static_cast<double>(g_cfg.dtAutoHealMinReserveDt));
+        ui.DrawTextShadowW(rx, dy + 112.0f * sc, 16.0f * sc, healLine,
+                           UiColor::FromHex(0xC8B4F0, a), false, true);
+    } else if (g_selectedCategory == kCatOther) {
         // Category 4: Other - Yamato Portal usage note
         ui.DrawTextShadowW(rx, dy, 18.5f * sc,
                            L"空间传送门",
                            UiColor::FromHex(0x78DCFF, a), true, false);
         dy += 34.0f * sc;
-        ui.DrawTextShadowW(rx, dy, 17.0f * sc,
-                           L"在地图上设置标记后，长按 X 开启传送门",
+        wchar_t portalLine[160];
+        std::swprintf(portalLine, 160, L"在地图上设置标记后，长按 X 开启传送门（一次性解锁：%ls 红魔魂石）",
+                      FormatCommaInt64(kPortalUnlockCost).c_str());
+        ui.DrawTextShadowW(rx, dy, 17.0f * sc, portalLine,
                            UiColor::FromHex(0xDCE8F8, a), false, false);
+    } else if (g_selectedCategory == kCatBlueHp) {
+        // Category 6: Blue Orb MaxHP expansion rules (BalanceRevision=3)
+        ui.DrawTextShadowW(rx, dy, 18.5f * sc,
+                           L"蓝魔魂石获取规则（仅阎魔刀击杀 · 无幸存者等级乘数 · 无敌人等级/NG+ 缩放）",
+                           UiColor::FromHex(0x8EB8FF, a), true, false);
+        dy += 34.0f * sc;
+        ui.DrawTextShadowW(rx, dy, 17.0f * sc,
+                           L"· Alpha Volatile（变异自爆者）：必掉 1 颗蓝魔魂石；剧情 / 悬赏 Boss：必掉 2 颗蓝魔魂石。",
+                           UiColor::FromHex(0xDCE8F8, a), false, true);
+        ui.DrawTextShadowW(rx, dy + 28.0f * sc, 17.0f * sc,
+                           L"· 每阶 +30 MaxHP，满 10 阶共 +300 MaxHP；单步撤销按该阶实付蓝魂精确退还。",
+                           UiColor::FromHex(0xDCE8F8, a), false, true);
+        ui.DrawTextShadowW(rx, dy + 56.0f * sc, 16.0f * sc,
+                           L"· 三档蓝魂总计：稳健 25 / 耐玩 42（默认）/ 硬核 76 颗（点击上方档位切换，仅影响未解锁阶梯）。",
+                           UiColor::FromHex(0xB8D4FF, a), false, true);
+        ui.DrawTextShadowW(rx, dy + 84.0f * sc, 16.0f * sc,
+                           L"· 严禁逃课：越野车撞死、尖刺摔落、枪械/爆炸物/燃烧瓶/NPC 击杀均不计入阎魔刀掉落。",
+                           UiColor::FromHex(0x9CB4D0, a), false, false);
     }
 
     // Bottom Status / Deficit Hint banner (clean full-width line right above the action buttons)
@@ -2096,11 +2459,17 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             undoLabel = canUndo
                 ? (L"撤销一格 (+" + FormatCommaInt64(prog.lastDtRefundCost) + L" 紫魂)")
                 : L"撤销一格 (初始 3 格)";
-        } else {
+        } else if (g_selectedCategory == kCatOther) {
             canUndo = ((prog.unlockedSkillsMask & kSkillMaskPortal) != 0);
             undoLabel = canUndo
                 ? (L"撤销解锁 (+" + FormatCommaInt64(kPortalUnlockCost) + L" 红魂)")
                 : L"撤销解锁 (尚未解锁)";
+        } else {
+            // Category 6: Blue Orb MaxHP single-step refund preview (exact paid cost of the last tier)
+            canUndo = (prog.blueHpLevel > 0 && prog.lastBlueRefundCost > 0);
+            undoLabel = canUndo
+                ? (L"撤销一阶 (+" + FormatCommaInt64(prog.lastBlueRefundCost) + L" 蓝魂)")
+                : L"撤销一阶 (初始 Lv.0)";
         }
 
         bool undoHov = rUndoBtn.Contains(mx, my);
@@ -2143,13 +2512,24 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         btnAcc = UiColor{0, 0, 0, 0};
         btnTxt = UiColor::FromHex(0xA87A84, a);
     } else {
-        bool isDt = (g_selectedCategory == 3);
+        bool isDt   = (g_selectedCategory == 3);
+        bool isBlue = (g_selectedCategory == kCatBlueHp);
         btnTop = confirmHov
-            ? (isDt ? UiColor::FromHex(0x522696, 0.98f * a) : UiColor::FromHex(0x1C5286, 0.98f * a))
-            : (isDt ? UiColor::FromHex(0x3A1A6C, 0.96f * a) : UiColor::FromHex(0x143A62, 0.96f * a));
-        btnBot = isDt ? UiColor::FromHex(0x241044, 0.98f * a) : UiColor::FromHex(0x0D2440, 0.98f * a);
-        btnBd  = isDt ? UiColor::FromHex(0xD294FF, 0.98f * a) : UiColor::FromHex(0x6EEBFF, 0.98f * a);
-        btnAcc = isDt ? UiColor::FromHex(0xE8C4FF, a)         : UiColor::FromHex(0xA6F6FF, a);
+            ? (isDt   ? UiColor::FromHex(0x522696, 0.98f * a)
+             : isBlue ? UiColor::FromHex(0x24468C, 0.98f * a)
+                      : UiColor::FromHex(0x1C5286, 0.98f * a))
+            : (isDt   ? UiColor::FromHex(0x3A1A6C, 0.96f * a)
+             : isBlue ? UiColor::FromHex(0x1A3266, 0.96f * a)
+                      : UiColor::FromHex(0x143A62, 0.96f * a));
+        btnBot = isDt   ? UiColor::FromHex(0x241044, 0.98f * a)
+                : isBlue ? UiColor::FromHex(0x101E44, 0.98f * a)
+                         : UiColor::FromHex(0x0D2440, 0.98f * a);
+        btnBd  = isDt   ? UiColor::FromHex(0xD294FF, 0.98f * a)
+                : isBlue ? UiColor::FromHex(0x8EC8FF, 0.98f * a)
+                         : UiColor::FromHex(0x6EEBFF, 0.98f * a);
+        btnAcc = isDt   ? UiColor::FromHex(0xE8C4FF, a)
+                : isBlue ? UiColor::FromHex(0xC4E4FF, a)
+                         : UiColor::FromHex(0xA6F6FF, a);
         btnTxt = UiColor::FromHex(0xFFFFFF, a);
     }
 

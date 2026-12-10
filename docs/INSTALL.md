@@ -16,13 +16,14 @@
 3. 确保游戏已完全退出，双击 `Install_Mod.bat`：
    - 自动识别 Steam 游戏目录，按回车确认；
    - 选择游戏内词条语言（`1` 简体中文 / `2` English）；
-   - 选择紫魔魂石 DT 扩容需求档位（`0` 稳健 55 颗 / `1` 耐玩 80 颗默认 / `2` 硬核 125 颗，写入 `dmc5_yamato.ini [Progression] PurpleOrbPreset`）；
+   - 选择紫魔魂石 DT 扩容需求档位（`0` 稳健 18 颗 / `1` 耐玩 26 颗默认 / `2` 硬核 45 颗，写入 `dmc5_yamato.ini [Progression] PurpleOrbPreset`）；
+   - 选择蓝魔魂石最大生命扩容需求档位（`0` 稳健 25 颗 / `1` 耐玩 42 颗默认 / `2` 硬核 76 颗，写入 `dmc5_yamato.ini [Progression] BlueOrbPreset`）；
    - 等待数秒完成 8 个容器包的增量注入、音频、VFX/幻影剑 GPU 资产包部署及 DLMM 动态合并。
 
 ## 3. 游戏内获取方式、独立成长与旧档兼容 (`v0.3.0`)
 
 - **塔楼楼顶白色塑料椅圣坛**：前往贫民窟【塔楼楼顶】面向远山与黄色塔吊的边缘，踏上天台扇区即可看到维吉尔的白色塑料椅及左侧斜靠的收鞘阎魔刀；未持有阎魔刀时靠近并看向刀身，按 `[F]` 即可直接入手阎魔刀。
-- **红/紫魔魂石独立成长与 ESC 升级界面**：按 `ESC` 暂停进入「阎魔刀强化」，消耗击杀掉落的红魔魂石升级 12 阶阎魔刀本体伤害（`35 ~ 9,000`）、12 阶幻影剑基础伤害（`4 ~ 750`）与 4 招 1-DT 进阶幻影剑技（圆阵 / 8 剑急袭 / 烈风 / 五月雨），消耗粉碎者掉落的紫魔魂石扩容 3→10 格 DT 魔人槽（进度持久化于 `mods\DMC5_Yamato\yamato_progression.ini`）。
+- **红/紫/蓝魔魂石独立成长与 ESC 升级界面**（`BalanceRevision=3`）：按 `ESC` 暂停进入「阎魔刀强化」，消耗击杀掉落的红魔魂石升级 12 阶阎魔刀本体伤害（`30 ~ 10,000`）、12 阶幻影剑基础伤害（`3 ~ 800`）与 4 招 1-DT 进阶幻影剑技（圆阵 / 8 剑急袭 / 烈风 / 五月雨），消耗粉碎者掉落的紫魔魂石扩容 3→10 格 DT 魔人槽，消耗 AlphaVolatile 与剧情 BOSS 掉落的蓝魔魂石扩容 10 级最大生命（每级 `+30` MaxHP）（进度持久化于 `mods\DMC5_Yamato\yamato_progression.ini`）。
 - **旧存档零崩溃兼容**：旧版初始锻造/魔力共鸣蓝图已停用并改为隐藏兼容桩；旧存档进图后原生插件会自动静默清理背包中残留的旧蓝图条目，同时 100% 保留你已拥有的阎魔刀本体与其他模组装备。
 
 ## 4. 无损卸载步骤
@@ -34,11 +35,12 @@
 
 ## 5. 参数调整（`Configure_Mod.bat` / `dmc5_yamato.ini`）
 
-双击 `Configure_Mod.bat` 或编辑游戏根目录 `dmc5_yamato.ini` 可随时调整（旧版 INI 首次启动会自动平滑迁移未修改的旧默认倍率至 `BalanceRevision=2`，同时保留玩家手动改项）：
-- `[Progression] PurpleOrbPreset`：紫魔魂石 DT 扩容档位（`0` 稳健 55 / `1` 耐玩 80 默认 / `2` 硬核 125，游戏内只读，永不回退已扩容格数）
+双击 `Configure_Mod.bat` 或编辑游戏根目录 `dmc5_yamato.ini` 可随时调整（旧版 INI 首次启动会自动平滑迁移未修改的旧默认倍率至 `BalanceRevision=3`，同时保留玩家手动改项）：
+- `[Progression] PurpleOrbPreset`：紫魔魂石 DT 扩容档位（`0` 稳健 18 / `1` 耐玩 26 默认 / `2` 硬核 45，游戏内只读，永不回退已扩容格数）
+- `[Progression] BlueOrbPreset`：蓝魔魂石最大生命扩容档位（`0` 稳健 25 / `1` 耐玩 42 默认 / `2` 硬核 76，仅影响尚未解锁的生命上限阶梯，永不回退已扩容等级）
 - `[UI] ReticleBlueTheme`：`0` = DMC5 原版冰青锁定环（默认），`1` = 维吉尔深蓝锁定环
-- `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul / RapidSlashDashDist / RapidSlashCooldownSec`：居合拔刀一闪与疾走居合倍率（默认 `0.65` / `1.00`）、疾走冲刺目标距离（默认 `15.0m`，全地形贴附）与疾走冷却（默认 `1.00s`）
-- `[JudgementCut] ChargeThresholdMs / NormalDamageMul / Jjc12DamageMul / Jjc3FinisherDamageMul`：次元斩蓄力门槛与各段倍率（默认 `500.0ms` / `2.00` / `5.00` / `5.60`，三连完美总伤 `15.60×`）
+- `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul / RapidSlashDashDist / RapidSlashCooldownSec`：居合拔刀一闪与疾走居合倍率（默认 `0.85` / `1.50`）、疾走冲刺目标距离（默认 `15.0m`，全地形贴附）与疾走冷却（默认 `1.80s`）
+- `[JudgementCut] ChargeThresholdMs / NormalDamageMul / Jjc12DamageMul / Jjc3FinisherDamageMul`：次元斩蓄力门槛与各段倍率（默认 `500.0ms` / `1.50` / `3.00` / `3.60`，三连完美总伤 `9.60×`）
 - `[DevilTrigger] InitialRunes`：进游戏初始紫色魔力格数（默认 `3.0`，上限 `10` 格）
 - `[JudgementCutEnd] HoldKeyVK / PressDelaySec / HoldDurationSec`：次元斩·绝长按触发键（默认 `90` 即 `Z` 键）、短按防误触延迟（默认 `0.22s`）与满蓄自动释放时长（默认 `1.80s`，需满 10 格 DT，旧 INI 启动自动回填）
 - `[Shrine]`：塔楼楼顶塑料椅圣坛开关（`Enabled=1`）、坐标/偏航角、收鞘刀偏移/倾角及交互键（默认 `F`，支持游戏内 1s 热重载）

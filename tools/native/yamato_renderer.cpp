@@ -1,3 +1,10 @@
+// MinGW-w64 only declares the Vista+ APIs (GetTickCount64) when _WIN32_WINNT >= 0x0600.
+// tools/native/build_plugin.ps1 already passes -D_WIN32_WINNT=0x0601; keep standalone
+// g++ syntax checks (g++ -fsyntax-only -std=c++17 -fpermissive -Wall) identical to the build.
+#if defined(__MINGW32__) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0601
+#endif
+
 #include "yamato_renderer.h"
 #include "config.h"
 #include "engine_types.h"
@@ -4202,6 +4209,340 @@ void DrawLockOnRing2D(const RenderFrameSnapshot& snap) {
     g_ctx->Draw(6, 0);
 }
 
+// =========================================================================
+// BalanceRevision=3 — Top-Right Transient BLUE Orb HUD row
+//   Companion row of the Red/Purple transient Orb HUD (yamato_hud_dmc5.cpp):
+//     * identical 5-fold hard gate (game menu / upgrade UI / invalid local player /
+//       invalid world camera / cutscene-freeze) + the alpha > 0.001 gate;
+//     * identical minimap-safe anchor (x_right = W - 0.345*H, y_top = 0.036*H)
+//       and the same row metrics (rowH = 0.038*H, rowGap = 0.008*H);
+//     * identical auto-fade envelope (FadeIn 0.18s -> Hold 2.80s -> FadeOut 0.45s)
+//       plus the same 18px right-to-left slide-in;
+//     * identical rolling total + accumulating (+/-)Delta badge.
+//   DMC5 ships no authentic Blue Orb GUI atlas (YFX1 slot 14/15 = Red/Purple only),
+//   so the Blue row renders a procedural faceted ice-blue / indigo crystal icon.
+// =========================================================================
+enum class BlueOrbHudPhase { Hidden = 0, FadeIn, Hold, FadeOut };
+
+constexpr float kBlueOrbFadeInSec  = 0.18f;
+constexpr float kBlueOrbHoldSec    = 2.80f;
+constexpr float kBlueOrbFadeOutSec = 0.45f;
+constexpr float kBlueOrbLifeSec    = kBlueOrbFadeInSec + kBlueOrbHoldSec + kBlueOrbFadeOutSec;
+
+struct BlueOrbHudRuntime {
+    bool              initialized     = false;
+    BlueOrbHudPhase  phase           = BlueOrbHudPhase::Hidden;
+    float             phaseTimer      = 0.0f;
+    float             alpha           = 0.0f;
+    float             slideProgress   = 0.0f;
+    double            displayTotal    = 0.0;
+    int64_t           accumDelta      = 0;
+    int64_t           totalSpent      = 0;
+    float             flashPulse      = 0.0f;
+
+    uint64_t          lastSeenSeq     = 0;
+    uint64_t          lastSeenGainSeq = 0;
+    int64_t           prevRed         = 0;
+    int64_t           prevPurple      = 0;
+    int32_t           prevBlue        = 0;
+    int64_t           prevRedGained   = 0;
+    int64_t           prevPurpleGained = 0;
+    int64_t           prevBlueGained  = 0;
+
+    // True while the Red/Purple HUD may still own the 2nd row slot (Purple row on screen)
+    bool              purpleRowMaybe  = false;
+    // Age of the Red/Purple HUD transient window (its Purple row lives inside that window)
+    float             sinceChangeSec  = 0.0f;
+};
+
+BlueOrbHudRuntime g_blueOrbHud{};
+
+inline float BlueOrbClamp01(float v) { return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v); }
+inline float BlueOrbEaseOutCubic(float t) { const float u = 1.0f - t; return 1.0f - u * u * u; }
+inline float BlueOrbEaseInOutQuad(float t) {
+    if (t < 0.5f) return 2.0f * t * t;
+    const float u = -2.0f * t + 2.0f;
+    return 1.0f - (u * u) * 0.5f;
+}
+
+void UpdateAndDrawTransientBlueOrbHud(YamatoHudDmc5::Ui2DRenderer& ui,
+                                      const YamatoProgression::OrbHudEventState& ev,
+                                      float dtSec, float screenW, float screenH,
+                                      bool gameplayOk,
+                                      float offsetX, float offsetY, float scale) {
+    using YamatoHudDmc5::UiColor;
+    BlueOrbHudRuntime& hud = g_blueOrbHud;
+    const float dt = std::max(0.0f, std::min(0.10f, dtSec));
+
+    // Age the Red/Purple HUD transient window: once it expired, its Purple row is gone
+    hud.sinceChangeSec += dt;
+    if (hud.sinceChangeSec >= kBlueOrbLifeSec) {
+        hud.sinceChangeSec = 0.0f;
+        hud.purpleRowMaybe = false;
+    }
+
+    // First-frame sync: never falsely pop the HUD on save load / boot
+    if (!hud.initialized) {
+        hud.initialized      = true;
+        hud.lastSeenSeq      = ev.changeSeq;
+        hud.lastSeenGainSeq  = ev.gainSeq;
+        hud.prevRed          = ev.currentRedOrbs;
+        hud.prevPurple       = ev.currentPurpleOrbs;
+        hud.prevBlue         = ev.currentBlueOrbs;
+        hud.prevRedGained    = ev.totalRedGained;
+        hud.prevPurpleGained = ev.totalPurpleGained;
+        hud.prevBlueGained   = ev.totalBlueGained;
+        hud.displayTotal     = static_cast<double>(ev.currentBlueOrbs);
+        hud.totalSpent       = ev.totalBlueSpent;
+        hud.phase            = BlueOrbHudPhase::Hidden;
+        hud.phaseTimer       = 0.0f;
+        hud.alpha            = 0.0f;
+        hud.slideProgress    = 0.0f;
+        hud.accumDelta       = 0;
+        hud.flashPulse       = 0.0f;
+        hud.purpleRowMaybe   = false;
+        hud.sinceChangeSec   = 0.0f;
+        return;
+    }
+
+    // Detect balance / changeSeq / gainSeq updates (same contract as the Red/Purple HUD)
+    const bool seqChanged = (ev.changeSeq != hud.lastSeenSeq) ||
+                            (ev.gainSeq  != hud.lastSeenGainSeq) ||
+                            (ev.currentBlueOrbs != hud.prevBlue);
+
+    if (seqChanged) {
+        const uint64_t oldGainSeq      = hud.lastSeenGainSeq;
+        const int64_t  oldRed          = hud.prevRed;
+        const int64_t  oldPurple       = hud.prevPurple;
+        const int32_t  oldBlue         = hud.prevBlue;
+        const int64_t  oldRedGained    = hud.prevRedGained;
+        const int64_t  oldPurpleGained = hud.prevPurpleGained;
+        const int64_t  oldBlueGained   = hud.prevBlueGained;
+
+        hud.lastSeenSeq      = ev.changeSeq;
+        hud.lastSeenGainSeq  = ev.gainSeq;
+        hud.prevRed          = ev.currentRedOrbs;
+        hud.prevPurple       = ev.currentPurpleOrbs;
+        hud.prevBlue         = ev.currentBlueOrbs;
+        hud.prevRedGained    = ev.totalRedGained;
+        hud.prevPurpleGained = ev.totalPurpleGained;
+        hud.prevBlueGained   = ev.totalBlueGained;
+
+        // Upgrade UI purchases, per-item undos, full resets or non-gameplay states
+        // NEVER pop the transient Orb HUD!
+        if (ev.lastFromUpgradeUi || !gameplayOk) {
+            hud.displayTotal   = static_cast<double>(ev.currentBlueOrbs);
+            hud.totalSpent     = ev.totalBlueSpent;
+            hud.phase          = BlueOrbHudPhase::Hidden;
+            hud.phaseTimer     = 0.0f;
+            hud.alpha          = 0.0f;
+            hud.slideProgress  = 0.0f;
+            hud.accumDelta     = 0;
+            hud.purpleRowMaybe = false;
+            return;
+        }
+
+        // Blue delta derivation (mirrors the Red/Purple HUD fall-back chain)
+        int64_t dBlue = 0;
+        if (ev.gainSeq != oldGainSeq) dBlue = ev.totalBlueGained - oldBlueGained;
+        if (dBlue == 0) dBlue = static_cast<int64_t>(ev.currentBlueOrbs) - static_cast<int64_t>(oldBlue);
+        if (dBlue == 0) dBlue = static_cast<int64_t>(ev.lastBlueDelta);
+
+        // Red/Purple deltas: only used to mirror the Red/Purple HUD window for row stacking
+        int64_t dRed    = 0;
+        int64_t dPurple = 0;
+        if (ev.gainSeq != oldGainSeq) {
+            dRed    = ev.totalRedGained    - oldRedGained;
+            dPurple = ev.totalPurpleGained - oldPurpleGained;
+        }
+        if (dRed == 0 && dPurple == 0) {
+            dRed    = static_cast<int64_t>(ev.currentRedOrbs)    - oldRed;
+            dPurple = static_cast<int64_t>(ev.currentPurpleOrbs) - oldPurple;
+        }
+        if (dRed == 0 && dPurple == 0) {
+            dRed    = static_cast<int64_t>(ev.lastRedDelta);
+            dPurple = static_cast<int64_t>(ev.lastPurpleDelta);
+        }
+        if (dRed != 0 || dPurple != 0) hud.sinceChangeSec = 0.0f; // Red/Purple HUD window restarts
+        if (dPurple != 0)              hud.purpleRowMaybe = true;  // Purple row owns the 2nd slot
+
+        // Trigger: the Blue Orb balance actually changed (blueChanged / lastBlueDelta contract)
+        if (dBlue != 0 || ev.blueChanged || ev.lastBlueDelta != 0) {
+            const int64_t shownDelta = (dBlue != 0) ? dBlue : static_cast<int64_t>(ev.lastBlueDelta);
+            if (hud.phase == BlueOrbHudPhase::Hidden) {
+                hud.displayTotal  = static_cast<double>(oldBlue);
+                hud.accumDelta    = shownDelta;
+                hud.phase         = BlueOrbHudPhase::FadeIn;
+                hud.phaseTimer    = 0.0f;
+                hud.alpha         = 0.0f;
+                hud.slideProgress = 0.0f;
+            } else {
+                hud.accumDelta += shownDelta;
+                if (hud.phase == BlueOrbHudPhase::FadeOut) {
+                    // Smooth uninterrupted re-entry from the current alpha
+                    hud.phase      = BlueOrbHudPhase::FadeIn;
+                    hud.phaseTimer = BlueOrbClamp01(hud.alpha) * kBlueOrbFadeInSec;
+                } else if (hud.phase == BlueOrbHudPhase::Hold) {
+                    hud.phaseTimer = 0.0f; // Refresh the 2.80s hold timer
+                }
+            }
+            hud.flashPulse = 1.0f;
+        }
+        hud.totalSpent = ev.totalBlueSpent;
+    }
+
+    // Five-fold hard gate: ANY failure clears the HUD immediately with ZERO ghosting!
+    if (!gameplayOk) {
+        if (hud.phase != BlueOrbHudPhase::Hidden) {
+            hud.displayTotal  = static_cast<double>(ev.currentBlueOrbs);
+            hud.phase         = BlueOrbHudPhase::Hidden;
+            hud.phaseTimer    = 0.0f;
+            hud.alpha         = 0.0f;
+            hud.slideProgress = 0.0f;
+            hud.accumDelta    = 0;
+        }
+        hud.purpleRowMaybe = false;
+        return;
+    }
+
+    // Advance the transient state machine (FadeIn 0.18s -> Hold 2.80s -> FadeOut 0.45s)
+    hud.flashPulse = std::max(0.0f, hud.flashPulse - dt * 3.6f);
+
+    if (hud.phase == BlueOrbHudPhase::FadeIn) {
+        hud.phaseTimer += dt;
+        const float t = BlueOrbClamp01(hud.phaseTimer / kBlueOrbFadeInSec);
+        hud.alpha         = BlueOrbEaseOutCubic(t);
+        hud.slideProgress = BlueOrbEaseOutCubic(t);
+        if (hud.phaseTimer >= kBlueOrbFadeInSec) {
+            hud.phase         = BlueOrbHudPhase::Hold;
+            hud.phaseTimer    = 0.0f;
+            hud.alpha         = 1.0f;
+            hud.slideProgress = 1.0f;
+        }
+    } else if (hud.phase == BlueOrbHudPhase::Hold) {
+        hud.phaseTimer  += dt;
+        hud.alpha        = 1.0f;
+        hud.slideProgress = 1.0f;
+        if (hud.phaseTimer >= kBlueOrbHoldSec) {
+            hud.phase      = BlueOrbHudPhase::FadeOut;
+            hud.phaseTimer = 0.0f;
+        }
+    } else if (hud.phase == BlueOrbHudPhase::FadeOut) {
+        hud.phaseTimer += dt;
+        const float t = BlueOrbClamp01(hud.phaseTimer / kBlueOrbFadeOutSec);
+        hud.alpha = 1.0f - BlueOrbEaseInOutQuad(t);
+        if (hud.phaseTimer >= kBlueOrbFadeOutSec) {
+            hud.displayTotal  = static_cast<double>(ev.currentBlueOrbs);
+            hud.phase         = BlueOrbHudPhase::Hidden;
+            hud.phaseTimer    = 0.0f;
+            hud.alpha         = 0.0f;
+            hud.slideProgress = 0.0f;
+            hud.accumDelta    = 0;
+            return;
+        }
+    }
+
+    // Five-fold hard gate #5: alpha > 0.001f
+    if (hud.alpha <= 0.001f) return;
+
+    // Smoothly roll the displayed total toward the true total
+    {
+        const double target = static_cast<double>(ev.currentBlueOrbs);
+        const double diff   = target - hud.displayTotal;
+        if (std::fabs(diff) < 0.8) {
+            hud.displayTotal = target;
+        } else {
+            double step = diff * std::min(1.0, static_cast<double>(dt) * 14.0);
+            if (std::fabs(step) < 1.0) step = (diff > 0.0) ? 1.0 : -1.0;
+            hud.displayTotal += step;
+            if ((diff > 0.0 && hud.displayTotal > target) || (diff < 0.0 && hud.displayTotal < target)) {
+                hud.displayTotal = target;
+            }
+        }
+    }
+
+    // Layout: strictly left of the DL1 top-right minimap (identical to the Red/Purple HUD)
+    const float H        = screenH;
+    const float W        = screenW;
+    const float uiScale  = H / 1080.0f;
+    const float hudScale = std::max(0.50f, std::min(2.00f, scale));
+    const float rowH     = 0.038f * H * hudScale;
+    const float rowGap   = 0.008f * H * hudScale;
+    const float slidePx  = (1.0f - hud.slideProgress) * 18.0f * uiScale * hudScale;
+    const float xRight   = W - 0.345f * H + offsetX * uiScale + slidePx;
+    const float yTop     = 0.036f * H + offsetY * uiScale;
+    const float a        = hud.alpha;
+
+    // Row slot: directly under the Red row, or one slot lower while the Purple row is up
+    const float rowY = yTop + (hud.purpleRowMaybe ? 2.0f : 1.0f) * (rowH + rowGap);
+
+    const int64_t shownTotal = static_cast<int64_t>(std::llround(hud.displayTotal));
+    const int64_t deltaVal   = hud.accumDelta;
+
+    const float iconSz   = rowH * 0.96f;
+    const float numPx    = rowH * 0.78f;
+    const float deltaPx  = rowH * 0.56f;
+    const float gapIcon  = rowH * 0.24f;
+    const float gapDelta = rowH * 0.28f;
+    const float padLeft  = rowH * 0.36f;
+    const float padRight = rowH * 0.34f;
+
+    const std::wstring totalStr = YamatoHudDmc5::FormatCommaInt64(shownTotal);
+    const std::wstring deltaStr = (deltaVal != 0) ? YamatoHudDmc5::FormatSignedCommaInt64(deltaVal) : L"";
+
+    const float totalW = ui.MeasureTextW(totalStr.c_str(), numPx, true, true);
+    const float deltaW = deltaStr.empty() ? 0.0f : ui.MeasureTextW(deltaStr.c_str(), deltaPx, true, true);
+
+    const float contentW = iconSz + gapIcon + totalW + (deltaW > 0.0f ? (gapDelta + deltaW) : 0.0f);
+    const float pillW    = padLeft + contentW + padRight;
+    const float pillX    = xRight - pillW;
+    const float skewX    = 6.0f * uiScale * hudScale;
+
+    // Sleek dark obsidian translucent backdrop ribbon with an ice-blue rim
+    ui.DrawRectGradientH(pillX, rowY, pillW, rowH,
+                         UiColor{0.03f, 0.04f, 0.08f, 0.16f * a},
+                         UiColor{0.04f, 0.05f, 0.11f, 0.76f * a});
+
+    const UiColor accent = UiColor::FromHex(0x3FA9FF, (0.72f + 0.28f * hud.flashPulse) * a);
+    // Right vertical glowing energy edge + thin bottom hairline
+    ui.DrawRect(xRight - 2.5f * uiScale, rowY + 2.0f * uiScale, 2.5f * uiScale, rowH - 4.0f * uiScale, accent);
+    ui.DrawRectGradientH(pillX + skewX, rowY + rowH - 1.5f * uiScale, pillW - skewX, 1.5f * uiScale,
+                         accent.WithAlpha(0.0f), accent.MulAlpha(0.80f));
+
+    float curX = pillX + padLeft;
+    const float iconY = rowY + (rowH - iconSz) * 0.5f;
+    // Procedural faceted ice-blue / indigo crystal (no authentic Blue Orb atlas in DMC5)
+    {
+        const float cx = curX + iconSz * 0.5f;
+        const float cy = iconY + iconSz * 0.5f;
+        const float r  = iconSz * 0.44f;
+        const UiColor outer = UiColor::FromHex(0x2E6BFF, a);
+        const UiColor mid   = UiColor::FromHex(0x49B7FF, a);
+        const UiColor core  = UiColor::FromHex(0xDFF4FF, a);
+        ui.DrawTri(cx, cy - r, cx + r * 0.78f, cy, cx, cy + r, outer);
+        ui.DrawTri(cx, cy - r, cx, cy + r, cx - r * 0.78f, cy, mid.MulAlpha(0.88f));
+        ui.DrawTri(cx, cy - r * 0.55f, cx + r * 0.36f, cy - r * 0.05f, cx - r * 0.36f, cy - r * 0.05f, core);
+    }
+    curX += iconSz + gapIcon;
+
+    // Tabular comma-formatted live total with a crisp dark outline for daylight readability
+    const UiColor numCol = UiColor::FromHex(0xE6F6FF, a);
+    const float numY = rowY + (rowH - numPx) * 0.45f;
+    ui.DrawTextOutlinedW(curX, numY, numPx, totalStr.c_str(), numCol,
+                         UiColor{0.02f, 0.02f, 0.05f, 0.85f}, true, true);
+    curX += totalW;
+
+    // Accumulating (+/-)Delta badge (a spend drains the Blue balance -> warm tint)
+    if (!deltaStr.empty()) {
+        curX += gapDelta;
+        UiColor deltaCol = UiColor::FromHex(0x6FD2FF, a);
+        if (deltaVal < 0) deltaCol = UiColor::FromHex(0xFFB078, a);
+        const float deltaY = rowY + (rowH - deltaPx) * 0.56f;
+        ui.DrawTextOutlinedW(curX, deltaY, deltaPx, deltaStr.c_str(), deltaCol,
+                             UiColor{0.02f, 0.02f, 0.05f, 0.85f}, true, true);
+    }
+}
+
 void RenderFrame(IDXGISwapChain* sc) {
     RenderFrameSnapshot snap{};
     YamatoCombat::CopyRenderSnapshot(snap);
@@ -4334,6 +4675,13 @@ void RenderFrame(IDXGISwapChain* sc) {
             orbIn.hasValidWorldCamera = validCam;
             orbIn.inCutsceneOrFreeze  = inFreeze;
             YamatoHudDmc5::UpdateAndDrawOrbHud(g_ui2D, yfxTex, orbIn);
+
+            // 2a. Top-Right Transient BLUE Orb HUD row (BalanceRevision=3)
+            //     Companion row of the Red/Purple HUD above: identical 5-fold hard gate,
+            //     identical minimap-safe anchor + layout, identical auto-fade envelope.
+            UpdateAndDrawTransientBlueOrbHud(g_ui2D, orbEv, frameDtSec, g_screenW, g_screenH,
+                                              gameplayOk,
+                                              g_cfg.orbHudOffsetX, g_cfg.orbHudOffsetY, g_cfg.orbHudScale);
         }
 
         // 2b. Crisp UTF-8 CJK + English status toast (skill lock notice, config saved, etc.)

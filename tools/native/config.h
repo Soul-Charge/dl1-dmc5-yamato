@@ -29,12 +29,19 @@ struct YamatoConfig {
     int   dtMaxRunes             = 3;     // Synced to YamatoProgression::DtMaxRunes (3..10, initial 3)
     float dtInitialRunes         = 3.0f;  // Start with 3 runes (clamped to dtMaxRunes)
     float styleRankMul           = 1.0f;  // Phase 3 hook point (D..SSS multiplier)
-    float dtGainHitSlash         = 0.08f; // Minor DT on melee hit
+    float dtGainHitSlash         = 0.12f; // Minor DT on melee hit (Rev 3: 0.08 -> 0.12)
     float dtGainHitMirage        = 0.0f;  // Spec locked: Mirage Blade normal/skill hits grant 0 DT
     float dtGainPerfectJjc       = 0.35f; // Bonus DT on Just Judgement Cut
     float dtGainNotoShort        = 0.50f; // Combo A-1 / A-2 short sheath click
     float dtGainNotoFull         = 1.20f; // Combo A-3 full Chiburi + Noto click
     float dtGainNotoSkill        = 0.85f; // Rapid / Upper / Void / Aerial Cleave Noto click
+
+    // DT auto-heal (Rev 3): burns DT to restore HP, with a hard DT reserve floor
+    bool  dtAutoHealEnable       = true;   // Master switch for the DT -> HP auto-heal loop
+    float dtAutoHealHpThreshold  = 0.80f;  // Trigger below 80% MaxHP; stop again at 80% MaxHP
+    float dtAutoHealMinReserveDt = 1.00f;  // Always keep >= 1.00 DT rune in reserve (never overdraws)
+    float dtAutoHealDtPerSec     = 0.25f;  // DT runes consumed per second while healing
+    float dtAutoHealHpFracPerSec = 0.08f;  // MaxHP fraction restored per second (1 DT = 32% MaxHP)
 
     // Judgement Cut (JC / JJC) timing & physics (DMC5 1:1 FPS-independent ms @ 60fps = 16.6667ms/f)
     float jcChargeThresholdMs    = 500.0f; // ChargeFrame = 30.0f hard threshold (<500ms NEVER fires JC/JJC)
@@ -49,9 +56,9 @@ struct YamatoConfig {
     float attackBufferMaxAgeMs   = 220.0f; // AttackReserve pre-input buffer lifetime
     int   aerialLiftMaxCount     = 3;      // Max AerialRave micro-lifts per jump (reset on landing)
     float jumpPreChargeGraceMs   = 70.0f;  // Jump_Startup silent pre-charge grace (midpoint: 40ms T12 vs 100ms T11)
-    float jcBaseDamageMul        = 2.00f;  // Normal JC total multiplier (split across 3 hits)
-    float jjc12DamageMul         = 5.00f;  // JJC #1 & #2 total multiplier (2.5x Normal JC across 9 hits)
-    float jjc3FinisherDamageMul  = 5.60f;  // JJC #3 Finisher total multiplier (9 hits, 9th hit Ragdoll burst)
+    float jcBaseDamageMul        = 1.50f;  // Normal JC total multiplier (split across 3 hits)
+    float jjc12DamageMul         = 3.00f;  // JJC #1 & #2 total multiplier (2.0x Normal JC across 9 hits)
+    float jjc3FinisherDamageMul  = 3.60f;  // JJC #3 Finisher total multiplier (9 hits, 9th hit Ragdoll burst; 3-chain = 9.60x B)
     float jcNormalRadius         = 2.5f;
     float jjc12Radius            = 3.0f;
     float jjc3Radius             = 3.3f;
@@ -70,12 +77,12 @@ struct YamatoConfig {
     float jceFinisherForce       = 260.0f; // Radial ragdoll launch impulse on Phase 5 shatter execution
 
     // Yamato Iai Melee Multipliers & Ranges
-    float comboA1DamageMul       = 0.65f;  // IaiSlash single-draw multiplier (0.65x; key kept for INI compat)
+    float comboA1DamageMul       = 0.85f;  // IaiSlash single-draw multiplier (0.85x; key kept for INI compat)
     float comboA2DamageMul       = 1.05f;  // DEPRECATED (silent compat only)
     float comboA3DamageMul       = 1.65f;  // DEPRECATED (silent compat only)
-    float rapidSlashDamageMul    = 1.00f;
+    float rapidSlashDamageMul    = 1.50f;
     float rapidSlashDashDist     = 15.0f;  // Direct meters: 15.0m closed-loop all-terrain RapidSlash surge
-    float rapidSlashCooldownSec  = 1.00f;  // Cooldown after RapidSlash dash ends before next RapidSlash
+    float rapidSlashCooldownSec  = 1.80f;  // Cooldown after RapidSlash dash ends before next RapidSlash
     float upperSlashDamageMul    = 1.30f;  // DEPRECATED (silent compat only)
     float voidSlashDamageMul     = 1.40f;  // DEPRECATED (silent compat only)
     float voidSlashSlowSec       = 3.2f;   // DEPRECATED (silent compat only)
@@ -115,9 +122,10 @@ struct YamatoConfig {
     // DEPRECATED legacy resonance field (silent compat only; never overrides combat damage)
     float yamatoResonanceDmg       = 0.0f;
 
-    // [Progression] synced preset preference (0=55, 1=80 default, 2=125) & balance schema revision
+    // [Progression] synced preset preference (Purple: 0=18, 1=26 default, 2=45; Blue: 0=25, 1=42 default, 2=76) & balance schema revision
     int   purpleOrbPreset          = 1;
-    int   balanceRevision          = 2;
+    int   blueOrbPreset            = 1;  // 0=25, 1=42 (default), 2=76
+    int   balanceRevision          = 3;
 
     // [OrbHud] Top-right transient Red/Purple Orb HUD layout tuning
     float orbHudOffsetX            = 0.0f;

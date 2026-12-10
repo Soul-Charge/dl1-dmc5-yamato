@@ -19,12 +19,17 @@ SRWLOCK g_saveFileLock = SRWLOCK_INIT;
 struct ProgInternalState {
     int64_t  redOrbs                        = 0;
     int32_t  purpleOrbs                     = 0;
+    int32_t  blueOrbs                       = 0;
     int32_t  yamatoDamageLevel              = 1;
     int32_t  mirageDamageLevel              = 1;
     uint32_t unlockedSkillsMask             = 0;
     int32_t  dtMaxRunes                     = kMinDtRunes;
     int32_t  purpleOrbPreset                = 1;
     int32_t  dtTierPaidCost[kDtExpandTiers] = {};
+    int32_t  blueHpLevel                    = 0;
+    int32_t  blueOrbPreset                  = 1;
+    int32_t  blueTierPaidCost[kMaxBlueHpLevel] = {};
+    int32_t  volatilePityCount              = 0;
     int64_t  lastExternalCmdSeq             = 0;
     uint64_t mutationGen                    = 0;
     bool     loaded                         = false;
@@ -60,6 +65,8 @@ ULONGLONG              g_lastDirtyMs    = 0;
 bool                   g_urgentFlush    = false;
 bool                   g_dirtyIniPreset = false;
 int32_t                g_pendingIniPreset = 1;
+bool                   g_dirtyIniBluePreset = false;
+int32_t                g_pendingIniBluePreset = 1;
 bool                   g_writerStop     = false;
 bool                   g_writerRunning  = false;
 
@@ -77,6 +84,7 @@ std::atomic<int32_t>  g_fastBodyLv{1};
 std::atomic<int32_t>  g_fastMirageLv{1};
 std::atomic<uint32_t> g_fastSkillMask{0};
 std::atomic<int32_t>  g_fastDtMaxRunes{kMinDtRunes};
+std::atomic<int32_t>  g_fastBlueHpLv{0};
 
 inline int32_t ClampInt(int32_t v, int32_t lo, int32_t hi) {
     return std::max(lo, std::min(hi, v));
@@ -97,6 +105,7 @@ void SyncFastMirrorsLocked() {
     g_fastMirageLv.store(g_prog.mirageDamageLevel, std::memory_order_release);
     g_fastSkillMask.store(g_prog.unlockedSkillsMask, std::memory_order_release);
     g_fastDtMaxRunes.store(g_prog.dtMaxRunes, std::memory_order_release);
+    g_fastBlueHpLv.store(g_prog.blueHpLevel, std::memory_order_release);
 }
 
 void EnsureProgressionPathLocked() {
@@ -168,10 +177,20 @@ int32_t ComputeTotalSpentPurpleLocked() {
     return (total > 2147483647LL) ? 2147483647 : static_cast<int32_t>(total);
 }
 
+int32_t ComputeTotalSpentBlueLocked() {
+    int64_t total = 0;
+    const int bought = ClampInt(g_prog.blueHpLevel, 0, kMaxBlueHpLevel);
+    for (int i = 0; i < bought; ++i) {
+        total += std::max<int32_t>(0, g_prog.blueTierPaidCost[i]);
+    }
+    return (total > 2147483647LL) ? 2147483647 : static_cast<int32_t>(total);
+}
+
 ProgressionSnapshot BuildSnapshotLocked() {
     ProgressionSnapshot s{};
     s.redOrbs            = g_prog.redOrbs;
     s.purpleOrbs         = g_prog.purpleOrbs;
+    s.blueOrbs           = g_prog.blueOrbs;
     s.yamatoDamageLevel  = g_prog.yamatoDamageLevel;
     s.mirageDamageLevel  = g_prog.mirageDamageLevel;
     s.unlockedSkillsMask = g_prog.unlockedSkillsMask;
@@ -179,6 +198,12 @@ ProgressionSnapshot BuildSnapshotLocked() {
     s.purpleOrbPreset    = g_prog.purpleOrbPreset;
     for (int i = 0; i < kDtExpandTiers; ++i) {
         s.dtTierPaidCost[i] = g_prog.dtTierPaidCost[i];
+    }
+    s.blueHpLevel       = g_prog.blueHpLevel;
+    s.blueOrbPreset     = g_prog.blueOrbPreset;
+    s.volatilePityCount = g_prog.volatilePityCount;
+    for (int i = 0; i < kMaxBlueHpLevel; ++i) {
+        s.blueTierPaidCost[i] = g_prog.blueTierPaidCost[i];
     }
 
     s.currentBodyDamage   = GetBodyDamageForLevel(s.yamatoDamageLevel);
@@ -190,47 +215,60 @@ ProgressionSnapshot BuildSnapshotLocked() {
     s.nextMirageCost      = GetMirageUpgradeCostForNextLevel(s.mirageDamageLevel);
 
     s.nextDtExpandCost    = GetDtExpandCostForNextRune(s.dtMaxRunes, s.purpleOrbPreset);
+    s.currentBlueBonusHp  = static_cast<float>(ClampInt(s.blueHpLevel, 0, kMaxBlueHpLevel)) * kBlueHpPerLevel;
+    s.nextBlueExpandCost  = GetBlueExpandCostForNextLevel(s.blueHpLevel, s.blueOrbPreset);
     s.unlockedSkillCount  = CountMirageSkillBits(s.unlockedSkillsMask);
     s.portalUnlocked      = ((s.unlockedSkillsMask & kSkillBitPortal) != 0u);
     s.lastPortalRefundCost = s.portalUnlocked ? kPortalUnlockCost : 0;
 
     s.totalSpentRedOrbs    = ComputeTotalSpentRedLocked();
     s.totalSpentPurpleOrbs = ComputeTotalSpentPurpleLocked();
+    s.totalSpentBlueOrbs   = ComputeTotalSpentBlueLocked();
     s.lastBodyRefundCost   = (s.yamatoDamageLevel > 1) ? kBodyCost[s.yamatoDamageLevel - 1] : 0;
     s.lastMirageRefundCost = (s.mirageDamageLevel > 1) ? kMirageCost[s.mirageDamageLevel - 1] : 0;
     s.lastDtRefundCost     = (s.dtMaxRunes > kMinDtRunes) ? g_prog.dtTierPaidCost[s.dtMaxRunes - kMinDtRunes - 1] : 0;
+    s.lastBlueRefundCost   = (s.blueHpLevel > 0) ? g_prog.blueTierPaidCost[s.blueHpLevel - 1] : 0;
     s.hasAnyUpgrade        = (s.yamatoDamageLevel > 1) || (s.mirageDamageLevel > 1) ||
-                             (s.unlockedSkillsMask != 0u) || (s.dtMaxRunes > kMinDtRunes);
+                             (s.unlockedSkillsMask != 0u) || (s.dtMaxRunes > kMinDtRunes) ||
+                             (s.blueHpLevel > 0);
     s.lastExternalCmdSeq   = g_prog.lastExternalCmdSeq;
     return s;
 }
 
-void RecordOrbDeltaLocked(int64_t redDelta, int32_t purpleDelta, bool isSpend, bool fromUpgradeUi) {
-    if (redDelta == 0 && purpleDelta == 0) return;
+void RecordOrbDeltaLocked(int64_t redDelta, int32_t purpleDelta, bool isSpend, bool fromUpgradeUi,
+                          int32_t blueDelta = 0) {
+    if (redDelta == 0 && purpleDelta == 0 && blueDelta == 0) return;
 
     g_orbHud.changeSeq += 1;
     // Strictly advance gainSeq & gameplay gain totals ONLY on gameplay orb gains (never on Upgrade UI refunds/spends!)
-    if (!fromUpgradeUi && !isSpend && (redDelta > 0 || purpleDelta > 0)) {
+    if (!fromUpgradeUi && !isSpend && (redDelta > 0 || purpleDelta > 0 || blueDelta > 0)) {
         g_orbHud.gainSeq += 1;
         if (redDelta > 0)    g_orbHud.totalRedGained    += redDelta;
         if (purpleDelta > 0) g_orbHud.totalPurpleGained += static_cast<int64_t>(purpleDelta);
+        if (blueDelta > 0)   g_orbHud.totalBlueGained   += static_cast<int64_t>(blueDelta);
     }
     if (fromUpgradeUi) {
         if (redDelta < 0)    g_orbHud.totalRedSpent    += (-redDelta);
         if (redDelta > 0)    g_orbHud.totalRedSpent     = std::max<int64_t>(0, g_orbHud.totalRedSpent - redDelta);
         if (purpleDelta < 0) g_orbHud.totalPurpleSpent += static_cast<int64_t>(-purpleDelta);
         if (purpleDelta > 0) g_orbHud.totalPurpleSpent  = std::max<int64_t>(0, g_orbHud.totalPurpleSpent - static_cast<int64_t>(purpleDelta));
+        if (blueDelta < 0)   g_orbHud.totalBlueSpent   += static_cast<int64_t>(-blueDelta);
+        if (blueDelta > 0)   g_orbHud.totalBlueSpent    = std::max<int64_t>(0, g_orbHud.totalBlueSpent - static_cast<int64_t>(blueDelta));
     } else {
         if (redDelta < 0)    g_orbHud.totalRedSpent    += (-redDelta);
         if (purpleDelta < 0) g_orbHud.totalPurpleSpent += static_cast<int64_t>(-purpleDelta);
+        if (blueDelta < 0)   g_orbHud.totalBlueSpent   += static_cast<int64_t>(-blueDelta);
     }
 
     g_orbHud.currentRedOrbs    = g_prog.redOrbs;
     g_orbHud.currentPurpleOrbs = g_prog.purpleOrbs;
+    g_orbHud.currentBlueOrbs   = g_prog.blueOrbs;
     g_orbHud.lastRedDelta      = redDelta;
     g_orbHud.lastPurpleDelta   = purpleDelta;
+    g_orbHud.lastBlueDelta     = blueDelta;
     g_orbHud.redChanged        = (redDelta != 0);
     g_orbHud.purpleChanged     = (purpleDelta != 0);
+    g_orbHud.blueChanged       = (blueDelta != 0);
     g_orbHud.lastWasSpend      = isSpend;
     g_orbHud.lastFromUpgradeUi = fromUpgradeUi;
     g_orbHud.lastChangeTickMs  = GetTickCount64();
@@ -260,6 +298,7 @@ int FormatProgressionIniContent(const ProgressionSnapshot& snap, char* content, 
         "[Progression]\r\n"
         "RedOrbs=%lld\r\n"
         "PurpleOrbs=%d\r\n"
+        "BlueOrbs=%d\r\n"
         "YamatoDamageLevel=%d\r\n"
         "MirageDamageLevel=%d\r\n"
         "UnlockedSkillsMask=%u\r\n"
@@ -272,9 +311,23 @@ int FormatProgressionIniContent(const ProgressionSnapshot& snap, char* content, 
         "DtTierPaid4=%d\r\n"
         "DtTierPaid5=%d\r\n"
         "DtTierPaid6=%d\r\n"
+        "BlueHpLevel=%d\r\n"
+        "BlueOrbPreset=%d\r\n"
+        "BlueTierPaid0=%d\r\n"
+        "BlueTierPaid1=%d\r\n"
+        "BlueTierPaid2=%d\r\n"
+        "BlueTierPaid3=%d\r\n"
+        "BlueTierPaid4=%d\r\n"
+        "BlueTierPaid5=%d\r\n"
+        "BlueTierPaid6=%d\r\n"
+        "BlueTierPaid7=%d\r\n"
+        "BlueTierPaid8=%d\r\n"
+        "BlueTierPaid9=%d\r\n"
+        "VolatilePityCount=%d\r\n"
         "LastExternalCmdSeq=%lld\r\n",
         static_cast<long long>(snap.redOrbs),
         static_cast<int>(snap.purpleOrbs),
+        static_cast<int>(snap.blueOrbs),
         static_cast<int>(snap.yamatoDamageLevel),
         static_cast<int>(snap.mirageDamageLevel),
         static_cast<unsigned>(snap.unlockedSkillsMask),
@@ -287,6 +340,19 @@ int FormatProgressionIniContent(const ProgressionSnapshot& snap, char* content, 
         static_cast<int>(snap.dtTierPaidCost[4]),
         static_cast<int>(snap.dtTierPaidCost[5]),
         static_cast<int>(snap.dtTierPaidCost[6]),
+        static_cast<int>(snap.blueHpLevel),
+        static_cast<int>(snap.blueOrbPreset),
+        static_cast<int>(snap.blueTierPaidCost[0]),
+        static_cast<int>(snap.blueTierPaidCost[1]),
+        static_cast<int>(snap.blueTierPaidCost[2]),
+        static_cast<int>(snap.blueTierPaidCost[3]),
+        static_cast<int>(snap.blueTierPaidCost[4]),
+        static_cast<int>(snap.blueTierPaidCost[5]),
+        static_cast<int>(snap.blueTierPaidCost[6]),
+        static_cast<int>(snap.blueTierPaidCost[7]),
+        static_cast<int>(snap.blueTierPaidCost[8]),
+        static_cast<int>(snap.blueTierPaidCost[9]),
+        static_cast<int>(snap.volatilePityCount),
         static_cast<long long>(snap.lastExternalCmdSeq));
 }
 
@@ -311,7 +377,7 @@ bool WriteSnapshotToDiskRaw(const ProgressionSnapshot& snap, const char* dstPath
     char tmpPath[MAX_PATH] = {};
     std::snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", dstPath);
 
-    char content[1280] = {};
+    char content[2048] = {};
     int len = FormatProgressionIniContent(snap, content, sizeof(content));
 
     bool ok = false;
@@ -361,19 +427,27 @@ bool WriteSnapshotToDiskRaw(const ProgressionSnapshot& snap, const char* dstPath
 // =========================================================================
 
 // Resets the in-memory progression to the documented fresh-save defaults
-// (Lv.1 body / Lv.1 mirage / 0 skills / 3 DT runes / 0 red / 0 purple).
+// (Lv.1 body / Lv.1 mirage / 0 skills / 3 DT runes / 0 red / 0 purple / 0 blue / 0 HP tiers).
 void ResetProgressionStateLocked(bool keepPreset) {
-    const int32_t keep = keepPreset ? g_prog.purpleOrbPreset : 1;
+    const int32_t keepPurple = keepPreset ? g_prog.purpleOrbPreset : 1;
+    const int32_t keepBlue   = keepPreset ? g_prog.blueOrbPreset : 1;
     g_prog.redOrbs            = 0;
     g_prog.purpleOrbs         = 0;
+    g_prog.blueOrbs           = 0;
     g_prog.yamatoDamageLevel  = 1;
     g_prog.mirageDamageLevel  = 1;
     g_prog.unlockedSkillsMask = 0;
     g_prog.dtMaxRunes         = kMinDtRunes;
-    g_prog.purpleOrbPreset    = ClampInt(keep, 0, kDtPresetCount - 1);
+    g_prog.purpleOrbPreset    = ClampInt(keepPurple, 0, kDtPresetCount - 1);
+    g_prog.blueHpLevel        = 0;
+    g_prog.blueOrbPreset      = ClampInt(keepBlue, 0, kBluePresetCount - 1);
+    g_prog.volatilePityCount  = 0;
     g_prog.lastExternalCmdSeq = 0;
     for (int i = 0; i < kDtExpandTiers; ++i) {
         g_prog.dtTierPaidCost[i] = 0;
+    }
+    for (int i = 0; i < kMaxBlueHpLevel; ++i) {
+        g_prog.blueTierPaidCost[i] = 0;
     }
 }
 
@@ -404,6 +478,21 @@ int32_t ReadConfiguredPurpleOrbPreset(int32_t fallback) {
         cfgPreset = static_cast<int>(GetPrivateProfileIntA("DevilTrigger", "PurpleOrbPreset", -1, g_iniPath));
     }
     if (cfgPreset >= 0 && cfgPreset < kDtPresetCount) return cfgPreset;
+    return fallback;
+}
+
+// Reads the installer-owned BlueOrbPreset from the global dmc5_yamato.ini.
+// `fallback` is returned when the global ini does not define a valid preset
+// (use -1 to detect "not configured").
+int32_t ReadConfiguredBlueOrbPreset(int32_t fallback) {
+    if (!g_iniPath[0]) return fallback;
+    DWORD attr = GetFileAttributesA(g_iniPath);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return fallback;
+    int cfgPreset = static_cast<int>(GetPrivateProfileIntA("Progression", "BlueOrbPreset", -1, g_iniPath));
+    if (cfgPreset < 0 || cfgPreset >= kBluePresetCount) {
+        cfgPreset = static_cast<int>(GetPrivateProfileIntA("DevilTrigger", "BlueOrbPreset", -1, g_iniPath));
+    }
+    if (cfgPreset >= 0 && cfgPreset < kBluePresetCount) return cfgPreset;
     return fallback;
 }
 
@@ -468,6 +557,59 @@ bool LoadProgressionFileLocked(const char* path, bool* outNeedPersist) {
         needPersist = true;
     }
     g_prog.purpleOrbPreset = clampedPreset;
+
+    // -------------------------------------------------------------------------
+    // Blue Orb state (BalanceRevision=3): BlueOrbs / BlueHpLevel / BlueOrbPreset /
+    // BlueTierPaid0..9 / VolatilePityCount. Legacy saves simply lack these keys and
+    // must load as a clean zero state (except for the documented BlueTierPaid*
+    // migration below).
+    // -------------------------------------------------------------------------
+    const int32_t blueBal       = ReadIniInt32(path, "Progression", "BlueOrbs", 0);
+    const int32_t blueLvRaw     = ReadIniInt32(path, "Progression", "BlueHpLevel", 0);
+    const int32_t bluePresetRaw = ReadIniInt32(path, "Progression", "BlueOrbPreset", -1);
+    const int32_t pityRaw       = ReadIniInt32(path, "Progression", "VolatilePityCount", 0);
+
+    g_prog.blueOrbs          = std::max<int32_t>(0, blueBal);
+    g_prog.blueHpLevel       = ClampInt(blueLvRaw, 0, kMaxBlueHpLevel);
+    g_prog.volatilePityCount = ClampInt(pityRaw, 0, kVolatilePurplePity - 1);
+
+    // Effective BlueOrbPreset: the per-slot recorded value (when present) is the
+    // migration basis; the installer-owned global setting (g_cfg.blueOrbPreset) wins,
+    // exactly like PurpleOrbPreset.
+    const int32_t fileBluePreset = (bluePresetRaw >= 0 && bluePresetRaw < kBluePresetCount)
+                                 ? bluePresetRaw : -1;
+    int32_t bluePreset = (fileBluePreset >= 0)
+                        ? fileBluePreset
+                        : ClampInt(g_cfg.blueOrbPreset, 0, kBluePresetCount - 1);
+    const int32_t cfgBluePreset = ReadConfiguredBlueOrbPreset(-1);
+    if (cfgBluePreset >= 0 && cfgBluePreset < kBluePresetCount && cfgBluePreset != bluePreset) {
+        bluePreset = cfgBluePreset;
+        needPersist = true;
+    }
+    g_prog.blueOrbPreset = bluePreset;
+
+    // Zero-exploit per-tier paid Blue Orb loading + safe legacy migration.
+    // The migration basis is the preset RECORDED in this save file (the tiers were
+    // bought with it); when the file has no usable preset the effective one is used.
+    const int migrationPreset = (fileBluePreset >= 0) ? fileBluePreset : bluePreset;
+    const int boughtBlueTiers = g_prog.blueHpLevel;
+    for (int i = 0; i < kMaxBlueHpLevel; ++i) {
+        char keyName[24] = {};
+        std::snprintf(keyName, sizeof(keyName), "BlueTierPaid%d", i);
+        const int32_t paid = ReadIniInt32(path, "Progression", keyName, -1);
+        if (i < boughtBlueTiers) {
+            if (paid <= 0 || paid > 100000) {
+                // Legacy file missing BlueTierPaid* -> migrate using the recorded preset
+                g_prog.blueTierPaidCost[i] = kBlueExpandCost[migrationPreset][i];
+                needPersist = true;
+            } else {
+                g_prog.blueTierPaidCost[i] = paid;
+            }
+        } else {
+            if (paid > 0) needPersist = true;
+            g_prog.blueTierPaidCost[i] = 0;
+        }
+    }
 
     if (outNeedPersist) *outNeedPersist = needPersist;
     return true;
@@ -574,15 +716,17 @@ DWORD WINAPI ProgressionWriterThreadProc(LPVOID) {
     for (;;) {
         bool    doIniPreset = false;
         int32_t iniPreset   = 1;
+        bool    doIniBluePreset = false;
+        int32_t iniBluePreset   = 1;
 
         AcquireSRWLockExclusive(&g_writerWakeLock);
         for (;;) {
             if (g_writerStop) break;
-            if (g_dirtyGen <= g_savedGen && !g_dirtyIniPreset) {
+            if (g_dirtyGen <= g_savedGen && !g_dirtyIniPreset && !g_dirtyIniBluePreset) {
                 SleepConditionVariableSRW(&g_writerCv, &g_writerWakeLock, INFINITE, 0);
                 continue;
             }
-            if (g_urgentFlush || g_dirtyIniPreset) {
+            if (g_urgentFlush || g_dirtyIniPreset || g_dirtyIniBluePreset) {
                 break; // Immediate 0ms flush for Upgrade UI / external orb cmd / explicit flush!
             }
             ULONGLONG nowMs      = GetTickCount64();
@@ -597,7 +741,7 @@ DWORD WINAPI ProgressionWriterThreadProc(LPVOID) {
             SleepConditionVariableSRW(&g_writerCv, &g_writerWakeLock, sleepMs, 0);
         }
 
-        if (g_writerStop && g_dirtyGen <= g_savedGen && !g_dirtyIniPreset) {
+        if (g_writerStop && g_dirtyGen <= g_savedGen && !g_dirtyIniPreset && !g_dirtyIniBluePreset) {
             ReleaseSRWLockExclusive(&g_writerWakeLock);
             break;
         }
@@ -605,6 +749,9 @@ DWORD WINAPI ProgressionWriterThreadProc(LPVOID) {
         doIniPreset      = g_dirtyIniPreset;
         iniPreset        = g_pendingIniPreset;
         g_dirtyIniPreset = false;
+        doIniBluePreset      = g_dirtyIniBluePreset;
+        iniBluePreset        = g_pendingIniBluePreset;
+        g_dirtyIniBluePreset = false;
         g_urgentFlush    = false;
         ReleaseSRWLockExclusive(&g_writerWakeLock);
 
@@ -612,6 +759,11 @@ DWORD WINAPI ProgressionWriterThreadProc(LPVOID) {
             char pBuf[16] = {};
             std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPreset));
             WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
+        }
+        if (doIniBluePreset && g_iniPath[0]) {
+            char bBuf[16] = {};
+            std::snprintf(bBuf, sizeof(bBuf), "%d", static_cast<int>(iniBluePreset));
+            WritePrivateProfileStringA("Progression", "BlueOrbPreset", bBuf, g_iniPath);
         }
 
         // No save slot bound -> nothing to persist. Clear the dirty marker instead of
@@ -654,16 +806,23 @@ void EnsureWriterThreadStartedLocked() {
     }
 }
 
-void ScheduleProgressionSave(uint64_t mutGen, bool urgent, bool syncIniPreset = false, int32_t iniPresetVal = 1) {
+void ScheduleProgressionSave(uint64_t mutGen, bool urgent, bool syncIniPreset = false, int32_t iniPresetVal = 1,
+                              bool syncIniBluePreset = false, int32_t iniBluePresetVal = 1) {
     if (g_progDetaching.load(std::memory_order_acquire)) return;
 
     // Write protection: while no save slot is bound, nothing may reach the disk.
-    // The global dmc5_yamato.ini PurpleOrbPreset is the only global setting and stays writable.
+    // The global dmc5_yamato.ini PurpleOrbPreset / BlueOrbPreset are the only global
+    // settings and stay writable.
     if (!g_activeSaveBound.load(std::memory_order_acquire)) {
         if (syncIniPreset && g_iniPath[0]) {
             char pBuf[16] = {};
             std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPresetVal));
             WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
+        }
+        if (syncIniBluePreset && g_iniPath[0]) {
+            char bBuf[16] = {};
+            std::snprintf(bBuf, sizeof(bBuf), "%d", static_cast<int>(iniBluePresetVal));
+            WritePrivateProfileStringA("Progression", "BlueOrbPreset", bBuf, g_iniPath);
         }
         return;
     }
@@ -686,6 +845,10 @@ void ScheduleProgressionSave(uint64_t mutGen, bool urgent, bool syncIniPreset = 
         g_dirtyIniPreset   = true;
         g_pendingIniPreset = iniPresetVal;
     }
+    if (syncIniBluePreset) {
+        g_dirtyIniBluePreset   = true;
+        g_pendingIniBluePreset = iniBluePresetVal;
+    }
     EnsureWriterThreadStartedLocked();
     hasWorker = g_writerRunning;
     if (hasWorker) {
@@ -698,6 +861,11 @@ void ScheduleProgressionSave(uint64_t mutGen, bool urgent, bool syncIniPreset = 
             char pBuf[16] = {};
             std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPresetVal));
             WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
+        }
+        if (syncIniBluePreset && g_iniPath[0]) {
+            char bBuf[16] = {};
+            std::snprintf(bBuf, sizeof(bBuf), "%d", static_cast<int>(iniBluePresetVal));
+            WritePrivateProfileStringA("Progression", "BlueOrbPreset", bBuf, g_iniPath);
         }
         WriteProgressionFileAtomicImpl();
     }
@@ -721,8 +889,10 @@ struct ExternalOrbCmd {
     bool    validAction = false;
     bool    applyRed    = true;
     bool    applyPurple = true;
+    bool    applyBlue   = false; // Blue Orbs are opt-in (default OFF)
     int64_t redVal      = 0;
     int64_t purpleVal   = 0;
+    int64_t blueVal     = 0;
     bool    applyDt     = false;
     bool    dtFillMax   = false;
     float   dtRunesVal  = 0.0f;
@@ -803,6 +973,8 @@ bool ParseExternalOrbCmdFile(const char* path, ExternalOrbCmd& outCmd) {
                         outCmd.applyRed = (std::atoi(v) != 0);
                     } else if (_stricmp(k, "ApplyPurple") == 0) {
                         outCmd.applyPurple = (std::atoi(v) != 0);
+                    } else if (_stricmp(k, "ApplyBlue") == 0) {
+                        outCmd.applyBlue = (std::atoi(v) != 0);
                     } else if (_stricmp(k, "RedOrbs") == 0) {
                         char* endp = nullptr;
                         long long rv = std::strtoll(v, &endp, 10);
@@ -811,6 +983,10 @@ bool ParseExternalOrbCmdFile(const char* path, ExternalOrbCmd& outCmd) {
                         char* endp = nullptr;
                         long long pv = std::strtoll(v, &endp, 10);
                         if (endp != v) outCmd.purpleVal = static_cast<int64_t>(pv);
+                    } else if (_stricmp(k, "BlueOrbs") == 0) {
+                        char* endp = nullptr;
+                        long long bv = std::strtoll(v, &endp, 10);
+                        if (endp != v) outCmd.blueVal = static_cast<int64_t>(bv);
                     } else if (_stricmp(k, "ApplyDt") == 0) {
                         outCmd.applyDt = (std::atoi(v) != 0);
                     } else if (_stricmp(k, "DtFillMax") == 0) {
@@ -885,25 +1061,115 @@ void ResetWriterGenerationLocked() {
 // =========================================================================
 EnemyOrbBaseReward GetBaseRewardForCategory(EnemyOrbCategory cat) {
     switch (cat) {
-        case EnemyOrbCategory::BiterLow:         return {   25, 0 };
-        case EnemyOrbCategory::BiterHigh:        return {   40, 0 };
-        case EnemyOrbCategory::Bomber:           return {   60, 0 };
-        case EnemyOrbCategory::Viral:            return {   75, 0 };
-        case EnemyOrbCategory::Screamer:         return {   80, 0 };
-        case EnemyOrbCategory::Human:            return {   90, 0 };
-        case EnemyOrbCategory::Toad:             return {  100, 0 };
-        case EnemyOrbCategory::HumanElite:       return {  180, 0 };
-        case EnemyOrbCategory::Bolter:           return {  250, 0 };
-        case EnemyOrbCategory::GoonNormal:       return {  350, 0 };
-        case EnemyOrbCategory::GoonHigh:         return {  500, 0 };
-        case EnemyOrbCategory::Volatile:         return {  600, 0 };
-        case EnemyOrbCategory::DemolisherNormal: return { 1000, 1 };
-        case EnemyOrbCategory::AlphaVolatile:    return { 1500, 0 };
-        case EnemyOrbCategory::DemolisherElite:  return { 2000, 2 };
-        case EnemyOrbCategory::DemolisherFreak:  return { 2000, 3 };
-        case EnemyOrbCategory::StoryBoss:        return { 2000, 0 };
-        default:                                 return {    0, 0 };
+        case EnemyOrbCategory::BiterLow:         return {   25, 0, 0 };
+        case EnemyOrbCategory::BiterHigh:        return {   40, 0, 0 };
+        case EnemyOrbCategory::Bomber:           return {   60, 0, 0 };
+        case EnemyOrbCategory::Viral:            return {   75, 0, 0 };
+        case EnemyOrbCategory::Screamer:         return {   80, 0, 0 };
+        case EnemyOrbCategory::Human:            return {   90, 0, 0 };
+        case EnemyOrbCategory::Toad:             return {  100, 0, 0 };
+        case EnemyOrbCategory::HumanElite:       return {  180, 0, 0 };
+        case EnemyOrbCategory::Bolter:           return {  250, 0, 0 };
+        case EnemyOrbCategory::GoonNormal:       return {  350, 0, 0 };
+        case EnemyOrbCategory::GoonHigh:         return {  500, 0, 0 };
+        case EnemyOrbCategory::Volatile:         return {  600, 0, 0 };
+        case EnemyOrbCategory::DemolisherNormal: return { 1000, 1, 0 };
+        case EnemyOrbCategory::AlphaVolatile:    return { 1500, 0, 1 };
+        case EnemyOrbCategory::DemolisherElite:  return { 2000, 2, 0 };
+        case EnemyOrbCategory::DemolisherFreak:  return { 2000, 3, 0 };
+        case EnemyOrbCategory::StoryBoss:        return { 2000, 2, 2 };
+        default:                                 return {    0, 0, 0 };
     }
+}
+
+// =========================================================================
+// BalanceRevision=3 — enemy orb scaling (level / NG+ / max-HP modifiers)
+// =========================================================================
+// New Game Plus (NG+) orb-retention factor per enemy category. A SMALL factor means
+// the NG+ enemy still pays a LOT (multiplier = (1 / f)^0.35 grows as f shrinks).
+//   Demolisher* = 0.10, Toad = 0.20, Volatile/AlphaVolatile/StoryBoss = 0.30,
+//   Goon* = 0.40, Human/HumanElite = 0.70, Viral/Screamer/Bolter = 0.80,
+//   Biter* / Bomber / others = 0.90
+float GetNgPlusOrbFactor(EnemyOrbCategory cat) {
+    switch (cat) {
+        case EnemyOrbCategory::DemolisherNormal:
+        case EnemyOrbCategory::DemolisherElite:
+        case EnemyOrbCategory::DemolisherFreak:
+            return 0.10f;
+        case EnemyOrbCategory::Toad:
+            return 0.20f;
+        case EnemyOrbCategory::Volatile:
+        case EnemyOrbCategory::AlphaVolatile:
+        case EnemyOrbCategory::StoryBoss:
+            return 0.30f;
+        case EnemyOrbCategory::GoonNormal:
+        case EnemyOrbCategory::GoonHigh:
+            return 0.40f;
+        case EnemyOrbCategory::Human:
+        case EnemyOrbCategory::HumanElite:
+            return 0.70f;
+        case EnemyOrbCategory::Viral:
+        case EnemyOrbCategory::Screamer:
+        case EnemyOrbCategory::Bolter:
+            return 0.80f;
+        case EnemyOrbCategory::BiterLow:
+        case EnemyOrbCategory::BiterHigh:
+        case EnemyOrbCategory::Bomber:
+        default:
+            return 0.90f;
+    }
+}
+
+// Reference max HP per enemy category — used to detect over-tuned (buffed) enemies.
+float GetEnemyRefMaxHp(EnemyOrbCategory cat) {
+    switch (cat) {
+        case EnemyOrbCategory::BiterLow:         return  600.0f;
+        case EnemyOrbCategory::BiterHigh:        return 1200.0f;
+        case EnemyOrbCategory::Bomber:           return 1000.0f;
+        case EnemyOrbCategory::Viral:            return 1000.0f;
+        case EnemyOrbCategory::Screamer:         return 1000.0f;
+        case EnemyOrbCategory::Human:            return 1000.0f;
+        case EnemyOrbCategory::Toad:             return 1000.0f;
+        case EnemyOrbCategory::HumanElite:       return 1800.0f;
+        case EnemyOrbCategory::Bolter:           return 1800.0f;
+        case EnemyOrbCategory::GoonNormal:       return 5500.0f;
+        case EnemyOrbCategory::GoonHigh:         return 5500.0f;
+        case EnemyOrbCategory::Volatile:         return 4000.0f;
+        case EnemyOrbCategory::AlphaVolatile:    return 8000.0f;
+        case EnemyOrbCategory::DemolisherNormal:
+        case EnemyOrbCategory::DemolisherElite:
+        case EnemyOrbCategory::DemolisherFreak:
+        case EnemyOrbCategory::StoryBoss:        return 18000.0f;
+        default:                                 return 1200.0f;
+    }
+}
+
+float ComputeEnemyOrbMultiplier(int enemyLevel, bool isNgPlus, EnemyOrbCategory cat, float actualMaxHp) {
+    // 1) Enemy level factor: ramps from x1.00 to x4.00 between level 0 and level 26.
+    const double u      = std::max(0.0, std::min(1.0, static_cast<double>(enemyLevel) / 26.0));
+    const double mLevel = 1.0 + 3.0 * std::pow(u, 1.75);
+
+    // 2) New Game Plus factor.
+    const double fNgPlus = static_cast<double>(GetNgPlusOrbFactor(cat));
+    const double mNgPlus = isNgPlus ? std::pow(1.0 / fNgPlus, 0.35) : 1.0;
+
+    // 3) Over-tuned (max-HP buffed) enemy factor — only ever rewards, never penalizes.
+    const double refHp   = static_cast<double>(GetEnemyRefMaxHp(cat));
+    double       mHpMod  = 1.0;
+    if (static_cast<double>(actualMaxHp) > refHp && refHp > 0.0) {
+        mHpMod = std::min(2.0, std::pow(static_cast<double>(actualMaxHp) / refHp, 0.50));
+    }
+
+    const double orbMul = mLevel * mNgPlus * mHpMod;
+    return static_cast<float>(std::max(1.00, std::min(8.00, orbMul)));
+}
+
+int64_t ComputeScaledRedOrbsV3(int64_t baseRedOrbs, int enemyLevel, bool isNgPlus,
+                               EnemyOrbCategory cat, float actualMaxHp) {
+    if (baseRedOrbs <= 0) return 0;
+    const float orbMul = ComputeEnemyOrbMultiplier(enemyLevel, isNgPlus, cat, actualMaxHp);
+    return static_cast<int64_t>(std::llround(static_cast<double>(baseRedOrbs) *
+                                             static_cast<double>(orbMul)));
 }
 
 double GetSurvivorOrbMultiplier(int statusLevel) {
@@ -957,6 +1223,20 @@ int32_t GetDtExpandCostForNextRune(int currentMaxRunes, int preset) {
 int32_t GetDtPresetTotalCost(int preset) {
     int p = ClampInt(preset, 0, kDtPresetCount - 1);
     return kDtPresetTotalCost[p];
+}
+
+// Blue Orb max-HP tier price for the tier that is about to be purchased.
+// `curLevel` is the CURRENT owned level (0..kMaxBlueHpLevel-1); the returned value is
+// the price of the tier (curLevel -> curLevel + 1). 0 at max level.
+int32_t GetBlueExpandCostForNextLevel(int32_t curLevel, int preset) {
+    if (curLevel < 0 || curLevel >= kMaxBlueHpLevel) return 0;
+    const int p = ClampInt(preset, 0, kBluePresetCount - 1);
+    return kBlueExpandCost[p][curLevel];
+}
+
+int32_t GetBluePresetTotalCost(int preset) {
+    const int p = ClampInt(preset, 0, kBluePresetCount - 1);
+    return kBluePresetTotalCost[p];
 }
 
 const char* GetSkillDisplayNameEn(int idx) {
@@ -1028,7 +1308,6 @@ bool SetActiveSaveSlot(const char* saveKey) {
     std::snprintf(oldPath, sizeof(oldPath), "%s", g_progPath);
     const bool oldDirty = hadSlot && g_progPath[0] &&
                           g_prog.mutationGen > g_savedGenAtomic.load(std::memory_order_acquire);
-    ProgressionSnapshot oldSnap = BuildSnapshotLocked();
     ReleaseSRWLockExclusive(&g_progLock);
 
     if (oldDirty) FlushActiveSlotToDiskLocked(true);
@@ -1052,6 +1331,7 @@ bool SetActiveSaveSlot(const char* saveKey) {
     g_activeSaveBound.store(true, std::memory_order_release);
     g_orbHud.currentRedOrbs = g_prog.redOrbs;
     g_orbHud.currentPurpleOrbs = g_prog.purpleOrbs;
+    g_orbHud.currentBlueOrbs = g_prog.blueOrbs;
     const ProgressionSnapshot loaded = BuildSnapshotLocked();
     const uint64_t loadGen = g_prog.mutationGen;
     char newPath[MAX_PATH] = {};
@@ -1072,17 +1352,21 @@ bool SetActiveSaveSlot(const char* saveKey) {
     ReleaseSRWLockExclusive(&g_writerWakeLock);
 
     g_cfg.purpleOrbPreset = loaded.purpleOrbPreset;
+    g_cfg.blueOrbPreset   = loaded.blueOrbPreset;
     g_cfg.dtMaxRunes = loaded.dtMaxRunes;
     g_state.dtCurrentRunes = std::max(0.0f, std::min(static_cast<float>(loaded.dtMaxRunes),
                                                     g_state.dtCurrentRunes));
     LogMsg("Save slot switch: '%s' (%s, dirty=%d) -> '%s' | hit=%d normalizePersist=%d | "
-           "Red=%lld Purple=%d BodyLv=%d MirageLv=%d Skills=0x%X DtMax=%d Preset=%d | %s",
+           "Red=%lld Purple=%d BodyLv=%d MirageLv=%d Skills=0x%X DtMax=%d Preset=%d | "
+           "Blue=%d BlueLv=%d BluePreset=%d | %s",
            oldKey[0] ? oldKey : "<none>", hadSlot ? "bound" : "unbound", oldDirty ? 1 : 0,
            normalized, existed ? 1 : 0, needPersist ? 1 : 0,
            static_cast<long long>(loaded.redOrbs), static_cast<int>(loaded.purpleOrbs),
            static_cast<int>(loaded.yamatoDamageLevel), static_cast<int>(loaded.mirageDamageLevel),
            static_cast<unsigned>(loaded.unlockedSkillsMask), static_cast<int>(loaded.dtMaxRunes),
-           static_cast<int>(loaded.purpleOrbPreset), newPath);
+           static_cast<int>(loaded.purpleOrbPreset),
+           static_cast<int>(loaded.blueOrbs), static_cast<int>(loaded.blueHpLevel),
+           static_cast<int>(loaded.blueOrbPreset), newPath);
     ReleaseSRWLockExclusive(&g_slotSwitchLock);
     return true;
 }
@@ -1114,9 +1398,11 @@ void ClearActiveSaveSlot() {
     ++g_prog.mutationGen;
     g_activeSaveBound.store(false, std::memory_order_release);
     const int32_t preset = g_prog.purpleOrbPreset;
+    const int32_t bluePreset = g_prog.blueOrbPreset;
     ReleaseSRWLockExclusive(&g_progLock);
 
     g_cfg.purpleOrbPreset = preset;
+    g_cfg.blueOrbPreset   = bluePreset;
     g_cfg.dtMaxRunes = kMinDtRunes;
     g_state.dtCurrentRunes = std::max(0.0f, std::min(static_cast<float>(kMinDtRunes),
                                                     g_state.dtCurrentRunes));
@@ -1156,6 +1442,8 @@ bool LoadProgression() {
     ResetOrbHudTransientLocked();
     g_prog.purpleOrbPreset = ClampInt(ReadConfiguredPurpleOrbPreset(g_cfg.purpleOrbPreset),
                                       0, kDtPresetCount - 1);
+    g_prog.blueOrbPreset   = ClampInt(ReadConfiguredBlueOrbPreset(g_cfg.blueOrbPreset),
+                                      0, kBluePresetCount - 1);
 
     g_lastCmdWriteHi = 0;
     g_lastCmdWriteLo = 0;
@@ -1189,14 +1477,17 @@ bool LoadProgression() {
     const uint64_t loadGen = g_prog.mutationGen;
     g_orbHud.currentRedOrbs    = g_prog.redOrbs;
     g_orbHud.currentPurpleOrbs = g_prog.purpleOrbs;
+    g_orbHud.currentBlueOrbs   = g_prog.blueOrbs;
     SyncFastMirrorsLocked();
 
     int32_t loadedDtMax  = g_prog.dtMaxRunes;
     int32_t loadedPreset = g_prog.purpleOrbPreset;
+    int32_t loadedBluePreset = g_prog.blueOrbPreset;
     ProgressionSnapshot snap = BuildSnapshotLocked();
     ReleaseSRWLockExclusive(&g_progLock);
 
     g_cfg.purpleOrbPreset = loadedPreset;
+    g_cfg.blueOrbPreset   = loadedBluePreset;
     SyncDtCapToRuntime(loadedDtMax, false);
 
     AcquireSRWLockExclusive(&g_writerWakeLock);
@@ -1227,11 +1518,18 @@ bool SaveProgressionAtomic() {
     }
     bool    doIniPreset = false;
     int32_t iniPreset   = 1;
+    bool    doIniBluePreset = false;
+    int32_t iniBluePreset   = 1;
     AcquireSRWLockExclusive(&g_writerWakeLock);
     if (g_dirtyIniPreset) {
         doIniPreset      = true;
         iniPreset        = g_pendingIniPreset;
         g_dirtyIniPreset = false;
+    }
+    if (g_dirtyIniBluePreset) {
+        doIniBluePreset      = true;
+        iniBluePreset        = g_pendingIniBluePreset;
+        g_dirtyIniBluePreset = false;
     }
     ReleaseSRWLockExclusive(&g_writerWakeLock);
 
@@ -1239,6 +1537,11 @@ bool SaveProgressionAtomic() {
         char pBuf[16] = {};
         std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPreset));
         WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
+    }
+    if (doIniBluePreset && g_iniPath[0]) {
+        char bBuf[16] = {};
+        std::snprintf(bBuf, sizeof(bBuf), "%d", static_cast<int>(iniBluePreset));
+        WritePrivateProfileStringA("Progression", "BlueOrbPreset", bBuf, g_iniPath);
     }
     const bool ok = FlushActiveSlotToDiskLocked(false);
     ReleaseSRWLockExclusive(&g_slotSwitchLock);
@@ -1248,7 +1551,7 @@ bool SaveProgressionAtomic() {
 void FlushPendingAsync() {
     if (g_progDetaching.load(std::memory_order_acquire)) return;
     AcquireSRWLockExclusive(&g_writerWakeLock);
-    if (g_dirtyGen > g_savedGen || g_dirtyIniPreset) {
+    if (g_dirtyGen > g_savedGen || g_dirtyIniPreset || g_dirtyIniBluePreset) {
         g_urgentFlush = true;
         EnsureWriterThreadStartedLocked();
         if (g_writerRunning) {
@@ -1303,17 +1606,27 @@ void FlushAndShutdown(bool isProcessDetach) {
     bool    needFinal   = false;
     bool    doIniPreset = false;
     int32_t iniPreset   = 1;
+    bool    doIniBluePreset = false;
+    int32_t iniBluePreset   = 1;
     AcquireSRWLockExclusive(&g_writerWakeLock);
-    needFinal        = (g_dirtyGen > g_savedGen) || g_dirtyIniPreset;
+    needFinal        = (g_dirtyGen > g_savedGen) || g_dirtyIniPreset || g_dirtyIniBluePreset;
     doIniPreset      = g_dirtyIniPreset;
     iniPreset        = g_pendingIniPreset;
     g_dirtyIniPreset = false;
+    doIniBluePreset      = g_dirtyIniBluePreset;
+    iniBluePreset        = g_pendingIniBluePreset;
+    g_dirtyIniBluePreset = false;
     ReleaseSRWLockExclusive(&g_writerWakeLock);
 
     if (doIniPreset && g_iniPath[0]) {
         char pBuf[16] = {};
         std::snprintf(pBuf, sizeof(pBuf), "%d", static_cast<int>(iniPreset));
         WritePrivateProfileStringA("Progression", "PurpleOrbPreset", pBuf, g_iniPath);
+    }
+    if (doIniBluePreset && g_iniPath[0]) {
+        char bBuf[16] = {};
+        std::snprintf(bBuf, sizeof(bBuf), "%d", static_cast<int>(iniBluePreset));
+        WritePrivateProfileStringA("Progression", "BlueOrbPreset", bBuf, g_iniPath);
     }
     if (needFinal) {
         WriteProgressionFileAtomicImpl();
@@ -1346,6 +1659,12 @@ float GetCurrentMirageBaseDamage() {
 
 int32_t GetCurrentDtMaxRunes() {
     return ClampInt(g_fastDtMaxRunes.load(std::memory_order_acquire), kMinDtRunes, kMaxDtRunes);
+}
+
+// Lock-free read of the Blue Orb max-HP bonus (level * kBlueHpPerLevel).
+float GetCurrentBlueBonusMaxHp() {
+    const int32_t lv = ClampInt(g_fastBlueHpLv.load(std::memory_order_acquire), 0, kMaxBlueHpLevel);
+    return static_cast<float>(lv) * kBlueHpPerLevel;
 }
 
 bool IsSkillUnlocked(int idx) {
@@ -1788,31 +2107,125 @@ bool TryRefundDtGauge(UpgradeResult* outRes, int32_t* outRefunded) {
     return true;
 }
 
-bool TryResetAllUpgrades(UpgradeResult* outRes, int64_t* outRedRefunded, int32_t* outPurpleRefunded) {
-    if (outRedRefunded) *outRedRefunded = 0;
-    if (outPurpleRefunded) *outPurpleRefunded = 0;
-    if (outRes) *outRes = UpgradeResult::InvalidArgument;
-    if (!HasActiveSaveSlot()) return false;
+// =========================================================================
+// Blue Orb max-HP expansion (BalanceRevision=3)
+// =========================================================================
+// Each bought tier stores its EXACT paid Blue Orb cost so refunds can never be
+// farmed by switching presets (anti-exploit), and so a legacy save that lost the
+// BlueTierPaid* keys can be migrated from the recorded preset.
+UpgradeResult TryExpandBlueHp() {
+    if (!HasActiveSaveSlot()) return UpgradeResult::InvalidArgument;
 
     AcquireSRWLockExclusive(&g_progLock);
     if (!g_activeSaveBound.load(std::memory_order_acquire)) {
         ReleaseSRWLockExclusive(&g_progLock);
-        return false;
+        return UpgradeResult::InvalidArgument;
     }
-    bool hasAny = (g_prog.yamatoDamageLevel > 1) || (g_prog.mirageDamageLevel > 1) ||
-                  (g_prog.unlockedSkillsMask != 0u) || (g_prog.dtMaxRunes > kMinDtRunes);
-    if (!hasAny) {
+    if (g_prog.blueHpLevel >= kMaxBlueHpLevel) {
         ReleaseSRWLockExclusive(&g_progLock);
-        if (outRes) *outRes = UpgradeResult::NothingToRefund;
-        return false;
+        return UpgradeResult::AlreadyMaxOrUnlocked;
     }
 
-    int64_t redRefund    = ComputeTotalSpentRedLocked();
-    int32_t purpleRefund = ComputeTotalSpentPurpleLocked();
+    const int32_t tier = g_prog.blueHpLevel;
+    const int32_t cost = GetBlueExpandCostForNextLevel(tier, g_prog.blueOrbPreset);
+    if (cost <= 0) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InvalidArgument;
+    }
+    if (g_prog.blueOrbs < cost) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InsufficientBlueOrbs;
+    }
+
+    g_prog.blueOrbs -= cost;
+    if (tier >= 0 && tier < kMaxBlueHpLevel) {
+        g_prog.blueTierPaidCost[tier] = cost;
+    }
+    g_prog.blueHpLevel += 1;
+    const uint64_t mutGen = ++g_prog.mutationGen;
+    RecordOrbDeltaLocked(0, 0, true, true, -cost);
+    SyncFastMirrorsLocked(); // g_fastBlueHpLv
+
+    const int32_t newLv    = g_prog.blueHpLevel;
+    const int32_t remBlue = g_prog.blueOrbs;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    ScheduleProgressionSave(mutGen, true);
+    LogMsg("Expand Blue HP -> tier %d/%d (+%.0f MaxHP), spent %d Blue Orbs (rem=%d)",
+           static_cast<int>(newLv), kMaxBlueHpLevel,
+           static_cast<double>(kBlueHpPerLevel), static_cast<int>(cost),
+           static_cast<int>(remBlue));
+    return UpgradeResult::Ok;
+}
+
+UpgradeResult TryRefundBlueHp(int32_t* outRefundedOrbs) {
+    if (outRefundedOrbs) *outRefundedOrbs = 0;
+    if (!HasActiveSaveSlot()) return UpgradeResult::InvalidArgument;
+
+    AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InvalidArgument;
+    }
+    if (g_prog.blueHpLevel <= 0) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::NothingToRefund;
+    }
+
+    const int32_t tier = g_prog.blueHpLevel - 1;
+    const int32_t refund = (tier >= 0 && tier < kMaxBlueHpLevel)
+                         ? std::max<int32_t>(0, g_prog.blueTierPaidCost[tier]) : 0;
+    if (tier >= 0 && tier < kMaxBlueHpLevel) {
+        g_prog.blueTierPaidCost[tier] = 0;
+    }
+    g_prog.blueHpLevel -= 1;
+    int64_t newBlue64 = static_cast<int64_t>(g_prog.blueOrbs) + static_cast<int64_t>(refund);
+    g_prog.blueOrbs = (newBlue64 > 2147483647LL) ? 2147483647 : static_cast<int32_t>(newBlue64);
+    const uint64_t mutGen = ++g_prog.mutationGen;
+    RecordOrbDeltaLocked(0, 0, false, true, refund);
+    SyncFastMirrorsLocked(); // g_fastBlueHpLv
+
+    const int32_t newLv    = g_prog.blueHpLevel;
+    const int32_t newBlue  = g_prog.blueOrbs;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    ScheduleProgressionSave(mutGen, true);
+    if (outRefundedOrbs) *outRefundedOrbs = refund;
+    LogMsg("Refund Blue HP -> tier %d/%d, refunded +%d Blue Orbs (bal=%d)",
+           static_cast<int>(newLv), kMaxBlueHpLevel,
+           static_cast<int>(refund), static_cast<int>(newBlue));
+    return UpgradeResult::Ok;
+}
+
+UpgradeResult TryResetAllUpgrades(int64_t* outRedRefunded, int32_t* outPurpleRefunded,
+                                  int32_t* outBlueRefunded) {
+    if (outRedRefunded)    *outRedRefunded    = 0;
+    if (outPurpleRefunded) *outPurpleRefunded = 0;
+    if (outBlueRefunded)   *outBlueRefunded   = 0;
+    if (!HasActiveSaveSlot()) return UpgradeResult::InvalidArgument;
+
+    AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::InvalidArgument;
+    }
+    const bool hasAny = (g_prog.yamatoDamageLevel > 1) || (g_prog.mirageDamageLevel > 1) ||
+                        (g_prog.unlockedSkillsMask != 0u) || (g_prog.dtMaxRunes > kMinDtRunes) ||
+                        (g_prog.blueHpLevel > 0);
+    if (!hasAny) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return UpgradeResult::NothingToRefund;
+    }
+
+    const int64_t redRefund    = ComputeTotalSpentRedLocked();
+    const int32_t purpleRefund = ComputeTotalSpentPurpleLocked();
+    const int32_t blueRefund   = ComputeTotalSpentBlueLocked();
 
     g_prog.redOrbs += redRefund;
     int64_t newPurp64 = static_cast<int64_t>(g_prog.purpleOrbs) + static_cast<int64_t>(purpleRefund);
     g_prog.purpleOrbs = (newPurp64 > 2147483647LL) ? 2147483647 : static_cast<int32_t>(newPurp64);
+    int64_t newBlue64 = static_cast<int64_t>(g_prog.blueOrbs) + static_cast<int64_t>(blueRefund);
+    g_prog.blueOrbs = (newBlue64 > 2147483647LL) ? 2147483647 : static_cast<int32_t>(newBlue64);
 
     g_prog.yamatoDamageLevel  = 1;
     g_prog.mirageDamageLevel  = 1;
@@ -1821,24 +2234,39 @@ bool TryResetAllUpgrades(UpgradeResult* outRes, int64_t* outRedRefunded, int32_t
     for (int i = 0; i < kDtExpandTiers; ++i) {
         g_prog.dtTierPaidCost[i] = 0;
     }
-    uint64_t mutGen = ++g_prog.mutationGen;
+    g_prog.blueHpLevel = 0;
+    for (int i = 0; i < kMaxBlueHpLevel; ++i) {
+        g_prog.blueTierPaidCost[i] = 0;
+    }
+    const uint64_t mutGen = ++g_prog.mutationGen;
 
-    RecordOrbDeltaLocked(redRefund, purpleRefund, false, true);
-    SyncFastMirrorsLocked();
+    RecordOrbDeltaLocked(redRefund, purpleRefund, false, true, blueRefund);
+    SyncFastMirrorsLocked(); // g_fastBlueHpLv
 
-    int64_t newRed    = g_prog.redOrbs;
-    int32_t newPurple = g_prog.purpleOrbs;
+    const int64_t newRed    = g_prog.redOrbs;
+    const int32_t newPurple = g_prog.purpleOrbs;
+    const int32_t newBlue   = g_prog.blueOrbs;
     ReleaseSRWLockExclusive(&g_progLock);
 
     SyncDtCapToRuntime(kMinDtRunes, false);
     ScheduleProgressionSave(mutGen, true);
-    if (outRedRefunded) *outRedRefunded = redRefund;
+    if (outRedRefunded)    *outRedRefunded    = redRefund;
     if (outPurpleRefunded) *outPurpleRefunded = purpleRefund;
-    if (outRes) *outRes = UpgradeResult::Ok;
-    LogMsg("Reset ALL Upgrades -> Lv.1/Lv.1/0 skills/3 DT runes, refunded +%lld Red +%d Purple (bal=%lld Red, %d Purple, curDT=%.2f)",
+    if (outBlueRefunded)   *outBlueRefunded   = blueRefund;
+    LogMsg("Reset ALL Upgrades -> Lv.1/Lv.1/0 skills/3 DT runes/0 blue HP, refunded +%lld Red +%d Purple +%d Blue (bal=%lld Red, %d Purple, %d Blue, curDT=%.2f)",
            static_cast<long long>(redRefund), static_cast<int>(purpleRefund),
-           static_cast<long long>(newRed), static_cast<int>(newPurple), g_state.dtCurrentRunes);
-    return true;
+           static_cast<int>(blueRefund),
+           static_cast<long long>(newRed), static_cast<int>(newPurple),
+           static_cast<int>(newBlue), g_state.dtCurrentRunes);
+    return UpgradeResult::Ok;
+}
+
+// Out-param compatibility overload (legacy callers expecting a bool return).
+bool TryResetAllUpgrades(UpgradeResult* outRes, int64_t* outRedRefunded,
+                          int32_t* outPurpleRefunded, int32_t* outBlueRefunded) {
+    const UpgradeResult res = TryResetAllUpgrades(outRedRefunded, outPurpleRefunded, outBlueRefunded);
+    if (outRes) *outRes = res;
+    return (res == UpgradeResult::Ok);
 }
 
 bool SetPurpleOrbPreset(int preset) {
@@ -1863,8 +2291,59 @@ bool SetPurpleOrbPreset(int preset) {
     return true;
 }
 
-void AddOrbs(int64_t red, int32_t purple) {
-    if (red == 0 && purple == 0 || !HasActiveSaveSlot()) return;
+// Switches the Blue Orb HP-expansion preset. It only affects FUTURE tiers: it never
+// shrinks the owned tier count and never rewrites historical paid costs.
+void SetBlueOrbPreset(int preset) {
+    if (preset < 0 || preset >= kBluePresetCount) return;
+
+    uint64_t mutGen = 0;
+    AcquireSRWLockExclusive(&g_progLock);
+    const bool changed = (g_prog.blueOrbPreset != preset);
+    g_prog.blueOrbPreset = preset; // Never shrinks blueHpLevel; only affects future tiers
+    if (changed) {
+        mutGen = ++g_prog.mutationGen;
+    }
+    const int32_t curBlueLv = g_prog.blueHpLevel;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    g_cfg.blueOrbPreset = preset;
+    if (changed) {
+        // The BlueOrbPreset is an installer-owned global setting (dmc5_yamato.ini),
+        // mirrored into the save-slot ini as well.
+        ScheduleProgressionSave(mutGen, true, false, 1, true, preset);
+        LogMsg("BlueOrbPreset switched -> %d (total=%d, kept BlueHpLevel=%d)",
+               preset, static_cast<int>(GetBluePresetTotalCost(preset)),
+               static_cast<int>(curBlueLv));
+    }
+}
+
+// Advances and persists the normal Volatile purple pity counter; returns true exactly
+// every kVolatilePurplePity-th call (3rd, 6th, 9th, ...). The counter stays in
+// [0, kVolatilePurplePity-1] and wraps back to 0 after a payout.
+bool ConsumeVolatilePurplePity() {
+    if (!HasActiveSaveSlot()) return false;
+
+    uint64_t mutGen = 0;
+    bool     reached = false;
+    AcquireSRWLockExclusive(&g_progLock);
+    if (!g_activeSaveBound.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_progLock);
+        return false;
+    }
+    g_prog.volatilePityCount += 1;
+    if (g_prog.volatilePityCount >= kVolatilePurplePity) {
+        g_prog.volatilePityCount = 0;
+        reached = true;
+    }
+    mutGen = ++g_prog.mutationGen;
+    ReleaseSRWLockExclusive(&g_progLock);
+
+    ScheduleProgressionSave(mutGen, false);
+    return reached;
+}
+
+void AddOrbs(int64_t red, int32_t purple, int32_t blue) {
+    if ((red == 0 && purple == 0 && blue == 0) || !HasActiveSaveSlot()) return;
 
     uint64_t mutGen = 0;
     AcquireSRWLockExclusive(&g_progLock);
@@ -1874,25 +2353,31 @@ void AddOrbs(int64_t red, int32_t purple) {
     }
     int64_t oldRed    = g_prog.redOrbs;
     int32_t oldPurple = g_prog.purpleOrbs;
+    int32_t oldBlue   = g_prog.blueOrbs;
 
     int64_t newRed    = std::max<int64_t>(0, oldRed + red);
     int64_t newPurp64 = std::max<int64_t>(0, static_cast<int64_t>(oldPurple) + static_cast<int64_t>(purple));
     if (newPurp64 > 2147483647LL) newPurp64 = 2147483647LL;
     int32_t newPurple = static_cast<int32_t>(newPurp64);
+    int64_t newBlue64 = std::max<int64_t>(0, static_cast<int64_t>(oldBlue) + static_cast<int64_t>(blue));
+    if (newBlue64 > 2147483647LL) newBlue64 = 2147483647LL;
+    int32_t newBlue = static_cast<int32_t>(newBlue64);
 
     int64_t actualRedDelta    = newRed - oldRed;
     int32_t actualPurpleDelta = newPurple - oldPurple;
+    int32_t actualBlueDelta   = newBlue - oldBlue;
     g_prog.redOrbs    = newRed;
     g_prog.purpleOrbs = newPurple;
+    g_prog.blueOrbs   = newBlue;
 
-    if (actualRedDelta != 0 || actualPurpleDelta != 0) {
+    if (actualRedDelta != 0 || actualPurpleDelta != 0 || actualBlueDelta != 0) {
         mutGen = ++g_prog.mutationGen;
-        bool isSpend = (actualRedDelta <= 0 && actualPurpleDelta <= 0);
-        RecordOrbDeltaLocked(actualRedDelta, actualPurpleDelta, isSpend, false);
+        bool isSpend = (actualRedDelta <= 0 && actualPurpleDelta <= 0 && actualBlueDelta <= 0);
+        RecordOrbDeltaLocked(actualRedDelta, actualPurpleDelta, isSpend, false, actualBlueDelta);
     }
     ReleaseSRWLockExclusive(&g_progLock);
 
-    if (actualRedDelta != 0 || actualPurpleDelta != 0) {
+    if (actualRedDelta != 0 || actualPurpleDelta != 0 || actualBlueDelta != 0) {
         // Coalesce combat kill orb saves off-thread (1000ms debounce / 3000ms max wait -> 0ms main-thread I/O!)
         ScheduleProgressionSave(mutGen, false);
     }
@@ -1947,11 +2432,14 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
 
     constexpr int64_t kMaxRedCap  = 999999999999LL;
     constexpr int64_t kMaxPurpCap = 2147483647LL;
+    constexpr int64_t kMaxBlueCap = 2147483647LL;
 
     int64_t actualRedDelta    = 0;
     int32_t actualPurpleDelta = 0;
+    int32_t actualBlueDelta   = 0;
     int64_t finalRed          = 0;
     int32_t finalPurple       = 0;
+    int32_t finalBlue         = 0;
     float   oldDtRunes        = g_state.dtCurrentRunes;
     float   newDtRunes        = oldDtRunes;
     int32_t dtCapSnapshot     = kMinDtRunes;
@@ -1972,6 +2460,7 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
 
     int64_t oldRed    = g_prog.redOrbs;
     int32_t oldPurple = g_prog.purpleOrbs;
+    int32_t oldBlue   = g_prog.blueOrbs;
 
     int64_t newRed = oldRed;
     if (cmd.applyRed) {
@@ -1996,14 +2485,35 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
     }
     int32_t newPurple = static_cast<int32_t>(newPurp64);
 
+    // Blue Orbs are opt-in (ApplyBlue, default 0) and never scaled by the enemy curve.
+    int64_t newBlue64 = oldBlue;
+    if (cmd.applyBlue) {
+        if (cmd.isSetAction) {
+            newBlue64 = std::max<int64_t>(0, std::min<int64_t>(kMaxBlueCap, cmd.blueVal));
+        } else {
+            if (cmd.blueVal > 0 && static_cast<int64_t>(oldBlue) > kMaxBlueCap - cmd.blueVal) {
+                newBlue64 = kMaxBlueCap;
+            } else if (cmd.blueVal < 0 && static_cast<int64_t>(oldBlue) + cmd.blueVal < 0) {
+                newBlue64 = 0;
+            } else {
+                newBlue64 = std::min<int64_t>(kMaxBlueCap,
+                                             std::max<int64_t>(0, static_cast<int64_t>(oldBlue) + cmd.blueVal));
+            }
+        }
+    }
+    int32_t newBlue = static_cast<int32_t>(newBlue64);
+
     actualRedDelta    = newRed - oldRed;
     actualPurpleDelta = newPurple - oldPurple;
+    actualBlueDelta   = newBlue - oldBlue;
     g_prog.redOrbs            = newRed;
     g_prog.purpleOrbs         = newPurple;
+    g_prog.blueOrbs           = newBlue;
     g_prog.lastExternalCmdSeq = cmd.seq;
     uint64_t mutGen           = ++g_prog.mutationGen;
     finalRed                  = newRed;
     finalPurple               = newPurple;
+    finalBlue                 = newBlue;
     dtCapSnapshot             = g_prog.dtMaxRunes;
 
     if (cmd.applyDt) {
@@ -2022,14 +2532,15 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
         }
     }
 
-    if (actualRedDelta != 0 || actualPurpleDelta != 0) {
-        bool isSpend = (actualRedDelta <= 0 && actualPurpleDelta <= 0);
+    if (actualRedDelta != 0 || actualPurpleDelta != 0 || actualBlueDelta != 0) {
+        bool isSpend = (actualRedDelta <= 0 && actualPurpleDelta <= 0 && actualBlueDelta <= 0);
         // When applied in gameplay -> lastFromUpgradeUi=false so top-right transient Orb HUD pops cleanly;
         // when applied while paused / in Upgrade UI -> lastFromUpgradeUi=true so header updates silently without unpause ghost!
-        RecordOrbDeltaLocked(actualRedDelta, actualPurpleDelta, isSpend, !inGameplayForHud);
+        RecordOrbDeltaLocked(actualRedDelta, actualPurpleDelta, isSpend, !inGameplayForHud, actualBlueDelta);
     } else {
         g_orbHud.currentRedOrbs    = newRed;
         g_orbHud.currentPurpleOrbs = newPurple;
+        g_orbHud.currentBlueOrbs   = newBlue;
     }
     ReleaseSRWLockExclusive(&g_progLock);
 
@@ -2039,16 +2550,18 @@ bool PollExternalOrbCommand(bool inGameplayForHud, bool forceImmediate,
         *outHadPurpleGain = (actualPurpleDelta > 0);
     }
     if (outHadAnyGain) {
-        *outHadAnyGain = (actualRedDelta > 0) || (actualPurpleDelta > 0);
+        *outHadAnyGain = (actualRedDelta > 0) || (actualPurpleDelta > 0) || (actualBlueDelta > 0);
     }
 
-    LogMsg("ExternalOrbCmd applied: Seq=%lld Action=%s Red=%lld(%+lld) Purple=%d(%+d) Dt=%d(%.2f->%.2f/%d) inGameplay=%d",
+    LogMsg("ExternalOrbCmd applied: Seq=%lld Action=%s Red=%lld(%+lld) Purple=%d(%+d) Blue=%d(%+d) Dt=%d(%.2f->%.2f/%d) inGameplay=%d",
            static_cast<long long>(cmd.seq),
            cmd.isSetAction ? "set" : "add",
            static_cast<long long>(finalRed),
            static_cast<long long>(actualRedDelta),
            static_cast<int>(finalPurple),
            static_cast<int>(actualPurpleDelta),
+           static_cast<int>(finalBlue),
+           static_cast<int>(actualBlueDelta),
            cmd.applyDt ? 1 : 0,
            oldDtRunes,
            newDtRunes,

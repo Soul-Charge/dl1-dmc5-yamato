@@ -1,3 +1,11 @@
+// SRWLOCK / GetTickCount64 / SleepConditionVariableSRW require Vista+ targets.
+// The build system already passes -D_WIN32_WINNT=0x0601; this guard keeps a
+// standalone `g++ -fsyntax-only` of this translation unit self-contained.
+// It must precede every include because audio_mixer.h pulls <windows.h> in.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+
 #include "yamato_combat.h"
 #include "audio_mixer.h"
 #include "chain_detour.h"
@@ -68,6 +76,8 @@ constexpr uintptr_t RVA_GAME_CRAFT_ITEM        = 0x0037BDC0; // CraftItem (7 arg
 constexpr uintptr_t RVA_GAME_HUD_ENEMY_HP      = 0x005D0740; // CHudEnemyHpItem::Update
 constexpr uintptr_t RVA_GAME_FPP_CAM_UPDATE    = 0x003431D0; // CameraFPPDI::Update (14B prologue, chainable)
 constexpr uintptr_t RVA_GAME_CALC_FALL_DMG     = 0x00BD7C00; // PlayerDI::CalcFallDmg (20B non-RIP prologue)
+constexpr uintptr_t RVA_GAME_PLAYER_MAX_HEALTH = 0x00BA7170; // PlayerDI::GetMaxHealth(this, int32_t) (16B non-RIP prologue)
+constexpr uintptr_t RVA_GAME_NGPLUS_FLAG       = 0x01C11F8F; // uint8_t NG+ active flag (fallback probe)
 
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP1 = 0x00BB5811;
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP2 = 0x00BB5961;
@@ -108,6 +118,7 @@ using FnRaytest             = bool        (__fastcall*)(void* gsObj, uint8_t fla
 using FnTakeDamage          = void        (__fastcall*)(void* ctrlObj, const void* dmgInfo);
 using FnSetVisible          = void        (__fastcall*)(void* uiObj, bool vis);
 using FnCalcFallDmg         = void        (__fastcall*)(void* player, float fallMetric);
+using FnGetMaxHealth        = float       (__fastcall*)(void* player, int32_t param);
 
 using FnSpatialSphere       = void        (__fastcall*)(void* spatialMgr, int mask, const float* sphere4, TtlPtrVec* out);
 using FnApplyShockwaveHit   = void        (__fastcall*)(void* wmc, void* target, void* desc, float dmgMul, const Vec3* origin);
@@ -255,6 +266,7 @@ ChainDetour64 g_detTakeDamage;
 ChainDetour64 g_detFppCamUpdate;
 ChainDetour64 g_detLoadSavedState;
 ChainDetour64 g_detCalcFallDmg;
+ChainDetour64 g_detGetMaxHealth;
 SRWLOCK       g_hookedSaveLock = SRWLOCK_INIT;
 char          g_hookedLoadSaveKey[128] = {};
 
@@ -752,6 +764,154 @@ bool IsEnemyDead(void* enemy) {
     if (!ReadValidEngineOrGameVfn(sub, 0x10, 0x40, fn)) return true;
     using FnDead = bool (__fastcall*)(void*);
     return reinterpret_cast<FnDead>(fn)(sub);
+}
+
+// =========================================================================
+// BalanceRevision=3 — Player Health Helpers, DT Auto-Heal, Enemy Level & NG+
+// =========================================================================
+// SAFETY POLICY: this translation unit is compiled with MinGW-w64 g++ (see
+// tools/native/build_plugin.ps1), which does NOT support the MSVC __try/__except
+// extension. Every access below is therefore guarded by IsReadablePtr() (which is
+// backed by the SEH-based IsBadReadPtr) plus ReadValidEngineOrGameVfn() vtable
+// validation — the exact same policy the rest of this file already uses.
+
+// Current player HP: preferred player->vcall[+0x638](player), fallback to the raw
+// player field at +0x125C. Returns false whenever the value cannot be trusted.
+bool ReadPlayerHealthSafe(void* player, float& outCurHp) {
+    outCurHp = 0.0f;
+    if (!IsValidPtr(player)) return false;
+
+    float hp   = 0.0f;
+    bool  read = false;
+
+    void* fn = nullptr;
+    if (ReadValidEngineOrGameVfn(player, 0x10, 0x638, fn)) {
+        using FnGetCurHp = float (__fastcall*)(void*);
+        hp   = reinterpret_cast<FnGetCurHp>(fn)(player);
+        read = true;
+    }
+    if (!read) {
+        const void* hpField = reinterpret_cast<const uint8_t*>(player) + 0x125C;
+        if (IsReadablePtr(hpField, sizeof(float))) {
+            hp   = *reinterpret_cast<const float*>(hpField);
+            read = true;
+        }
+    }
+    if (!read) return false;
+    if (!std::isfinite(hp) || hp < 0.0f || hp >= 1e7f) return false;
+    outCurHp = hp;
+    return true;
+}
+
+// Player MaxHP: player->vcall[+0x148](player, -1) routes through
+// PlayerDI::GetMaxHealth, therefore it already includes the Blue Orb +HP bonus.
+bool ReadPlayerMaxHealthSafe(void* player, float& outMaxHp) {
+    outMaxHp = 0.0f;
+    if (!IsValidPtr(player)) return false;
+    void* fn = nullptr;
+    if (!ReadValidEngineOrGameVfn(player, 0x10, 0x148, fn)) return false;
+    using FnGetMaxHp = float (__fastcall*)(void*, int32_t);
+    float maxHp = reinterpret_cast<FnGetMaxHp>(fn)(player, -1);
+    if (!std::isfinite(maxHp) || maxHp <= 1.0f || maxHp >= 1e7f) return false;
+    outMaxHp = maxHp;
+    return true;
+}
+
+// Absolute HP setter. The HealthModule is EMBEDDED at player + 0x8F8 (it is NOT a
+// secondary pointer!). Slot +0x28 takes (targetAbsHp, flag) and sets the ABSOLUTE
+// target HP (not a delta).
+bool SetPlayerHealthAbsSafe(void* player, float targetAbsHp) {
+    if (!IsValidPtr(player)) return false;
+    if (!std::isfinite(targetAbsHp) || targetAbsHp < 0.0f) return false;
+    void* healthMod = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(player) + 0x8F8);
+    void* fn = nullptr;
+    if (!ReadValidEngineOrGameVfn(healthMod, 0x28, 0x20, fn)) return false;
+    using FnSetHealthAbs = void (__fastcall*)(void* healthMod, float targetAbsHp, int32_t flag);
+    reinterpret_cast<FnSetHealthAbs>(fn)(healthMod, targetAbsHp, 0);
+    return true;
+}
+
+// DT -> HP steady auto-heal (BalanceRevision=3). Burns DT runes at a fixed rate and
+// restores a fraction of MaxHP per second. Never heals past the HP threshold and
+// never spends below the configured DT reserve floor.
+void TickDtAutoHeal(void* player, float dt, bool canHealNow) {
+    if (!g_cfg.dtAutoHealEnable || !canHealNow || !(dt > 0.0f)) return;
+    if (!IsValidPtr(player)) return;
+    if (!(g_state.dtCurrentRunes > g_cfg.dtAutoHealMinReserveDt + 1e-4f)) return;
+
+    float curHp = 0.0f, maxHp = 0.0f;
+    if (!ReadPlayerHealthSafe(player, curHp)) return;
+    if (!ReadPlayerMaxHealthSafe(player, maxHp)) return;
+    if (!(curHp > 0.01f)) return;
+
+    const float targetCapHp = maxHp * g_cfg.dtAutoHealHpThreshold;
+    if (!(curHp < targetCapHp - 0.05f)) return;
+
+    const float availDt = std::max(0.0f, g_state.dtCurrentRunes - g_cfg.dtAutoHealMinReserveDt);
+    if (!(availDt > 0.0f)) return;
+
+    const float hpPerDt = maxHp * g_cfg.dtAutoHealHpFracPerSec /
+                          std::max(1e-4f, g_cfg.dtAutoHealDtPerSec);
+    const float dtSpend = std::min(availDt,
+                                   std::min(g_cfg.dtAutoHealDtPerSec * dt,
+                                            (targetCapHp - curHp) / std::max(1e-4f, hpPerDt)));
+    if (!(dtSpend > 1e-6f)) return;
+
+    const float nextAbsHp = std::min(targetCapHp, curHp + dtSpend * hpPerDt);
+    if (!SetPlayerHealthAbsSafe(player, nextAbsHp)) return;
+    g_state.dtCurrentRunes = std::max(g_cfg.dtAutoHealMinReserveDt,
+                                      g_state.dtCurrentRunes - dtSpend);
+}
+
+// Enemy level read from the live CAI vtable slot +0x710 (int16 level; -1 = current).
+// MUST only ever be called on a LIVE enemy — never on a dead / destroyed object.
+int ReadLiveEnemyLevelSafe(void* liveEnemy) {
+    if (!IsValidPtr(liveEnemy)) return 0;
+    void* fn = nullptr;
+    if (!ReadValidEngineOrGameVfn(liveEnemy, 0x10, 0x710, fn)) return 0;
+    using FnGetEnemyLevel = int16_t (__fastcall*)(void*, int32_t);
+    int16_t lv = reinterpret_cast<FnGetEnemyLevel>(fn)(liveEnemy, -1);
+    if (lv < 0) return 0;
+    if (lv > 100) return 100;
+    return static_cast<int>(lv);
+}
+
+// New Game Plus detection (never crashes).
+// Primary : CGame* -> Session* -> int32 NG+ counter at +0x2C00 (> 0 => NG+ active)
+// Fallback: gamedll+0x01C11F8F byte flag (only when the primary chain breaks).
+bool IsNewGamePlusActiveSafe() {
+    if (!g_gameBase) return false;
+
+    void* gGame = nullptr;
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI),
+                      sizeof(void*))) {
+        gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    }
+    if (gGame && IsReadablePtr(reinterpret_cast<const uint8_t*>(gGame) + 0x540, sizeof(void*))) {
+        void* sess = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
+        if (sess && IsReadablePtr(reinterpret_cast<const uint8_t*>(sess) + 0x2C00, sizeof(int32_t))) {
+            return (*reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(sess) + 0x2C00) > 0);
+        }
+    }
+
+    const void* flagAddr = reinterpret_cast<const void*>(g_gameBase + RVA_GAME_NGPLUS_FLAG);
+    if (IsReadablePtr(flagAddr, 1)) {
+        return (*reinterpret_cast<const uint8_t*>(flagAddr) != 0);
+    }
+    return false;
+}
+
+// PlayerDI::GetMaxHealth hook (gamedll+0x00BA7170, 16B non-RIP prologue):
+// grants the Blue Orb max-HP bonus to the LOCAL player only.
+float __fastcall Hook_PlayerDI_GetMaxHealth(void* player, int32_t param) {
+    FnGetMaxHealth orig = g_detGetMaxHealth.Original<FnGetMaxHealth>();
+    if (!orig) return 0.0f;
+    const float baseMax = orig(player, param);
+    if (player != nullptr && player == GetLocalPlayer() &&
+        std::isfinite(baseMax) && baseMax > 1.0f) {
+        return baseMax + YamatoProgression::GetCurrentBlueBonusMaxHp();
+    }
+    return baseMax;
 }
 
 // Cache true static maxHP per enemy (populated from enemy->vcall[+0x148](-1) and Hook_HudEnemyHp_Update).
@@ -1624,6 +1784,8 @@ struct YamatoHitAttribRecord {
     YamatoProgression::EnemyOrbCategory category         = YamatoProgression::EnemyOrbCategory::BiterLow;
     int32_t                             baseRedOrbs      = 25;
     int32_t                             basePurpleOrbs   = 0;
+    int32_t                             baseBlueOrbs     = 0;
+    int                                 enemyLevel       = 0; // Live CAI level, cached at hit time (0..100)
     float                               cachedMaxHp      = 0.0f;
     int32_t                             hudType          = 0;
     uint32_t                            logicRva         = 0;
@@ -1788,6 +1950,14 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
     rec.category       = cat;
     rec.baseRedOrbs    = baseReward.baseRedOrbs;
     rec.basePurpleOrbs = baseReward.basePurpleOrbs;
+    rec.baseBlueOrbs   = baseReward.baseBlueOrbs;
+
+    // LIVE STATE ONLY: the CAI level vcall MUST NOT run on a dead / destroyed enemy,
+    // so it is guarded by an explicit alive check and executed exactly once per record.
+    rec.enemyLevel = 0;
+    if (IsValidPtr(enemy) && !IsEnemyDead(enemy)) {
+        rec.enemyLevel = ReadLiveEnemyLevelSafe(enemy);
+    }
     return rec;
 }
 
@@ -1912,22 +2082,36 @@ void TryAwardYamatoKill(uintptr_t enemyKey, double nowSec, const char* source, b
 
     EraseCachedEnemyMaxHp(enemyKey);
 
-    int32_t survLv     = std::max(1, std::min(25, g_state.survivorLevel));
-    int64_t redGain    = YamatoProgression::ComputeScaledRedOrbs(rec.baseRedOrbs, survLv);
-    int32_t purpleGain = rec.basePurpleOrbs; // Strictly NO Survivor multiplier on Purple Orbs!
-    if (redGain <= 0 && purpleGain <= 0) return;
+    // BalanceRevision=3: Red Orbs scale by the enemy-orb multiplier
+    // (enemy level / NG+ / over-tuned max-HP). Survivor Level no longer feeds the Red Orb chain.
+    const bool   isNgPlus = IsNewGamePlusActiveSafe();
+    const float  orbMul   = YamatoProgression::ComputeEnemyOrbMultiplier(
+        rec.enemyLevel, isNgPlus, rec.category, rec.cachedMaxHp);
+    const int64_t redGain = YamatoProgression::ComputeScaledRedOrbsV3(
+        rec.baseRedOrbs, rec.enemyLevel, isNgPlus, rec.category, rec.cachedMaxHp);
 
-    YamatoProgression::AddOrbs(redGain, purpleGain);
-    YamatoCombat::PlayOrbGainSfx(purpleGain > 0);
+    int32_t purpleGain = rec.basePurpleOrbs; // Strictly NO multiplier on Purple Orbs!
+    if (rec.category == YamatoProgression::EnemyOrbCategory::Volatile &&
+        YamatoProgression::ConsumeVolatilePurplePity()) {
+        purpleGain += 1;
+    }
+    const int32_t blueGain = rec.baseBlueOrbs; // Strictly NO multiplier on Blue Orbs!
 
-    LogMsg("OrbKill[%s]: cat=%d +%lld Red (base=%d x Lv.%d %.2fx) +%d Purple | EnemyKillProbe: ptr=%p hud=%d logic=0x%X preset='%s' mod='%s' loot='%s' skin='%s' mesh='%s' maxHP=%.0f",
+    if (redGain <= 0 && purpleGain <= 0 && blueGain <= 0) return;
+
+    YamatoProgression::AddOrbs(redGain, purpleGain, blueGain);
+    YamatoCombat::PlayOrbGainSfx(purpleGain > 0 || blueGain > 0);
+
+    LogMsg("OrbKill[%s]: cat=%d eLv=%d ng+=%d mul=%.2f +%lld Red (base=%d) +%d Purple +%d Blue | EnemyKillProbe: ptr=%p hud=%d logic=0x%X preset='%s' mod='%s' loot='%s' skin='%s' mesh='%s' maxHP=%.0f",
            source ? source : "?",
            static_cast<int>(rec.category),
+           static_cast<int>(rec.enemyLevel),
+           isNgPlus ? 1 : 0,
+           static_cast<double>(orbMul),
            static_cast<long long>(redGain),
            static_cast<int>(rec.baseRedOrbs),
-           static_cast<int>(survLv),
-           YamatoProgression::GetSurvivorOrbMultiplier(survLv),
            static_cast<int>(purpleGain),
+           static_cast<int>(blueGain),
            reinterpret_cast<void*>(enemyKey),
            static_cast<int>(rec.hudType),
            static_cast<unsigned>(rec.logicRva),
@@ -2087,9 +2271,9 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
 
     float mulToPass = 1.0f;
     if (fixedDamageMode) {
-        // Mirage Blade exact damage:
-        //   min clamp 1e-4f (Lv.1 Mirage 8 / Lv.12 Body 9000 = 0.000889)
-        //   max clamp 2000.0f (Lv.12 Blistering 3000 / (Lv.1 Body 35 / Legend 2.0x = 17.5) = 171.43!)
+        // Mirage Blade exact damage (BalanceRevision=3 tables):
+        //   min clamp 1e-4f  <=  Lv.1 Mirage 3 / Lv.12 Body 10000 = 0.0003   (unclamped, covered)
+        //   max clamp 2000.0f >= Lv.12 Blistering 6800 / (Lv.1 Body 30 / Legend 2.0x = 15) = 453.33 (unclamped, covered)
         float denom = isAtk17 ? std::max(1.0f, targetBody) : rawPanel;
         mulToPass   = std::max(1e-4f, std::min(2000.0f, std::max(1.0f, fixedDamageAmount) / denom));
     } else {
@@ -3698,9 +3882,11 @@ void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
             // Perfect JJC: 9 hits (45f = 750ms, +50.0ms first hit, +83.3ms step, >=2.5x Normal total dmg!)
             // Zero ragdoll across all 9 hits (micro-flinch 8.0 on hits 1..8, vanilla small impact 18.0 / 22.0 on hit 9)
             int nHits = std::max(1, g_cfg.jjcPerfectHitCount);
+            // BalanceRevision=3: the hidden 2.5x floor is relaxed to 2.0x so the configured
+            // JJC multipliers (jjc12DamageMul / jjc3FinisherDamageMul) are no longer clamped.
             float tot = isFinisher
-                ? std::max(g_cfg.jjc3FinisherDamageMul, g_cfg.jcBaseDamageMul * 2.5f)
-                : std::max(g_cfg.jjc12DamageMul, g_cfg.jcBaseDamageMul * 2.5f);
+                ? std::max(g_cfg.jjc3FinisherDamageMul, g_cfg.jcBaseDamageMul * 2.0f)
+                : std::max(g_cfg.jjc12DamageMul, g_cfg.jcBaseDamageMul * 2.0f);
             double t0 = nowSec + double(g_cfg.jjcPerfectPulseWaitMs * 0.001f);
             double stepSec = double(g_cfg.jjcPerfectPulseStepMs * 0.001f);
             float weightSum = 0.0f;
@@ -5021,9 +5207,11 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                                (!liveAfter || IsEnemyDead(liveAfter)) ? 1 : 0, g_cfg.heavyRainPinSec, animFroze ? 1 : 0);
                         // Rain blade continues straight into ground and sticks for 2.0s!
                     } else {
-                        // Single (1.0x M) / Blistering (4.0x M): fixed damage + stick visibly on chest until timeout or IsDead()!
+                        // Single (1.0x M) / Blistering (8.5x M): fixed damage + stick visibly on chest until timeout or IsDead()!
+                        // Blistering adds a heavy stagger knockback (48.0f) instead of the light 18.0f flinch.
+                        const float hitForce = (b.skillIdx == YamatoProgression::kSkillBlistering) ? 48.0f : 18.0f;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              false, 18.0f, 0.0f, b.prevPos, g_cfg.dtGainHitMirage);
+                                              false, hitForce, 0.0f, b.prevPos, g_cfg.dtGainHitMirage);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         bool deadNow = (!liveAfter || IsEnemyDead(liveAfter));
@@ -5707,6 +5895,16 @@ void TickCombatFrame() {
 
     if (hasPlayerPtr && !menuActive) {
         MaybePurgeLegacyYamatoCraftplans(player, nowSec);
+
+        // Wash-point overflow clamp: spending Blue Orbs raises MaxHP, so the current HP can
+        // end up ABOVE the new maximum. Pull it straight back down to MaxHP.
+        {
+            float curHp = 0.0f, maxHp = 0.0f;
+            if (ReadPlayerHealthSafe(player, curHp) && ReadPlayerMaxHealthSafe(player, maxHp) &&
+                curHp > maxHp + 0.5f) {
+                SetPlayerHealthAbsSafe(player, maxHp);
+            }
+        }
     }
     void* eqWpn  = GetEquippedWeapon(player);
     bool holding = IsYamatoDesc(eqWpn);
@@ -5820,6 +6018,10 @@ void TickCombatFrame() {
         if (*stam < 1.0f) *stam = 1.0f;
         uint8_t* aimFlag = reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(player) + 0xB22);
         if (*aimFlag != 0) *aimFlag = 0;
+
+        // BalanceRevision=3: DT -> HP steady auto-heal.
+        // Never heals during cutscenes / freeze frames and never while the JCE super-armor window is open.
+        TickDtAutoHeal(player, dt, !g_state.inCutsceneOrFreeze && !IsJcePlayerInvulnerable());
 
         // 1. Mandatory Move Expiration Cleanup (fixes D4 stale state residue!)
         if (g_ymt.move != YamatoMove::None && nowSec >= g_ymt.moveEndSec) {
@@ -7385,6 +7587,32 @@ bool Install() {
         20, sigCalcFallDmg, sizeof(sigCalcFallDmg), true);
     LogMsg("Hook PlayerDI::CalcFallDmg -> ok=%d chained=%d", fallDmgOk ? 1 : 0, g_detCalcFallDmg.IsChained() ? 1 : 0);
 
+    // Hook PlayerDI::GetMaxHealth (gamedll+0x00BA7170; 16B non-RIP prologue, stolenLen MUST be 16)
+    // -> grants the Blue Orb max-HP bonus to the LOCAL player only.
+    static const uint8_t sigGetMaxHealth[16] = {
+        0x48,0x89,0x5C,0x24,0x08, 0x57, 0x48,0x83,0xEC,0x20, 0x48,0x8B,0x01, 0x48,0x8B,0xF9
+    };
+    bool maxHpOk = false;
+    {
+        const uint8_t* target = reinterpret_cast<const uint8_t*>(g_gameBase + RVA_GAME_PLAYER_MAX_HEALTH);
+        if (!IsReadablePtr(target, sizeof(sigGetMaxHealth))) {
+            LogMsg("WARN: gamedll+0x00BA7170 (PlayerDI::GetMaxHealth) is not readable, max-HP hook skipped");
+        } else {
+            // Another mod may already own this target with an absolute jump -> chain onto it instead of skipping.
+            const bool alreadyDetoured = (target[0] == 0xFF && target[1] == 0x25);
+            if (!alreadyDetoured && std::memcmp(target, sigGetMaxHealth, sizeof(sigGetMaxHealth)) != 0) {
+                LogMsg("WARN: gamedll+0x00BA7170 (PlayerDI::GetMaxHealth) signature mismatch, max-HP hook skipped");
+            } else {
+                maxHpOk = g_detGetMaxHealth.Install(
+                    reinterpret_cast<void*>(g_gameBase + RVA_GAME_PLAYER_MAX_HEALTH),
+                    reinterpret_cast<void*>(&Hook_PlayerDI_GetMaxHealth),
+                    16, sigGetMaxHealth, sizeof(sigGetMaxHealth));
+                LogMsg("Hook PlayerDI::GetMaxHealth -> ok=%d chained=%d",
+                       maxHpOk ? 1 : 0, g_detGetMaxHealth.IsChained() ? 1 : 0);
+            }
+        }
+    }
+
     // Chainable VTable hooks on ItemDescWithContext (+0x150 Color, +0x988 DmgType, +0x9D8 Force, +0xA18 UpLift)
     g_ctxVtbl = reinterpret_cast<void**>(g_gameBase + RVA_GAME_CTX_VTABLE);
     if (IsValidPtr(g_ctxVtbl)) {
@@ -7577,6 +7805,7 @@ void Uninstall() {
     }
 
     g_detLoadSavedState.Uninstall();
+    g_detGetMaxHealth.Uninstall();
     g_detCalcFallDmg.Uninstall();
     g_detFppCamUpdate.Uninstall();
     g_detTakeDamage.Uninstall();
