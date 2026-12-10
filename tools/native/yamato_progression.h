@@ -111,11 +111,11 @@ inline constexpr int32_t kDtPresetTotalCost[kDtPresetCount] = { 18, 26, 45 };
 
 // Blue Orb max-HP expansion: index is the tier being purchased (0 -> 1 .. 9 -> 10).
 inline constexpr int32_t kBlueExpandCost[kBluePresetCount][kMaxBlueHpLevel] = {
-    { 1, 1, 1, 1, 2, 2, 3,  4,  5,  5 },
-    { 1, 1, 2, 2, 3, 4, 5,  6,  8, 10 },
-    { 1, 2, 3, 4, 5, 7, 9, 12, 15, 18 }
+    { 1, 2, 3,  5,  8, 11, 15, 20, 25,  30 }, // Preset 0: 稳健档 (合计 120)
+    { 1, 2, 4,  8, 12, 18, 25, 32, 42,  56 }, // Preset 1: 耐玩档 (合计 200，默认)
+    { 1, 3, 6, 10, 16, 24, 35, 50, 75, 100 }  // Preset 2: 硬核档 (合计 320)
 };
-inline constexpr int32_t kBluePresetTotalCost[kBluePresetCount] = { 25, 42, 76 };
+inline constexpr int32_t kBluePresetTotalCost[kBluePresetCount] = { 120, 200, 320 };
 
 // Enemy orb drop classification matching Section 3.3 & 3.4 of the spec
 enum class EnemyOrbCategory : int32_t {

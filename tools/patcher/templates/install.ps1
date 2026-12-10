@@ -274,14 +274,14 @@ if ($PurpleOrbPreset -lt 0) {
 
 # 2c. Choose Blue Orb requirement preset for max-HP expansion (Lv.0->10)
 $bluePresetNamesCn = @{
-    0 = "稳健档 (满10级共 25 颗)"
-    1 = "耐玩档 (满10级共 42 颗 · 默认)"
-    2 = "硬核档 (满10级共 76 颗)"
+    0 = "稳健档 (满10级共 120 颗)"
+    1 = "耐玩档 (满10级共 200 颗 · 默认)"
+    2 = "硬核档 (满10级共 320 颗)"
 }
 $bluePresetNamesEn = @{
-    0 = "Steady (25 Blue Orbs total)"
-    1 = "Standard (42 Blue Orbs total, default)"
-    2 = "Hardcore (76 Blue Orbs total)"
+    0 = "Steady (120 Blue Orbs total)"
+    1 = "Standard (200 Blue Orbs total, default)"
+    2 = "Hardcore (320 Blue Orbs total)"
 }
 
 if ($BlueOrbPreset -lt 0) {
@@ -290,9 +290,9 @@ if ($BlueOrbPreset -lt 0) {
     } else {
         if ($isEn) {
             Write-Host "Select Blue Orb requirement preset for max-HP expansion (Lv.0->10):" -ForegroundColor Cyan
-            Write-Host "  [0] Steady   ( 25 Blue Orbs total : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
-            Write-Host "  [1] Standard ( 42 Blue Orbs total : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [Default, press Enter]"
-            Write-Host "  [2] Hardcore ( 76 Blue Orbs total : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+            Write-Host "  [0] Steady   (120 Blue Orbs total : 1 / 2 / 3 / 5 / 8 / 11 / 15 / 20 / 25 / 30)"
+            Write-Host "  [1] Standard (200 Blue Orbs total : 1 / 2 / 4 / 8 / 12 / 18 / 25 / 32 / 42 / 56)  [Default, press Enter]"
+            Write-Host "  [2] Hardcore (320 Blue Orbs total : 1 / 3 / 6 / 10 / 16 / 24 / 35 / 50 / 75 / 100)"
             Write-Host "  (Note: Can be changed later via Configure_Mod.bat; never shrinks unlocked max-HP levels.)" -ForegroundColor Gray
             while ($true) {
                 $bAns = (Read-Host "Select preset [0/1/2, default 1]").Trim()
@@ -302,9 +302,9 @@ if ($BlueOrbPreset -lt 0) {
             }
         } else {
             Write-Host "请选择最大生命扩容 (Lv.0→10) 蓝魔魂石需求档位:" -ForegroundColor Cyan
-            Write-Host "  [0] 稳健档  (满10级共 25 颗 : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
-            Write-Host "  [1] 耐玩档  (满10级共 42 颗 : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [默认，直接按 Enter]"
-            Write-Host "  [2] 硬核档  (满10级共 76 颗 : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+            Write-Host "  [0] 稳健档  (满10级共 120 颗 : 1 / 2 / 3 / 5 / 8 / 11 / 15 / 20 / 25 / 30)"
+            Write-Host "  [1] 耐玩档  (满10级共 200 颗 : 1 / 2 / 4 / 8 / 12 / 18 / 25 / 32 / 42 / 56)  [默认，直接按 Enter]"
+            Write-Host "  [2] 硬核档  (满10级共 320 颗 : 1 / 3 / 6 / 10 / 16 / 24 / 35 / 50 / 75 / 100)"
             Write-Host "  (说明: 安装后也可运行 Configure_Mod.bat 修改，调整绝不回退已扩容等级。)" -ForegroundColor Gray
             while ($true) {
                 $bAns = (Read-Host "请输入档位序号 [0/1/2，直接回车默认 1]").Trim()

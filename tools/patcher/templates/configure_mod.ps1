@@ -106,9 +106,9 @@ function Format-PurplePreset([string]$val) {
 
 function Format-BluePreset([string]$val) {
     switch ($val) {
-        "0" { return (Msg "0 - 稳健档 (满10级共 25 颗)" "0 - Steady (25 Blue Orbs)") }
-        "2" { return (Msg "2 - 硬核档 (满10级共 76 颗)" "2 - Hardcore (76 Blue Orbs)") }
-        default { return (Msg "1 - 耐玩档 (满10级共 42 颗 · 默认)" "1 - Standard (42 Blue Orbs, default)") }
+        "0" { return (Msg "0 - 稳健档 (满10级共 120 颗)" "0 - Steady (120 Blue Orbs)") }
+        "2" { return (Msg "2 - 硬核档 (满10级共 320 颗)" "2 - Hardcore (320 Blue Orbs)") }
+        default { return (Msg "1 - 耐玩档 (满10级共 200 颗 · 默认)" "1 - Standard (200 Blue Orbs, default)") }
     }
 }
 
@@ -224,14 +224,14 @@ while ($true) {
         "7" {
             Write-Host ""
             if ($isEn) {
-                Write-Host "  [0] Steady   ( 25 Blue Orbs total : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 / 5 /  5)"
-                Write-Host "  [1] Standard ( 42 Blue Orbs total : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 / 8 / 10)  [Default]"
-                Write-Host "  [2] Hardcore ( 76 Blue Orbs total : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+                Write-Host "  [0] Steady   (120 Blue Orbs total : 1 / 2 / 3 / 5 / 8 / 11 / 15 / 20 / 25 / 30)"
+                Write-Host "  [1] Standard (200 Blue Orbs total : 1 / 2 / 4 / 8 / 12 / 18 / 25 / 32 / 42 / 56)  [Default]"
+                Write-Host "  [2] Hardcore (320 Blue Orbs total : 1 / 3 / 6 / 10 / 16 / 24 / 35 / 50 / 75 / 100)"
                 $nb = (Read-Host "Select Blue Orb preset [0/1/2, Enter to keep current]").Trim()
             } else {
-                Write-Host "  [0] 稳健档  (满10级共 25 颗 : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
-                Write-Host "  [1] 耐玩档  (满10级共 42 颗 : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [默认]"
-                Write-Host "  [2] 硬核档  (满10级共 76 颗 : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+                Write-Host "  [0] 稳健档  (满10级共 120 颗 : 1 / 2 / 3 / 5 / 8 / 11 / 15 / 20 / 25 / 30)"
+                Write-Host "  [1] 耐玩档  (满10级共 200 颗 : 1 / 2 / 4 / 8 / 12 / 18 / 25 / 32 / 42 / 56)  [默认]"
+                Write-Host "  [2] 硬核档  (满10级共 320 颗 : 1 / 3 / 6 / 10 / 16 / 24 / 35 / 50 / 75 / 100)"
                 $nb = (Read-Host "请输入蓝魔魂石档位序号 [0/1/2，回车保持当前]").Trim()
             }
             if ($nb -match '^[012]$') { Set-IniVal $iniPath "Progression" "BlueOrbPreset" $nb }

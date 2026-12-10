@@ -17,7 +17,7 @@
    - 自动识别 Steam 游戏目录，按回车确认；
    - 选择游戏内词条语言（`1` 简体中文 / `2` English）；
    - 选择紫魔魂石 DT 扩容需求档位（`0` 稳健 18 颗 / `1` 耐玩 26 颗默认 / `2` 硬核 45 颗，写入 `dmc5_yamato.ini [Progression] PurpleOrbPreset`）；
-   - 选择蓝魔魂石最大生命扩容需求档位（`0` 稳健 25 颗 / `1` 耐玩 42 颗默认 / `2` 硬核 76 颗，写入 `dmc5_yamato.ini [Progression] BlueOrbPreset`）；
+   - 选择蓝魔魂石最大生命扩容需求档位（`0` 稳健 120 颗 / `1` 耐玩 200 颗默认 / `2` 硬核 320 颗，写入 `dmc5_yamato.ini [Progression] BlueOrbPreset`）；
    - 等待数秒完成 8 个容器包的增量注入、音频、VFX/幻影剑 GPU 资产包部署及 DLMM 动态合并。
 
 ## 3. 游戏内获取方式、独立成长与旧档兼容 (`v0.3.0`)
@@ -37,7 +37,7 @@
 
 双击 `Configure_Mod.bat` 或编辑游戏根目录 `dmc5_yamato.ini` 可随时调整（旧版 INI 首次启动会自动平滑迁移未修改的旧默认倍率至 `BalanceRevision=3`，同时保留玩家手动改项）：
 - `[Progression] PurpleOrbPreset`：紫魔魂石 DT 扩容档位（`0` 稳健 18 / `1` 耐玩 26 默认 / `2` 硬核 45，游戏内只读，永不回退已扩容格数）
-- `[Progression] BlueOrbPreset`：蓝魔魂石最大生命扩容档位（`0` 稳健 25 / `1` 耐玩 42 默认 / `2` 硬核 76，仅影响尚未解锁的生命上限阶梯，永不回退已扩容等级）
+- `[Progression] BlueOrbPreset`：蓝魔魂石最大生命扩容档位（`0` 稳健 120 / `1` 耐玩 200 默认 / `2` 硬核 320，仅影响尚未解锁的生命上限阶梯，永不回退已扩容等级）
 - `[UI] ReticleBlueTheme`：`0` = DMC5 原版冰青锁定环（默认），`1` = 维吉尔深蓝锁定环
 - `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul / RapidSlashDashDist / RapidSlashCooldownSec`：居合拔刀一闪与疾走居合倍率（默认 `0.85` / `1.50`）、疾走冲刺目标距离（默认 `15.0m`，全地形贴附）与疾走冷却（默认 `1.80s`）
 - `[JudgementCut] ChargeThresholdMs / NormalDamageMul / Jjc12DamageMul / Jjc3FinisherDamageMul`：次元斩蓄力门槛与各段倍率（默认 `500.0ms` / `1.50` / `3.00` / `3.60`，三连完美总伤 `9.60×`）
