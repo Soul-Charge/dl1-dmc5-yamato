@@ -435,6 +435,12 @@ inline bool IsLiveGameControlActor(const void* actor) {
 
 void* GetSpatialMgr();
 void* ResolveLiveRegisteredHumanAi(uintptr_t actorId, uintptr_t expectedHealthMod = 0);
+// JCE-specific safe re-resolution helpers (defined below, right after
+// ResolveLiveRegisteredHumanAi). They re-acquire a captured zombie that the engine keeps
+// out of AIManager's registered-AI vectors (28-AI active pool overflow) WITHOUT ever
+// dereferencing an unverified pointer.
+void* ResolveJceCapturedEnemyIdentity(uintptr_t actorId, uintptr_t expectedHealthMod);
+void* ResolveJceCapturedEnemyFallback(uintptr_t actorId, uintptr_t expectedHealthMod);
 
 inline Vec3 VAdd(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vec3 VSub(const Vec3& a, const Vec3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -1541,6 +1547,56 @@ void* ResolveLiveRegisteredHumanAi(uintptr_t actorId, uintptr_t expectedHealthMo
     return e;
 }
 
+// =========================================================================
+// JCE safe re-resolution helpers (zero-UAF by construction)
+// =========================================================================
+// AIManager only keeps a limited number of HumanAI actors "registered" (the 28-AI active
+// pool). When the bridge horde is bigger than that pool the engine temporarily UNREGISTERS
+// the surplus actors: the CAI object itself is NOT destroyed, it is only removed from
+// AIManager's registered-AI vectors (+0x178 master / +0x1A8 / +0x190 active). A zombie that
+// was already captured by the JCE can therefore be alive, frozen and perfectly hittable while
+// ResolveLiveRegisteredHumanAi() refuses to hand the pointer out — which used to make the
+// Phase 5 settlement silently skip it (captured=38 but only targets=32 were hit).
+//
+// The helpers below re-acquire such an actor WITHOUT ever dereferencing an unverified pointer:
+//   * every field access is guarded by IsReadablePtr() (SEH-backed IsBadReadPtr),
+//   * IsLiveGameControlActor() proves the three vtable pointers still live inside the
+//     engine/game image (a recycled heap chunk cannot keep them),
+//   * the HealthModule self back-pointer (actor+0xCE8 -> hm, hm+0x40 -> actor) proves that
+//     the actor and its HealthModule still belong together, and that the object was not
+//     recycled for something else in the meantime.
+// Only when ALL of those hold is the actor touched.
+
+// Identity-only proof that `actorId` still refers to the very same HumanAI object that was
+// captured (no aliveness requirement — used to detect "dead but still identifiable" actors).
+void* ResolveJceCapturedEnemyIdentity(uintptr_t actorId, uintptr_t expectedHealthMod) {
+    if (actorId < 0x10000ULL || actorId >= 0x00007FFFFFFFFFFFULL) return nullptr;
+    if (expectedHealthMod == 0) return nullptr;
+
+    void* e = reinterpret_cast<void*>(actorId);
+    // 0x15E0 covers +0xBF9 (alive flag), +0xCE8 (HealthModule*) and +0x15DD (m_IsVIP).
+    if (!IsReadablePtr(e, 0x15E0)) return nullptr;
+    if (!IsLiveGameControlActor(e)) return nullptr;
+    if (*reinterpret_cast<const uint8_t*>(actorId + 0xBF9) == 0) return nullptr;
+
+    const uintptr_t hm = *reinterpret_cast<const uintptr_t*>(actorId + 0xCE8);
+    if (!IsReadablePtr(reinterpret_cast<const void*>(hm), 0x80)) return nullptr;
+    if (*reinterpret_cast<const uintptr_t*>(hm + 0x40) != actorId) return nullptr;
+    if (hm != expectedHealthMod) return nullptr;
+    return e;
+}
+
+// Identity + alive + positive HP: the gate used right before a JCE damage settlement.
+void* ResolveJceCapturedEnemyFallback(uintptr_t actorId, uintptr_t expectedHealthMod) {
+    void* e = ResolveJceCapturedEnemyIdentity(actorId, expectedHealthMod);
+    if (!e) return nullptr;
+    if (IsEnemyDead(e)) return nullptr;
+    float hp = 0.0f, maxHp = 0.0f;
+    if (!ReadEnemyHealth(e, hp, maxHp)) return nullptr;
+    if (hp <= 0.0f) return nullptr;
+    return e;
+}
+
 void FreeTtlVec(TtlPtrVec& v) {
     if (!v.data || !g_gameBase) return;
     auto fnFree = *reinterpret_cast<void(__cdecl**)(void*)>(g_gameBase + RVA_GAME_IAT_FREE);
@@ -2258,18 +2314,38 @@ float GetCurrentYamatoPanelDamage(void* weaponDesc) {
     return YamatoProgression::GetCurrentBodyDamage();
 }
 
-void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultiplier,
+// Applies one Yamato cut to `enemy`.
+// Returns TRUE only when the damage pass was actually executed against the target (so the
+// JCE Phase 5 settlement can count real hits instead of attempts).
+// `expectedHealthMod` + `allowUnregisteredFallback` let the JCE settlement reach a captured
+// zombie that the engine currently keeps out of AIManager's registered-AI vectors: instead of
+// the plain registry lookup the actor is re-acquired through the SEH-guarded identity check
+// (ResolveJceCapturedEnemyFallback). Every internal resolve step repeats the full validation,
+// so the pointer can never become a stale/UAF reference.
+bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultiplier,
                            bool fixedDamageMode, float fixedDamageAmount,
                            bool triggerRagdoll, float ragdollForce, float ragdollUpLift,
-                           const Vec3& impulseOrigin, float dtRewardRunes) {
-    if (!g_fnApplyShockwave || !IsValidPtr(wmc) || !IsValidPtr(player) || !IsValidPtr(enemy)) return;
+                           const Vec3& impulseOrigin, float dtRewardRunes,
+                           uintptr_t expectedHealthMod = 0, bool allowUnregisteredFallback = false) {
+    if (!g_fnApplyShockwave || !IsValidPtr(wmc) || !IsValidPtr(player) || !IsValidPtr(enemy)) return false;
+
+    // Single re-resolution policy for every internal resolve step (registry first; the safe
+    // back-pointer fallback is only used when the caller explicitly opted in).
+    auto resolveLive = [&](uintptr_t id, uintptr_t hm) -> void* {
+        void* p = ResolveLiveRegisteredHumanAi(id, hm);
+        if (!p && allowUnregisteredFallback && hm != 0) {
+            p = ResolveJceCapturedEnemyFallback(id, hm);
+        }
+        return p;
+    };
+
     const uintptr_t enemyId = reinterpret_cast<uintptr_t>(enemy);
-    enemy = ResolveLiveRegisteredHumanAi(enemyId);
-    if (!enemy || enemy == player || IsEnemyDead(enemy)) return;
+    enemy = resolveLive(enemyId, expectedHealthMod);
+    if (!enemy || enemy == player || IsEnemyDead(enemy)) return false;
     const uintptr_t enemyHm = SafeReadHealthModPtr(enemy);
 
     void* weaponDesc = GetEquippedWeapon(player);
-    if (!IsValidPtr(weaponDesc)) return;
+    if (!IsValidPtr(weaponDesc)) return false;
 
     double nowSec = GetNowSec();
     float hpBefore = 0.0f, maxHp = 0.0f;
@@ -2303,6 +2379,7 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
         mulToPass   = std::max(1e-4f, std::min(2000.0f, mulToPass));
     }
 
+    bool applied = false;
     {
         ScopedYamatoCutFlag cutGuard;
         if (triggerRagdoll) {
@@ -2316,7 +2393,7 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
             }
 
             // Re-validate against AIManager in case Pass 1 synchronously destroyed the enemy!
-            enemy = ResolveLiveRegisteredHumanAi(enemyId, enemyHm);
+            enemy = resolveLive(enemyId, enemyHm);
             if (enemy) {
                 // Pass 2: DamageType_Cut (1) with real damage & dismemberment (0 extra force if already ragdolled)
                 bool inRag = IsTargetRagdollActive(enemy);
@@ -2324,6 +2401,7 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                 g_hitCtx.forceVal  = inRag ? 0.0f : ragdollForce;
                 g_hitCtx.upLiftVal = 0.0f;
                 g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+                applied = true;
             }
         } else {
             // Pure stagger / pin cut without blasting enemy out of JJC sphere!
@@ -2331,13 +2409,14 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
             g_hitCtx.forceVal  = ragdollForce; // 0.0f keeps enemy right inside sphere!
             g_hitCtx.upLiftVal = 0.0f;
             g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            applied = true;
         }
         g_hitCtx.pass = 0;
     }
 
     // Immediate sync kill fallback (idempotent if Hook_TakeDamage already awarded; zero dangling deref if destroyed)
     if (!wasDeadBefore) {
-        void* liveAfter = ResolveLiveRegisteredHumanAi(enemyId, enemyHm);
+        void* liveAfter = resolveLive(enemyId, enemyHm);
         float hpAfter = 1.0f, maxHpAfter = maxHp;
         bool deadNow = (liveAfter == nullptr) || IsEnemyDead(liveAfter) ||
                        (ReadEnemyHealth(liveAfter, hpAfter, maxHpAfter) && hpAfter <= 0.01f);
@@ -2347,6 +2426,7 @@ void ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
     }
 
     AddDevilTrigger(dtRewardRunes, false);
+    return applied;
 }
 
 // =========================================================================
@@ -2362,11 +2442,13 @@ struct PinnedEnemyState {
     bool      pullActive   = false;
     Vec3      pullTarget   = {};
     double    pullUntilSec = 0.0;
+    bool      jceOwned      = false; // JCE pins survive the AIManager eviction gap
 };
 
 std::unordered_map<uintptr_t, PinnedEnemyState> g_pinnedEnemies;
 
-void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, const Vec3& pullDest) {
+void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, const Vec3& pullDest,
+                    bool jceOwned = false) {
     uintptr_t key = reinterpret_cast<uintptr_t>(enemy);
     enemy = ResolveLiveRegisteredHumanAi(key);
     if (!enemy || IsEnemyDead(enemy)) return;
@@ -2375,6 +2457,7 @@ void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, co
     auto& st = g_pinnedEnemies[key];
     st.enemy     = enemy;
     st.healthMod = hm;
+    st.jceOwned  = st.jceOwned || jceOwned;
     if (pinDuration > 0.0f) {
         st.pinUntilSec = std::max(st.pinUntilSec, nowSec + double(pinDuration));
         if (!pull && !st.hasPinnedPos) {
@@ -2408,6 +2491,17 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
         PinnedEnemyState& st = it->second;
         void* liveEnemy = ResolveLiveRegisteredHumanAi(it->first, st.healthMod);
         if (!liveEnemy) {
+            // AIManager evicted the actor from its registered-AI vectors (28-AI active pool
+            // overflow). The actor object itself is NOT destroyed — it is only unregistered —
+            // so a JCE owned pin MUST survive this gap: dropping the entry here would let the
+            // zombie walk away in the middle of the cinematic and would expire the pin long
+            // before the Phase 5 settlement. Keep the entry but NEVER dereference the pointer.
+            const bool expired = (nowSec >= st.pinUntilSec) && (nowSec >= st.pullUntilSec);
+            if (st.jceOwned && !expired) {
+                st.enemy = nullptr; // stale pointer must never be used again
+                ++it;
+                continue;
+            }
             // Evicted/destroyed by AIManager: drop entry immediately WITHOUT dereferencing freed heap pointer!
             if (st.animFrozen) {
                 LogMsg("Pin RELEASED: e=%p reason=unregistered_evicted (no_deref)",
@@ -2484,6 +2578,26 @@ constexpr int    kTagJceVoice             = 802;
 constexpr int    kTagJceStorm             = 803;
 constexpr size_t kJceShatterBatchPerFrame = 6; // Micro-batch live ragdoll+cut wave (~50ms for 21+ enemies)
 
+// --- JCE timeline / pin budget -------------------------------------------------
+// Phase 2 (0.50s) -> Phase 3 (1.23s) -> Phase 4 (1.53s) -> Phase 5 (0.75s) -> Phase 6 (0.40s)
+// The whole cinematic therefore lasts ~4.01s from the Phase 2 capture until the Phase 5
+// settlement is over. Every capture pass installs a pin that is long enough to still hold the
+// zombie when Phase 5 fires (ApplyPinOrPull keeps the LONGEST pin via std::max, so a later
+// shorter pass can never shorten an already installed one).
+constexpr float kJcePinDurPhase2 = 5.0f;   // BurstVoid initial capture
+constexpr float kJcePinDurPhase3 = 4.0f;   // SlashStorm tick re-capture
+constexpr float kJcePinDurPhase4 = 3.6f;   // FreezeSheath throttled re-capture
+constexpr float kJcePinDurPhase5 = 2.4f;   // ShatterFin final re-capture
+
+// --- JCE capture gap fix -------------------------------------------------------
+constexpr double kJcePhase4RecaptureIntervalSec = 0.10; // throttled re-capture during Phase 4
+constexpr double kJceP5RecaptureWindowSec       = 0.35; // last 0.35s of Phase 5
+constexpr double kJceP5RecaptureIntervalSec     = 0.15; // throttle inside that window
+constexpr double kJceShatterGraceSec            = 0.35; // extra settle time before giving up
+
+// Deferred cleanup window for actors that could not be resolved at the end of the JCE.
+constexpr double kJcePendingRestoreSec = 6.0;
+
 struct JceCapturedEntry {
     uintptr_t actorId   = 0;
     uintptr_t healthMod = 0;
@@ -2515,6 +2629,10 @@ struct JceController {
     size_t   shatterCursor     = 0;
     int      shatterTargetsHit = 0;
     int      shatterBatchesRun = 0;
+    int      shatterDeadPre    = 0;   // entries confirmed dead before the settlement
+    int      shatterMissed     = 0;   // entries that could never be resolved / settled
+    double   lastPhase4RecaptureSec = 0.0;
+    double   lastPhase5RecaptureSec = 0.0;
     bool     prevHoldKeyDown   = false;
     float    pressHoldSec      = 0.0f;  // Anti-tap hold accumulator before entering ChargeDomain
     bool     requireRelease    = false; // Must release Z once after cancel/completion before next trigger
@@ -2618,36 +2736,105 @@ static void JceEnforcePlayerMoveLock(void* player) {
     }
 }
 
-static void JceReleaseCapturedEntryVip(JceCapturedEntry& ent, bool forceClearIfDead) {
-    if (!ent.vipLocked) return;
-    ent.vipLocked = false;
+// Deferred cleanup for captured actors that could not be resolved at the very end of the JCE
+// (AIManager eviction gap). The restore (m_IsVIP + anim freeze) is retried for a few seconds;
+// if the actor never becomes resolvable again it was destroyed in the meantime and the entry
+// is dropped without ever touching the pointer.
+struct JcePendingRestore {
+    uintptr_t actorId      = 0;
+    uintptr_t healthMod    = 0;
+    uint8_t   origVip      = 0;
+    bool      needUnfreeze = false;
+    double    deadline     = 0.0;
+};
+static std::vector<JcePendingRestore> g_jcePendingRestores;
+
+static void JceQueuePendingRestore(uintptr_t actorId, uintptr_t healthMod, uint8_t origVip,
+                                   bool needUnfreeze) {
+    const double nowSec = GetNowSec();
+    for (JcePendingRestore& p : g_jcePendingRestores) {
+        if (p.actorId == actorId && p.healthMod == healthMod) {
+            p.origVip      = origVip;
+            p.needUnfreeze = p.needUnfreeze || needUnfreeze;
+            p.deadline     = nowSec + kJcePendingRestoreSec;
+            return;
+        }
+    }
+    if (g_jcePendingRestores.size() >= 128) return;
+    g_jcePendingRestores.push_back({actorId, healthMod, origVip, needUnfreeze,
+                                     nowSec + kJcePendingRestoreSec});
+}
+
+static void JceFlushPendingRestores(double nowSec) {
+    if (g_jcePendingRestores.empty()) return;
+    for (auto it = g_jcePendingRestores.begin(); it != g_jcePendingRestores.end();) {
+        void* e = ResolveLiveRegisteredHumanAi(it->actorId, it->healthMod);
+        if (!e) e = ResolveJceCapturedEnemyIdentity(it->actorId, it->healthMod);
+        if (e && IsReadablePtr(e, 0x15E0)) {
+            if (it->needUnfreeze && g_fnSetDontApplyAnim) {
+                g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
+            }
+            *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(e) + 0x15DD) = it->origVip;
+            it = g_jcePendingRestores.erase(it);
+            continue;
+        }
+        if (nowSec >= it->deadline) {
+            LogMsg("JCE restore dropped: e=%p (unresolvable for %.1fs)",
+                   reinterpret_cast<void*>(it->actorId), kJcePendingRestoreSec);
+            it = g_jcePendingRestores.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
+
+// Restores the native m_IsVIP (+0x15DD) of a captured actor.
+// Returns false when the actor could not be resolved (the caller then queues a deferred
+// restore instead of silently leaving a stale VIP lock behind).
+static bool JceReleaseCapturedEntryVip(JceCapturedEntry& ent, bool forceClearIfDead) {
+    if (!ent.vipLocked) return true;
     void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
-    if (!e || !IsReadablePtr(e, 0x15E0)) return;
+    if (!e) e = ResolveJceCapturedEnemyIdentity(ent.actorId, ent.healthMod);
+    if (!e || !IsReadablePtr(e, 0x15E0)) return false;
     uint8_t restoreVal = ent.origVip;
     if (forceClearIfDead && IsEnemyDead(e)) {
         restoreVal = 0;
     }
     *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(e) + 0x15DD) = restoreVal;
+    ent.vipLocked = false;
+    return true;
 }
 
-static void JceUnfreezeEnemyById(uintptr_t actorId, uintptr_t expectedHm = 0) {
+// Removes the JCE anim-freeze from an actor. Returns false when the actor could not be
+// resolved (the caller then queues a deferred restore).
+static bool JceUnfreezeEnemyById(uintptr_t actorId, uintptr_t expectedHm = 0) {
     void* liveEnemy = ResolveLiveRegisteredHumanAi(actorId, expectedHm);
+    if (!liveEnemy && expectedHm != 0) {
+        // Safe identity fallback: the actor may be temporarily evicted from AIManager.
+        liveEnemy = ResolveJceCapturedEnemyIdentity(actorId, expectedHm);
+    }
     auto it = g_pinnedEnemies.find(actorId);
     if (it != g_pinnedEnemies.end()) {
         if (it->second.animFrozen && liveEnemy && g_fnSetDontApplyAnim) {
             g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, false);
         }
         g_pinnedEnemies.erase(it);
-    } else if (liveEnemy && g_fnSetDontApplyAnim) {
+        return liveEnemy != nullptr;
+    }
+    if (liveEnemy && g_fnSetDontApplyAnim) {
         g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, false);
     }
+    return liveEnemy != nullptr;
 }
 
 static void JceClearCapturedEnemies(bool restoreLiveActors) {
     if (restoreLiveActors) {
         for (JceCapturedEntry& ent : g_jce.capturedEnemies) {
-            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
-            JceReleaseCapturedEntryVip(ent, true);
+            const bool unfrozen = JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+            const bool vipOk    = JceReleaseCapturedEntryVip(ent, true);
+            if (!unfrozen || !vipOk) {
+                JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, !unfrozen);
+            }
         }
     }
     g_jce.capturedEnemies.clear();
@@ -2679,11 +2866,16 @@ void ResetJceStateForLevelChange(bool restoreLiveActors = false) {
     g_jce.shatterCursor     = 0;
     g_jce.shatterTargetsHit = 0;
     g_jce.shatterBatchesRun = 0;
+    g_jce.shatterDeadPre    = 0;
+    g_jce.shatterMissed     = 0;
+    g_jce.lastPhase4RecaptureSec = 0.0;
+    g_jce.lastPhase5RecaptureSec = 0.0;
     g_jce.prevHoldKeyDown   = false;
     g_jce.pressHoldSec      = 0.0f;
     g_jce.requireRelease    = false;
     g_jce.flashAlpha        = 0.0f;
     g_jce.clickFlash        = 0.0f;
+    g_jcePendingRestores.clear();
 }
 
 // Captures every hostile HumanAI inside the JCE domain sphere and freezes it.
@@ -2765,13 +2957,16 @@ static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDu
 
         const uintptr_t hm = SafeReadHealthModPtr(e);
         bool already = false;
+        bool alreadyShattered = false;
         for (JceCapturedEntry& prev : g_jce.capturedEnemies) {
             if (prev.actorId == eid && prev.healthMod == hm) {
                 prev.distSq = distSq;
                 already = true;
+                alreadyShattered = prev.shattered;
                 break;
             }
         }
+        if (alreadyShattered) continue;
         if (!already) {
             // Layer 2: lock native HumanAI::m_IsVIP (+0x15DD = 1) during JCE domain so AIManager's
             // 28-AI pool cap & relevance decay cannot evict frozen targets mid-sheath!
@@ -2785,7 +2980,9 @@ static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDu
             }
             g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false});
         }
-        ApplyPinOrPull(e, nowSec, pinDurSec, false, {});
+        // Pin (freeze only — the JCE never deals damage outside the Phase 5 settlement).
+        // jceOwned=true keeps the pin alive across a temporary AIManager eviction.
+        ApplyPinOrPull(e, nowSec, pinDurSec, false, {}, /*jceOwned=*/true);
         ++captured;
     }
 
@@ -2864,67 +3061,129 @@ static void JceChargeProximityGuard(void* player, double nowSec) {
     FreeTtlVec(hits);
 }
 
-static void JceApplyStormTick1HpLock(void* wmc, void* player, double nowSec) {
-    if (!IsValidPtr(wmc) || !IsValidPtr(player)) return;
-    // Phase 3 storm tick re-capture: diagnostics OFF (keeps the log clean).
-    JceCaptureAndFreezeInSphere(player, nowSec, 3.6f, /*logDiag=*/false);
-
-    float bodyDmg = YamatoProgression::GetCurrentBodyDamage();
-    int   nHits   = std::max(1, g_cfg.jceStormHits);
-    float stepDmg = std::max(1.0f, bodyDmg * (g_cfg.jceStormTotalDmgMul / static_cast<float>(nHits)));
-
-    for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
-        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
-        if (!e || IsEnemyDead(e)) continue;
-        float curHp = 0.0f, maxHp = 0.0f;
-        if (!ReadEnemyHealth(e, curHp, maxHp)) continue;
-        if (curHp <= 2.0f) {
-            // Locked at 1 HP until Phase 5 sheath-click shatter execution!
-            continue;
-        }
-        float safeDmg = std::min(stepDmg, curHp - 1.5f);
-        if (safeDmg < 1.0f) continue;
-        ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, safeDmg,
-                              false, 0.0f, 0.0f, g_jce.originWorld, 0.0f);
-    }
+// Phase 3 storm tick — CAPTURE ONLY.
+// The 8 slash hits keep their full visual / SFX / camera演出 (they are driven by the phase
+// timeline inside yamato_jce_vfx.cpp) and the tick still performs the re-capture, but the
+// storm no longer deals ANY damage and no longer locks the target at 1.5 HP: every captured
+// zombie is settled exactly once, in Phase 5, with the combined total damage multiplier.
+static void JceApplyStormTickCaptureOnly(void* player, double nowSec) {
+    JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase3, /*logDiag=*/false);
 }
 
-// Layer 3: Micro-batched inner-to-outer shatter wave (at most kJceShatterBatchPerFrame live ragdoll+cut
-// executions per frame, re-validating AIManager live registration right before EVERY single enemy so
-// Bomber/GasTank chain explosions or mid-batch evictions can never cause UAF or ODE bone-pool spikes).
-static void JceExecutePhase5ShatterBatch(void* wmc, void* player, size_t maxLiveTargets) {
+// Layer 3: Micro-batched inner-to-outer shatter wave.
+//
+// The settlement is a RETRY QUEUE, not a one-shot cursor walk:
+//   * every frame the whole captured list is walked and up to `maxLiveTargets` entries are
+//     settled (default kJceShatterBatchPerFrame = 6) — the micro-batch keeps the ODE bone
+//     pool from spiking when 30+ zombies are shattered at once,
+//   * an entry is only finalized (ent.shattered = true) when the damage was really applied
+//     or when the actor was confirmed dead,
+//   * an entry whose actor is momentarily missing from AIManager's registered-AI vectors
+//     STAYS PENDING and is retried on the following frames. Killing the surrounding zombies
+//     frees 28-AI slots, and the engine re-activates the evicted actors within a few frames.
+//     The old code advanced shatterCursor unconditionally, so those zombies were silently
+//     skipped and survived the whole cinematic (captured=38 but only targets=32 settled).
+//   * `finalFlush` is the last chance: entries that still cannot be resolved are counted as
+//     missed, logged once, and the cinematic continues (never an endless loop).
+static void JceExecutePhase5ShatterBatch(void* wmc, void* player, size_t maxLiveTargets,
+                                          bool finalFlush) {
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) {
         JceClearCapturedEnemies(true);
         g_jce.shatterExecuted = true;
         return;
     }
 
-    size_t processedLive = 0;
-    while (g_jce.shatterCursor < g_jce.capturedEnemies.size() && processedLive < maxLiveTargets) {
-        JceCapturedEntry& ent = g_jce.capturedEnemies[g_jce.shatterCursor++];
-        if (ent.shattered) continue;
-        ent.shattered = true;
+    // Single, one-shot settlement of the whole JCE damage budget:
+    //   storm part (Phase 3)  +  finisher part (Phase 5)  =  totalDmgMul
+    // Both ini knobs stay untouched, the damage simply moves to the moment of the shatter.
+    const float totalDmgMul = g_cfg.jceStormTotalDmgMul + g_cfg.jceFinisherDmgMul;
 
-        JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+    size_t processedLive = 0;
+    bool   batchDidWork  = false;
+
+    for (size_t i = 0; i < g_jce.capturedEnemies.size(); ++i) {
+        if (processedLive >= maxLiveTargets) break;
+        JceCapturedEntry& ent = g_jce.capturedEnemies[i];
+        if (ent.shattered) continue;
+
+        // 1) Authoritative registry lookup (AIManager master + active vectors).
         void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
-        if (e && !IsEnemyDead(e)) {
-            ApplyCustomCutToEnemy(wmc, player, e, g_cfg.jceFinisherDmgMul, false, 0.0f,
-                                  true, g_cfg.jceFinisherForce, 115.0f, g_jce.originWorld, 0.0f);
-            ++g_jce.shatterTargetsHit;
-            ++processedLive;
+        // 2) Safe back-pointer fallback for actors that were evicted from the registry but
+        //    are still alive and identifiable (see ResolveJceCapturedEnemyFallback).
+        if (!e) {
+            e = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
         }
-        JceReleaseCapturedEntryVip(ent, true);
+
+        if (!e) {
+            // Still unavailable: keep the entry pending for a later frame. Only when the
+            // final flush runs do we give up and count it as missed.
+            if (finalFlush) {
+                ent.shattered = true;
+                ++g_jce.shatterMissed;
+                batchDidWork = true;
+                if (!JceReleaseCapturedEntryVip(ent, true)) {
+                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                }
+            }
+            continue;
+        }
+
+        if (IsEnemyDead(e)) {
+            // Already dead before the settlement — nothing to damage, count it as deadPre.
+            ent.shattered = true;
+            ++g_jce.shatterDeadPre;
+            batchDidWork = true;
+            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+            if (!JceReleaseCapturedEntryVip(ent, true)) {
+                JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            }
+            continue;
+        }
+
+        // Release the anim freeze right before the cut so the ragdoll blend is clean.
+        JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+
+        const bool applied = ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+                                                   true, g_cfg.jceFinisherForce, 115.0f,
+                                                   g_jce.originWorld, 0.0f,
+                                                   ent.healthMod, /*allowUnregisteredFallback=*/true);
+        ent.shattered = true;
+        ++processedLive;
+        batchDidWork  = true;
+        if (applied) {
+            ++g_jce.shatterTargetsHit;
+        } else {
+            // The cut could not be applied (actor vanished between resolution and the
+            // shockwave) — count it as missed instead of pretending it was hit.
+            ++g_jce.shatterMissed;
+        }
+        if (!JceReleaseCapturedEntryVip(ent, true)) {
+            JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+        }
     }
 
-    if (processedLive > 0 || g_jce.shatterCursor >= g_jce.capturedEnemies.size()) {
+    if (batchDidWork) {
         ++g_jce.shatterBatchesRun;
     }
-    if (g_jce.shatterCursor >= g_jce.capturedEnemies.size() && !g_jce.shatterExecuted) {
+
+    // The settlement is finished once every captured entry is finalized (hit, dead, missed).
+    bool allFinalized = true;
+    for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
+        if (!ent.shattered) { allFinalized = false; break; }
+    }
+    if (allFinalized && !g_jce.shatterExecuted) {
         g_jce.shatterExecuted = true;
-        LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm finMul=%.1fx",
-               g_jce.shatterTargetsHit, g_jce.capturedEnemies.size(), g_jce.shatterBatchesRun,
+        LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu deadPre=%d missed=%d batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm totalDmgMul=%.1fx (storm=%.1fx+finisher=%.1fx)",
+               g_jce.shatterTargetsHit, g_jce.capturedEnemies.size(),
+               g_jce.shatterDeadPre, g_jce.shatterMissed, g_jce.shatterBatchesRun,
                g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
-               g_cfg.jceAttackRadius, g_cfg.jceFinisherDmgMul);
+               g_cfg.jceAttackRadius, totalDmgMul,
+               g_cfg.jceStormTotalDmgMul, g_cfg.jceFinisherDmgMul);
+        if (g_jce.shatterMissed > 0) {
+            // One single summary line — never a per-target log spam.
+            LogMsg("JCE Phase 5 SHATTER DIAG: %d of %zu captured target(s) survived (unregistered_evicted/undamaged); deadPre=%d",
+                   g_jce.shatterMissed, g_jce.capturedEnemies.size(), g_jce.shatterDeadPre);
+        }
     }
 }
 
@@ -2937,6 +3196,10 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         if (g_jce.phase != JcePhase::Idle) ResetJceStateForLevelChange(true);
         return;
     }
+
+    // Deferred restore of m_IsVIP / anim-freeze for actors that were still unresolvable when
+    // the JCE ended (AIManager eviction gap). Runs every frame, independent of the phase.
+    JceFlushPendingRestores(nowSec);
 
     int vk = (g_cfg.jceHoldKeyVK > 0) ? g_cfg.jceHoldKeyVK : 0x5A;
     bool holdDown = appActive && !menuActive && holdingYamato && ((GetAsyncKeyState(vk) & 0x8000) != 0);
@@ -2988,13 +3251,18 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
+            g_jce.shatterDeadPre    = 0;
+            g_jce.shatterMissed     = 0;
+            g_jce.lastPhase4RecaptureSec = 0.0;
+            g_jce.lastPhase5RecaptureSec = 0.0;
             g_jce.flashAlpha        = 1.0f;
 
             PlaySfx(g_sfx.jceBurstStart, 1.0f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDashVanish, 0.92f, 1.0f, kTagJceStorm);
             PlaySfx(g_sfx.jceDarkVoid,   0.95f, 1.0f, kTagJceStorm);
             // Phase 2 Burst Lock: capture with diagnostics ON (one concise CaptureDiag line).
-            JceCaptureAndFreezeInSphere(player, nowSec, 4.5f, /*logDiag=*/true);
+            // The pin must still hold when Phase 5 settles (~4.0s later) -> kJcePinDurPhase2.
+            JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase2, /*logDiag=*/true);
             LogMsg("JCE Phase 2 BURST LOCKED: consumed 10 DT, captured=%zu (VIP-locked) origin=(%.1f,%.1f,%.1f)",
                    g_jce.capturedEnemies.size(), g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z);
         }
@@ -3044,6 +3312,10 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         g_jce.shatterCursor     = 0;
         g_jce.shatterTargetsHit = 0;
         g_jce.shatterBatchesRun = 0;
+        g_jce.shatterDeadPre    = 0;
+        g_jce.shatterMissed     = 0;
+        g_jce.lastPhase4RecaptureSec = 0.0;
+        g_jce.lastPhase5RecaptureSec = 0.0;
         g_jce.flashAlpha        = 0.85f;
         g_jce.clickFlash        = 0.0f;
 
@@ -3083,7 +3355,9 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         double stepSec = (kDurP3 - 0.16) / static_cast<double>(nHits);
         while (g_jce.stormHitsDone < nHits && el >= 0.08 + stepSec * static_cast<double>(g_jce.stormHitsDone)) {
             ++g_jce.stormHitsDone;
-            JceApplyStormTick1HpLock(wmc, player, nowSec);
+            // Visual / SFX / camera演出 is driven by the phase timeline in yamato_jce_vfx.cpp;
+            // this tick only re-captures (freeze) — NO damage, NO 1.5 HP lock any more.
+            JceApplyStormTickCaptureOnly(player, nowSec);
         }
         if (!g_jce.landingPlayed && el >= 1.05) {
             g_jce.landingPlayed = true;
@@ -3093,8 +3367,17 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.phase            = JcePhase::FreezeSheath;
             g_jce.phaseStartSec    = nowSec;
             g_jce.silenceTriggered = false;
+            g_jce.lastPhase4RecaptureSec = nowSec;
         }
     } else if (g_jce.phase == JcePhase::FreezeSheath) {
+        // Throttled re-capture (every 0.10s) — closes the multi-second capture gap of the old
+        // Phase 3/4 behaviour: zombies that walked into the domain or that were just promoted
+        // into the active AI pool are frozen (and therefore added to the final settlement
+        // list) instead of surviving the cinematic. Freeze only — never any damage here.
+        if ((nowSec - g_jce.lastPhase4RecaptureSec) >= kJcePhase4RecaptureIntervalSec) {
+            g_jce.lastPhase4RecaptureSec = nowSec;
+            JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase4, /*logDiag=*/false);
+        }
         // Last 0.65s of Phase 4: stop mod SFX loops for dramatic pre-click silence
         if (!g_jce.silenceTriggered && el >= (kDurP4 - 0.65)) {
             g_jce.silenceTriggered = true;
@@ -3109,9 +3392,16 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
+            g_jce.shatterDeadPre    = 0;
+            g_jce.shatterMissed     = 0;
+            g_jce.lastPhase5RecaptureSec = nowSec;
             g_jce.clickFlash        = 1.0f;
             g_state.jcClickFlashAlpha = 1.0f;
             PlaySfx(g_sfx.jceSheathClick, 1.0f);
+            // FINAL capture sweep at the very instant Phase 5 starts: everything that walked
+            // into the domain during Phase 4 (or was just re-activated in the 28-AI pool) is
+            // frozen and joins the one-shot settlement list before the shatter starts.
+            JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase5, /*logDiag=*/false);
         }
     } else if (g_jce.phase == JcePhase::ShatterFin) {
         if (!g_jce.shatterStarted && el >= 0.060) {
@@ -3119,6 +3409,8 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
+            g_jce.shatterDeadPre    = 0;
+            g_jce.shatterMissed     = 0;
             g_jce.hasMoveAnchor     = false; // Release player movement lock immediately upon shatter onset!
             g_jce.lockedPlayer      = nullptr;
             g_jce.flashAlpha        = 0.92f;
@@ -3130,9 +3422,23 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
                           return a.distSq < b.distSq;
                       });
         }
-        if (g_jce.shatterStarted && !g_jce.shatterExecuted) {
-            const size_t budget = (el >= kDurP5) ? static_cast<size_t>(-1) : kJceShatterBatchPerFrame;
-            JceExecutePhase5ShatterBatch(wmc, player, budget);
+        if (g_jce.shatterStarted) {
+            // While the shatter wave is running, the surrounding zombies keep dying and free
+            // 28-AI slots; the engine promotes fresh zombies from the Crowd pool into the
+            // active AI set. In the last 0.35s of Phase 5 a throttled re-capture (every
+            // 0.15s) picks those up as well. Strictly bounded to el < kDurP5 so the cinematic
+            // can never be stretched indefinitely.
+            if (el >= (kDurP5 - kJceP5RecaptureWindowSec) && el < kDurP5) {
+                if ((nowSec - g_jce.lastPhase5RecaptureSec) >= kJceP5RecaptureIntervalSec) {
+                    g_jce.lastPhase5RecaptureSec = nowSec;
+                    JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase5, /*logDiag=*/false);
+                }
+            }
+            // Micro-batch settlement. The retry queue keeps every unresolved entry pending
+            // across frames; only after the bounded grace window do we give up on them.
+            const bool graceOver = (el >= (kDurP5 + kJceShatterGraceSec));
+            const size_t budget = graceOver ? static_cast<size_t>(-1) : kJceShatterBatchPerFrame;
+            JceExecutePhase5ShatterBatch(wmc, player, budget, graceOver);
         }
         if (el >= kDurP5 && g_jce.shatterExecuted) {
             g_jce.phase         = JcePhase::Recover;
