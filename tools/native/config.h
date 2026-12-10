@@ -39,9 +39,9 @@ struct YamatoConfig {
     // DT auto-heal (Rev 3): burns DT to restore HP, with a hard DT reserve floor
     bool  dtAutoHealEnable       = true;   // Master switch for the DT -> HP auto-heal loop
     float dtAutoHealHpThreshold  = 0.80f;  // Trigger below 80% MaxHP; stop again at 80% MaxHP
-    float dtAutoHealMinReserveDt = 1.00f;  // Always keep >= 1.00 DT rune in reserve (never overdraws)
-    float dtAutoHealDtPerSec     = 0.25f;  // DT runes consumed per second while healing
-    float dtAutoHealHpFracPerSec = 0.08f;  // MaxHP fraction restored per second (1 DT = 32% MaxHP)
+    float dtAutoHealMinReserveDt = 3.00f; // 保留至少 3.00 格（扩容至 >=4 格时自动生效）
+    float dtAutoHealDtPerSec     = 0.10f; // 每秒消耗 0.10 格 DT
+    float dtAutoHealHpFracPerSec = 0.032f; // 每秒回复 3.2% MaxHP（1 格 DT = 32% MaxHP）
 
     // Judgement Cut (JC / JJC) timing & physics (DMC5 1:1 FPS-independent ms @ 60fps = 16.6667ms/f)
     float jcChargeThresholdMs    = 500.0f; // ChargeFrame = 30.0f hard threshold (<500ms NEVER fires JC/JJC)

@@ -326,6 +326,23 @@ public:
         float volume = std::max(0.0f,  std::min(2.0f,  opt.volume));
 
         EnterCriticalSection(&cs_);
+
+        // Anti-clipping safety net: never stack the very same source WAV on top of
+        // itself within the same / adjacent frame window (same-phase superposition
+        // -> audible crackle). When it happens, skip this trigger entirely.
+        {
+            const int16_t* srcData = pcm->data();
+            for (size_t i = 0; i < voices_.size(); ++i) {
+                const ActiveVoice& v = voices_[i];
+                if (!v.active || !v.pcm) continue;
+                if (v.pcm->data() != srcData) continue;
+                if (v.srcFrame < 900.0) { // ~20ms @ 44.1kHz: still inside the attack transient
+                    LeaveCriticalSection(&cs_);
+                    return -1;
+                }
+            }
+        }
+
         int chosen = -1;
         ULONGLONG oldestTick = ~0ULL;
         int oldestIdx = 0;
@@ -689,7 +706,7 @@ private:
     }
 
     static inline float SoftLimit(float x) {
-        constexpr float kKnee = 0.88f;
+        constexpr float kKnee = 0.85f;
         float ax = std::fabs(x);
         if (ax <= kKnee) return x;
         float over = (ax - kKnee) / (1.0f - kKnee);

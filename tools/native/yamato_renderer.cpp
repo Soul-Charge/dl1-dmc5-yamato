@@ -66,8 +66,15 @@ enum VfxTexSlot : int {
     VFX_ELECTRICAL_0001  = 11, // 8x8 crackling lightning arc flipbook (RGB + A)
     VFX_GLASS_DEBRIS_ALB = 12, // Capcom 3D fractured glass shard albedo (RGBA)
     VFX_LOCKON_NOISE     = 13, // Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
-    VFX_TEX_COUNT        = 14
+    // Slots 14..21 are the DMC5 original UI / DT atlases (see YfxUiSlot in yamato_hud_dmc5.h):
+    // 14 = Red Orb, 15 = Purple Orb, 16..21 = DT gauge layers. Slots 22..24 are the legacy JCE
+    // textures (VFX_JCE_* below) and slot 25 is the Blue Orb (YFX_UI_BLUE_ORB). They are loaded
+    // into the dynamic g_vfxAllSRVs table and reached through YfxTextureTable; g_vfxTexSRV[]
+    // keeps the legacy alias table and now covers slots 0..25 as well.
+    VFX_TEX_COUNT        = 26
 };
+// JCE tail slots stay on their legacy indices (22..24) so a pre-Blue-Orb 25-slot .bin resolves
+// them 100% identically; the Blue Orb is appended at slot 25 (absent in that old .bin).
 constexpr int VFX_JCE_WATER_CAUSTICS = 22; // YFX1 slot 22: tex_capcom_water_caustics_0000_ALPG
 constexpr int VFX_JCE_MAGIC_CIRCLE   = 23; // YFX1 slot 23: tex_03_magic_001_0001_ALPG
 constexpr int VFX_JCE_GLASS_NRM      = 24; // YFX1 slot 24: mesh_capcom_debris_glass00_00_01_NRM
@@ -1148,7 +1155,7 @@ ID3D11InputLayout*        g_ilTex3D      = nullptr;
 ID3D11Buffer*             g_vbTex3D      = nullptr;
 ID3D11Buffer*             g_cbTex3D      = nullptr;
 ID3D11SamplerState*       g_sampClamp    = nullptr;
-ID3D11ShaderResourceView* g_vfxTexSRV[VFX_TEX_COUNT] = {}; // Non-owning aliases for slots 0..13
+ID3D11ShaderResourceView* g_vfxTexSRV[VFX_TEX_COUNT] = {}; // Non-owning aliases for slots 0..25
 std::vector<ID3D11ShaderResourceView*> g_vfxAllSRVs;       // Owning dynamic table for all YFX1 textures (0..N-1, incl. 14+ UI/DT)
 std::vector<uint32_t>     g_vfxAllW;
 std::vector<uint32_t>     g_vfxAllH;
@@ -4266,6 +4273,7 @@ inline float BlueOrbEaseInOutQuad(float t) {
 }
 
 void UpdateAndDrawTransientBlueOrbHud(YamatoHudDmc5::Ui2DRenderer& ui,
+                                      const YamatoHudDmc5::YfxTextureTable& tex,
                                       const YamatoProgression::OrbHudEventState& ev,
                                       float dtSec, float screenW, float screenH,
                                       bool gameplayOk,
@@ -4511,8 +4519,17 @@ void UpdateAndDrawTransientBlueOrbHud(YamatoHudDmc5::Ui2DRenderer& ui,
 
     float curX = pillX + padLeft;
     const float iconY = rowY + (rowH - iconSz) * 0.5f;
-    // Procedural faceted ice-blue / indigo crystal (no authentic Blue Orb atlas in DMC5)
-    {
+    // Authentic DMC5 Blue Orb GUI icon (YFX1 slot 25 = ui_2020_06_IAM pat[72] tile4).
+    // Identical icon size / alignment / premultiplied-alpha modulation as the Red (slot 14)
+    // & Purple (slot 15) orb icons: the already-premultiplied sample is scaled by alpha
+    // (equivalent to a float4(alpha, alpha, alpha, alpha) premultiply of the premultiplied quad).
+    ID3D11ShaderResourceView* blueOrbSrv = tex.Get(YamatoHudDmc5::YFX_UI_BLUE_ORB);
+    if (blueOrbSrv) {
+        ui.DrawSprite(blueOrbSrv, curX, iconY, iconSz, iconSz, 0.0f, 0.0f, 1.0f, 1.0f,
+                      UiColor{1.0f, 1.0f, 1.0f, a}, YamatoHudDmc5::UiBlend::Premul, true);
+    } else {
+        // Fallback ONLY when an older 25-slot yamato_vfx_gpu.bin is loaded (no slot 25):
+        // procedural faceted ice-blue / indigo crystal, identical to the previous look.
         const float cx = curX + iconSz * 0.5f;
         const float cy = iconY + iconSz * 0.5f;
         const float r  = iconSz * 0.44f;
@@ -4679,7 +4696,9 @@ void RenderFrame(IDXGISwapChain* sc) {
             // 2a. Top-Right Transient BLUE Orb HUD row (BalanceRevision=3)
             //     Companion row of the Red/Purple HUD above: identical 5-fold hard gate,
             //     identical minimap-safe anchor + layout, identical auto-fade envelope.
-            UpdateAndDrawTransientBlueOrbHud(g_ui2D, orbEv, frameDtSec, g_screenW, g_screenH,
+            //     Uses the authentic DMC5 Blue Orb atlas (YFX1 slot 22) when the loaded
+            //     bundle provides it, otherwise falls back to the procedural crystal icon.
+            UpdateAndDrawTransientBlueOrbHud(g_ui2D, yfxTex, orbEv, frameDtSec, g_screenW, g_screenH,
                                               gameplayOk,
                                               g_cfg.orbHudOffsetX, g_cfg.orbHudOffsetY, g_cfg.orbHudScale);
         }

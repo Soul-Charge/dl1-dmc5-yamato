@@ -60,7 +60,12 @@ struct YfxTextureTable {
 };
 
 // YFX1 UI texture slot indices (slots 0..13 are existing VFX; 14..21 are DMC5 original UI assets).
-// Verified against research/20261206-dmc5-dt-orb-ui-assets.md (YFX1 v1, 22 textures total).
+// Verified against research/20261206-dmc5-dt-orb-ui-assets.md (YFX1 v1, slots 0..21) plus the
+// Phase-4 JCE tail (slots 22..24: water_caustics / magic_circle / glass_debris_nrm) which is
+// addressed by the VFX_JCE_* constants in yamato_renderer.cpp, not by this UI enum.
+// The Blue Orb is APPENDED at slot 25 so slots 0..24 never shift: an older 25-slot .bin has
+// no slot 25, so YfxTextureTable::Get(25) returns nullptr and callers keep their procedural
+// fallback (it can never resolve to slot 22 water_caustics and mispaint it as a blue orb).
 enum YfxUiSlot : int {
     YFX_UI_RED_ORB         = 14, // 128x128 Premul RGBA (ui_2020_06_IAM pat[68])
     YFX_UI_PURPLE_ORB      = 15, // 128x128 Premul RGBA (ui_2020_06_IAM pat[70])
@@ -70,7 +75,12 @@ enum YfxUiSlot : int {
     YFX_UI_DT_PLASMA_NOISE = 19, // 128x128 Tileable RGBA (DTNoise_IAM wrap sampler)
     YFX_UI_DT_EDGE_WISPS   = 20, // 256x256 Linear RGBA (DT_ATOS rail glow & scrolling wisps)
     YFX_UI_DT_RUNE_GLOW    = 21, // 128x128 Premul RGBA (ui0007_IAM pat[4] t_glow)
-    YFX_TOTAL_TEX_COUNT    = 22
+    // Blue Orb GUI icon: DMC5 ui_2020_06_IAM pat[72] = tile4 (x=[0..128), y=[128..256)).
+    // Slot 25 is the appended tail slot (slots 22..24 stay the legacy JCE textures); an older
+    // 25-slot .bin simply has no slot 25, so YfxTextureTable::Get(25) returns nullptr and
+    // callers keep their procedural fallback.
+    YFX_UI_BLUE_ORB        = 25, // 128x128 Premul RGBA (ui_2020_06_IAM pat[72] tile4)
+    YFX_TOTAL_TEX_COUNT    = 26  // highest defined UI slot index + 1 (slots 0..25)
 };
 
 // Formatting & string conversion utilities
