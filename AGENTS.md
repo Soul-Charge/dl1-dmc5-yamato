@@ -10,3 +10,7 @@
 - 验证命令：人工验收
 - 合并审批：需确认
 - 版本文件：无
+
+## 本地化文本铁律（防空心方块复发）
+
+- 严格遵守上级 `F:/DL1-ModDev/AGENTS.md`「本地化文本与语言包铁律」：本模组采用**方案 A+（`lib_textsbin.ps1` 语言包原地增量注入）**，`mods\mods.ini` 与 `DW\Data3.pak` 仅挂载纯脚本包 `DMC5_Yamato.pak`，**严禁**再生成或挂载 `DMC5_Yamato_text_*.pak` / `Data3_cn.pak` / `Data3_en.pak`，防止英文客户端出现空心方块 `□□□`。
