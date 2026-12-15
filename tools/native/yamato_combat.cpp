@@ -78,6 +78,7 @@ constexpr uintptr_t RVA_GAME_FPP_CAM_UPDATE    = 0x003431D0; // CameraFPPDI::Upd
 constexpr uintptr_t RVA_GAME_CALC_FALL_DMG     = 0x00BD7C00; // PlayerDI::CalcFallDmg (20B non-RIP prologue)
 constexpr uintptr_t RVA_GAME_PLAYER_MAX_HEALTH = 0x00BA7170; // PlayerDI::GetMaxHealth(this, int32_t) (16B non-RIP prologue)
 constexpr uintptr_t RVA_GAME_NGPLUS_FLAG       = 0x01C11F8F; // uint8_t NG+ active flag (fallback probe)
+constexpr uintptr_t RVA_GAME_ARMOR_DAMAGE      = 0x00279AF0; // ArmorHealthModule::Damage (15B non-RIP prologue)
 
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP1 = 0x00BB5811;
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP2 = 0x00BB5961;
@@ -119,6 +120,9 @@ using FnTakeDamage          = void        (__fastcall*)(void* ctrlObj, const voi
 using FnSetVisible          = void        (__fastcall*)(void* uiObj, bool vis);
 using FnCalcFallDmg         = void        (__fastcall*)(void* player, float fallMetric);
 using FnGetMaxHealth        = float       (__fastcall*)(void* player, int32_t param);
+using FnArmorDamage         = float       (__fastcall*)(void* module, void* source, float damage, float other,
+                                                        int type, uint32_t flags, int bone, int arg8,
+                                                        uint8_t front, uint8_t arg10, uint8_t preview, void* out);
 
 using FnSpatialSphere       = void        (__fastcall*)(void* spatialMgr, int mask, const float* sphere4, TtlPtrVec* out);
 using FnApplyShockwaveHit   = void        (__fastcall*)(void* wmc, void* target, void* desc, float dmgMul, const Vec3* origin);
@@ -263,6 +267,7 @@ ChainDetour64 g_detItemGetDamage;
 ChainDetour64 g_detCraftItem;
 ChainDetour64 g_detHudEnemyHp;
 ChainDetour64 g_detTakeDamage;
+ChainDetour64 g_detArmorDamage;
 ChainDetour64 g_detFppCamUpdate;
 ChainDetour64 g_detLoadSavedState;
 ChainDetour64 g_detCalcFallDmg;
@@ -1688,6 +1693,70 @@ struct HitOverrideScope {
     float fixedDmgVal = 0.0f;
 } g_hitCtx;
 
+// ---------------------------------------------------------------------------
+// Per-part armor redirect (Demolisher / armored family)
+// ---------------------------------------------------------------------------
+// Original gamedll bone->slot mapping table (gamedll+0x139DBB0): int[52].
+// The ORIGINAL index order is  table[front * 26 + bone]  (NOT bone*2+front).
+//   front : 0..1      (attack direction selector)
+//   bone  : 0..25     (body bone index)
+//   value : armor slot 0..12, or -1 when that bone carries no armor plate.
+constexpr uintptr_t RVA_GAME_ARMOR_BONE_TABLE  = 0x0139DBB0;
+constexpr int      kArmorBoneTableStride      = 26;
+constexpr int      kArmorSlotMin               = 0;
+constexpr int      kArmorSlotMax               = 12;
+// Bone indices of the three armor parts the Yamato can aim at.
+constexpr int      kArmorBoneHead              = 8;   // head
+constexpr int      kArmorBoneChest             = 4;   // chest
+constexpr int      kArmorBoneAbdomen           = 2;   // abdomen
+// ArmorHealthModule layout: +0x40 owner enemy, +0x120 total armor,
+// +0x158 float[13] per-slot armor (slots 0..12).
+constexpr size_t   kArmorModuleOwnerOff        = 0x40;
+constexpr size_t   kArmorModuleTotalOff        = 0x120;
+constexpr size_t   kArmorModuleSlotArrayOff    = 0x158;
+constexpr size_t   kArmorModuleReadBytes       =
+    kArmorModuleSlotArrayOff + (kArmorSlotMax + 1) * sizeof(float);   // 0x18C
+
+// One synchronous Yamato hit owns one exact target. The binding is thread-local
+// and strictly scoped: it lives for exactly one damage event.
+enum class ArmorHitKind : uint8_t { CustomCut, NativeMelee };
+enum class ArmorBindMode : uint8_t {
+    Publish,   // arm the binding (only when no binding is live yet)
+    Inherit,   // keep the live binding untouched (re-entrant call inside the same cut)
+    Suspend,   // drop the live binding (nested NON-Yamato damage event on the same target)
+};
+struct ArmorHitBinding {
+    void*        enemy = nullptr;   // nullptr => no binding is live
+    ArmorHitKind kind = ArmorHitKind::CustomCut;
+    bool         hasHitPoint = false;
+    Vec3         hitPoint = {};
+};
+thread_local ArmorHitBinding g_armorHit;
+
+class ScopedArmorHitBinding {
+public:
+    ScopedArmorHitBinding(ArmorBindMode mode, void* enemy, ArmorHitKind kind,
+                          bool hasHitPoint, const Vec3& hitPoint)
+        : prev_(g_armorHit) {
+        if (mode == ArmorBindMode::Inherit) {
+            return;                                     // outer binding stays live
+        }
+        if (mode == ArmorBindMode::Suspend) {
+            g_armorHit = ArmorHitBinding{};              // nested non-Yamato hit: no redirect
+            return;
+        }
+        // Publish: never overwrite a live binding, so a re-entrant event can not hijack it.
+        if (prev_.enemy != nullptr || !IsReadablePtr(enemy, 0x20)) return;
+        g_armorHit.enemy = enemy;
+        g_armorHit.kind = kind;
+        g_armorHit.hasHitPoint = hasHitPoint;
+        g_armorHit.hitPoint = hitPoint;
+    }
+    ~ScopedArmorHitBinding() { g_armorHit = prev_; }
+private:
+    ArmorHitBinding prev_;
+};
+
 // =========================================================================
 // Progression Engine Probes (Survivor Level, Legend Cancellation, Enemy AI,
 // Kill Attribution <= 0.25s, Cutscene/Freeze Gate — Verified DL1 Steam 1.55)
@@ -1855,6 +1924,29 @@ uintptr_t SafeReadHealthModPtr(void* enemy) {
     return *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(enemy) + 0xCE8);
 }
 
+// Demolisher (armored) family detection. Single source of truth for BOTH the orb
+// attribution table and the per-part armor hook, so the two can never drift apart.
+// Mirrors the family rules verified for gamedll_x64_rwdi.dll (Steam 1.55).
+bool IsDemolisherFamilyEnemy(void* enemy, uint32_t logicRva, int32_t hudType,
+                              const char* preset, const char* modPreset) {
+    if (logicRva == RVA_VTBL_HUMAN_LOGIC_MOD) return false; // real humans never carry armor
+    if (logicRva == RVA_VTBL_ARMORED_LOGIC_MOD) return true;
+    if (hudType == 11) return true;
+    if (StartsWithICase(preset, "armored")) return true;
+    if (SafeHasAIModule(enemy, 0x0D90)) return true;
+    if (!modPreset) return false;
+    return std::strcmp(modPreset, "7") == 0 || std::strcmp(modPreset, "14") == 0;
+}
+
+bool IsDemolisherArmorTarget(void* enemy) {
+    if (!IsReadablePtr(enemy, 0xD98)) return false;
+    const uint32_t logicRva = SafeReadAIModuleVtblRva(enemy, 0x0D58);
+    const int32_t  hudType  = SafeReadEAIHudType(enemy);
+    const char*    preset   = SafeReadTtlStringAt(enemy, 0x0B18, nullptr);
+    const char*    modPreset= SafeReadTtlStringAt(enemy, 0x0B28, nullptr);
+    return IsDemolisherFamilyEnemy(enemy, logicRva, hudType, preset, modPreset);
+}
+
 struct YamatoHitAttribRecord {
     double                              lastYamatoHitSec = 0.0;
     uintptr_t                           healthMod        = 0;
@@ -1932,9 +2024,7 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
          !StartsWithICase(rec.preset, "armored"));
 
     const bool isDemolisherFamily = !isHumanAI &&
-        (logicRva == RVA_VTBL_ARMORED_LOGIC_MOD || rec.hudType == 11 ||
-         StartsWithICase(rec.preset, "armored") || SafeHasAIModule(enemy, 0x0D90) ||
-         std::strcmp(rec.modPreset, "7") == 0 || std::strcmp(rec.modPreset, "14") == 0);
+        IsDemolisherFamilyEnemy(enemy, rec.logicRva, rec.hudType, rec.preset, rec.modPreset);
 
     const bool isVolatileFamily = !isHumanAI &&
         (logicRva == RVA_VTBL_VOLATILE_MOD || rec.hudType == 5 ||
@@ -2326,7 +2416,8 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                            bool fixedDamageMode, float fixedDamageAmount,
                            bool triggerRagdoll, float ragdollForce, float ragdollUpLift,
                            const Vec3& impulseOrigin, float dtRewardRunes,
-                           uintptr_t expectedHealthMod = 0, bool allowUnregisteredFallback = false) {
+                           uintptr_t expectedHealthMod = 0, bool allowUnregisteredFallback = false,
+                           const Vec3* armorHitPoint = nullptr) {
     if (!g_fnApplyShockwave || !IsValidPtr(wmc) || !IsValidPtr(player) || !IsValidPtr(enemy)) return false;
 
     // Single re-resolution policy for every internal resolve step (registry first; the safe
@@ -2380,16 +2471,21 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
     }
 
     bool applied = false;
+    const bool armorBindingEligible = IsYamatoDesc(weaponDesc);
     {
         ScopedYamatoCutFlag cutGuard;
         if (triggerRagdoll) {
-            // Pass 1: DamageType_Push (20) with 0 damage -> activates live zombie Ragdoll cleanly
-            // ONLY if not already ragdolled (avoids re-slamming live ragdolls mid-PABlender stand-up blend!)
+            // Pass 1: zero-damage Push (20) activates ragdoll. It is a PUSH, not a Cut:
+            // it never carries damage and must never inherit or publish an armor binding.
             if (!IsTargetRagdollActive(enemy)) {
                 g_hitCtx.pass      = 1;
                 g_hitCtx.forceVal  = ragdollForce;
                 g_hitCtx.upLiftVal = ragdollUpLift;
-                g_fnApplyShockwave(wmc, enemy, weaponDesc, 0.0f, &impulseOrigin);
+                {
+                    ScopedArmorHitBinding armorSuspend(ArmorBindMode::Suspend, nullptr,
+                                                        ArmorHitKind::CustomCut, false, {});
+                    g_fnApplyShockwave(wmc, enemy, weaponDesc, 0.0f, &impulseOrigin);
+                }
             }
 
             // Re-validate against AIManager in case Pass 1 synchronously destroyed the enemy!
@@ -2400,7 +2496,13 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                 g_hitCtx.pass      = 2;
                 g_hitCtx.forceVal  = inRag ? 0.0f : ragdollForce;
                 g_hitCtx.upLiftVal = 0.0f;
-                g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+                {
+                    ScopedArmorHitBinding armorGuard(
+                        armorBindingEligible ? ArmorBindMode::Publish : ArmorBindMode::Suspend,
+                        enemy, ArmorHitKind::CustomCut,
+                        armorHitPoint != nullptr, armorHitPoint ? *armorHitPoint : Vec3{});
+                    g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+                }
                 applied = true;
             }
         } else {
@@ -2408,7 +2510,13 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
             g_hitCtx.pass      = 2;
             g_hitCtx.forceVal  = ragdollForce; // 0.0f keeps enemy right inside sphere!
             g_hitCtx.upLiftVal = 0.0f;
-            g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            {
+                ScopedArmorHitBinding armorGuard(
+                    armorBindingEligible ? ArmorBindMode::Publish : ArmorBindMode::Suspend,
+                    enemy, ArmorHitKind::CustomCut,
+                    armorHitPoint != nullptr, armorHitPoint ? *armorHitPoint : Vec3{});
+                g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            }
             applied = true;
         }
         g_hitCtx.pass = 0;
@@ -2595,6 +2703,10 @@ constexpr double kJceP5RecaptureWindowSec       = 0.35; // last 0.35s of Phase 5
 constexpr double kJceP5RecaptureIntervalSec     = 0.15; // throttle inside that window
 constexpr double kJceShatterGraceSec            = 0.35; // extra settle time before giving up
 
+// Per-target release delay: a target may only be finished kJceShatterFinalDelaySec after its
+// OWN successful first hit. The final flush waives the delay so nothing survives the cinematic.
+constexpr double kJceShatterFinalDelaySec       = 0.15;
+
 // Deferred cleanup window for actors that could not be resolved at the end of the JCE.
 constexpr double kJcePendingRestoreSec = 6.0;
 
@@ -2604,7 +2716,9 @@ struct JceCapturedEntry {
     float     distSq    = 0.0f;
     uint8_t   origVip   = 0;
     bool      vipLocked = false;
-    bool      shattered = false;
+    bool      firstStrikeDone = false; // Shatter-onset hit LANDED (a landed first hit is never repeated).
+    double    firstStrikeSec  = -1.0;  // nowSec of the landed first hit; the finisher waits >= 0.15s.
+    bool      shattered = false;       // Finisher: landed, retired as corpse, or given up by the final flush.
 };
 
 struct JcePinnedRef {
@@ -2626,11 +2740,15 @@ struct JceController {
     bool     silenceTriggered  = false;
     bool     shatterStarted    = false;
     bool     shatterExecuted   = false;
+    bool     shatterLogged     = false; // DOUBLE SHATTER summary is written only once per JCE run
     size_t   shatterCursor     = 0;
     int      shatterTargetsHit = 0;
     int      shatterBatchesRun = 0;
-    int      shatterDeadPre    = 0;   // entries confirmed dead before the settlement
-    int      shatterMissed     = 0;   // entries that could never be resolved / settled
+    int      shatterDeadPre    = 0;   // entries confirmed dead before the original finisher
+    int      shatterMissed     = 0;   // entries that could never receive the original finisher
+    int      firstStrikeTargetsHit = 0;
+    int      firstStrikeDeadPre = 0;
+    int      firstStrikeMissed  = 0;
     double   lastPhase4RecaptureSec = 0.0;
     double   lastPhase5RecaptureSec = 0.0;
     bool     prevHoldKeyDown   = false;
@@ -2863,11 +2981,15 @@ void ResetJceStateForLevelChange(bool restoreLiveActors = false) {
     g_jce.silenceTriggered  = false;
     g_jce.shatterStarted    = false;
     g_jce.shatterExecuted   = false;
+    g_jce.shatterLogged     = false;
     g_jce.shatterCursor     = 0;
     g_jce.shatterTargetsHit = 0;
     g_jce.shatterBatchesRun = 0;
     g_jce.shatterDeadPre    = 0;
     g_jce.shatterMissed     = 0;
+    g_jce.firstStrikeTargetsHit = 0;
+    g_jce.firstStrikeDeadPre = 0;
+    g_jce.firstStrikeMissed  = 0;
     g_jce.lastPhase4RecaptureSec = 0.0;
     g_jce.lastPhase5RecaptureSec = 0.0;
     g_jce.prevHoldKeyDown   = false;
@@ -2978,7 +3100,10 @@ static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDu
                 *vipByte = 1;
                 vipApplied = true;
             }
-            g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false});
+            g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false, -1.0, false});
+            // Supplemental capture: a NEW target joins the settlement, so the Phase 5 exit must not
+            // fire before this target got its own first hit and its own finisher.
+            g_jce.shatterExecuted = false;
         }
         // Pin (freeze only — the JCE never deals damage outside the Phase 5 settlement).
         // jceOwned=true keeps the pin alive across a temporary AIManager eviction.
@@ -3072,119 +3197,168 @@ static void JceApplyStormTickCaptureOnly(void* player, double nowSec) {
 
 // Layer 3: Micro-batched inner-to-outer shatter wave.
 //
-// The settlement is a RETRY QUEUE, not a one-shot cursor walk:
-//   * every frame the whole captured list is walked and up to `maxLiveTargets` entries are
-//     settled (default kJceShatterBatchPerFrame = 6) — the micro-batch keeps the ODE bone
-//     pool from spiking when 30+ zombies are shattered at once,
-//   * an entry is only finalized (ent.shattered = true) when the damage was really applied
-//     or when the actor was confirmed dead,
-//   * an entry whose actor is momentarily missing from AIManager's registered-AI vectors
-//     STAYS PENDING and is retried on the following frames. Killing the surrounding zombies
-//     frees 28-AI slots, and the engine re-activates the evicted actors within a few frames.
-//     The old code advanced shatterCursor unconditionally, so those zombies were silently
-//     skipped and survived the whole cinematic (captured=38 but only targets=32 settled).
-//   * `finalFlush` is the last chance: entries that still cannot be resolved are counted as
-//     missed, logged once, and the cinematic continues (never an endless loop).
-static void JceExecutePhase5ShatterBatch(void* wmc, void* player, size_t maxLiveTargets,
-                                          bool finalFlush) {
+// Both the additional shatter-onset hit and the retained original finisher use this exact
+// native settlement helper, with the same combined damage multiplier and zero extra DT reward.
+// The two queues are independent and BOTH run every frame: a target leaves the first queue as
+// soon as its own first hit landed, and its finisher is released kJceShatterFinalDelaySec
+// (0.15s) later through the per-target timestamp (ent.firstStrikeSec). The final flush waives
+// that delay so that nothing survives the cinematic.
+//
+// Per-target rules:
+//   * first hit -> slash only, no ragdoll push and no launch: the victim stays inside the JCE
+//                  sphere and takes the same damage as the finisher.
+//   * finisher  -> unchanged: the original unfreeze -> ragdoll -> cut -> VIP release sequence
+//                  and the original force (g_cfg.jceFinisherForce).
+//   * a target that cannot be resolved right now (temporary AIManager eviction) or whose cut
+//     did not land stays PENDING and is retried on the next frame. A single stale target never
+//     blocks the other targets of its queue; only the final flush gives up on it.
+static bool JceExecuteShatterSettlementBatch(void* wmc, void* player, bool finalStrike,
+                                             size_t maxLiveTargets, bool finalFlush,
+                                             double nowSec) {
+    // Revalidate both external pointers at every batch boundary. Every per-target operation
+    // below also uses the existing registry / identity-checked fallback instead of stale refs.
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) {
         JceClearCapturedEnemies(true);
-        g_jce.shatterExecuted = true;
-        return;
+        if (finalStrike) g_jce.shatterExecuted = true;
+        return true;
     }
 
-    // Single, one-shot settlement of the whole JCE damage budget:
-    //   storm part (Phase 3)  +  finisher part (Phase 5)  =  totalDmgMul
-    // Both ini knobs stay untouched, the damage simply moves to the moment of the shatter.
     const float totalDmgMul = g_cfg.jceStormTotalDmgMul + g_cfg.jceFinisherDmgMul;
-
     size_t processedLive = 0;
-    bool   batchDidWork  = false;
+    bool batchDidWork = false;
 
-    for (size_t i = 0; i < g_jce.capturedEnemies.size(); ++i) {
+    for (JceCapturedEntry& ent : g_jce.capturedEnemies) {
         if (processedLive >= maxLiveTargets) break;
-        JceCapturedEntry& ent = g_jce.capturedEnemies[i];
-        if (ent.shattered) continue;
+        bool& strikeDone = finalStrike ? ent.shattered : ent.firstStrikeDone;
+        if (strikeDone) continue;
 
-        // 1) Authoritative registry lookup (AIManager master + active vectors).
-        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
-        // 2) Safe back-pointer fallback for actors that were evicted from the registry but
-        //    are still alive and identifiable (see ResolveJceCapturedEnemyFallback).
-        if (!e) {
-            e = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
+        if (finalStrike) {
+            // A finisher needs this target's OWN landed first hit ...
+            if (!ent.firstStrikeDone) continue;
+            // ... and must stay kJceShatterFinalDelaySec behind it. The final flush waives both
+            // conditions so that nothing survives the cinematic.
+            if (!finalFlush) {
+                if (ent.firstStrikeSec < 0.0) continue;
+                if ((nowSec - ent.firstStrikeSec) < kJceShatterFinalDelaySec) continue;
+            }
         }
 
+        // The registry is authoritative; the fallback repeats full pointer/vtable/health-module
+        // identity validation for temporarily evicted actors. No persistent enemy pointer is used.
+        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+        if (!e) e = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
+
         if (!e) {
-            // Still unavailable: keep the entry pending for a later frame. Only when the
-            // final flush runs do we give up and count it as missed.
+            // Temporarily evicted from AIManager: keep the entry PENDING and retry it on the
+            // next frame. A single stale target never blocks the other targets of this queue.
             if (finalFlush) {
-                ent.shattered = true;
-                ++g_jce.shatterMissed;
+                strikeDone = true;
+                ++(finalStrike ? g_jce.shatterMissed : g_jce.firstStrikeMissed);
                 batchDidWork = true;
-                if (!JceReleaseCapturedEntryVip(ent, true)) {
-                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                // The first pass must never unfreeze a live survivor or end its VIP protection.
+                if (finalStrike) {
+                    JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+                    if (!JceReleaseCapturedEntryVip(ent, true)) {
+                        JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, true);
+                    }
                 }
             }
             continue;
         }
 
         if (IsEnemyDead(e)) {
-            // Already dead before the settlement — nothing to damage, count it as deadPre.
-            ent.shattered = true;
-            ++g_jce.shatterDeadPre;
+            // Includes targets killed by the additional first hit: no duplicate damage or reward.
+            strikeDone = true;
+            ++(finalStrike ? g_jce.shatterDeadPre : g_jce.firstStrikeDeadPre);
             batchDidWork = true;
-            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
-            if (!JceReleaseCapturedEntryVip(ent, true)) {
-                JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            if (finalStrike) {
+                JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+                if (!JceReleaseCapturedEntryVip(ent, true)) {
+                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                }
+            } else if (ent.firstStrikeSec < 0.0) {
+                // Already dead before the first hit: stamp the entry so the finisher queue is
+                // not held back by the 0.15s gate (it only has to retire the corpse).
+                ent.firstStrikeSec = nowSec;
             }
             continue;
         }
 
-        // Release the anim freeze right before the cut so the ragdoll blend is clean.
-        JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
-
-        const bool applied = ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
-                                                   true, g_cfg.jceFinisherForce, 115.0f,
-                                                   g_jce.originWorld, 0.0f,
-                                                   ent.healthMod, /*allowUnregisteredFallback=*/true);
-        ent.shattered = true;
+        if (finalStrike) {
+            // Retain the original final-hit ragdoll blend. The first-hit queue deliberately skips this.
+            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+        }
+        // First hit: slash only (triggerRagdoll=false + zero force) -> the victim is NOT
+        // launched out of the JCE sphere and takes the same damage as the finisher.
+        // Finisher: unchanged, the original ragdoll blend and the original force.
+        // The JCE sphere has no per-target landing point (the victim is frozen inside the
+        // sphere), so no armor hit point is passed and the armor redirect uses the chest.
+        const bool applied = finalStrike
+            ? ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+                                    true, g_cfg.jceFinisherForce, 115.0f,
+                                    g_jce.originWorld, 0.0f,
+                                    ent.healthMod, /*allowUnregisteredFallback=*/true)
+            : ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+                                    false, 0.0f, 0.0f,
+                                    g_jce.originWorld, 0.0f,
+                                    ent.healthMod, /*allowUnregisteredFallback=*/true);
+        if (!applied) {
+            // The cut did not land (the actor vanished mid-cut): stay PENDING and retry it on the
+            // next frame. Only the final flush gives up on this target.
+            if (finalFlush) {
+                strikeDone = true;
+                ++(finalStrike ? g_jce.shatterMissed : g_jce.firstStrikeMissed);
+                batchDidWork = true;
+                if (finalStrike && !JceReleaseCapturedEntryVip(ent, true)) {
+                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                }
+            }
+            continue;
+        }
+        strikeDone = true;                        // A landed cut retires this queue for this target.
+        if (!finalStrike) ent.firstStrikeSec = nowSec; // releases the finisher of this target
         ++processedLive;
-        batchDidWork  = true;
-        if (applied) {
-            ++g_jce.shatterTargetsHit;
+        batchDidWork = true;
+        ++(finalStrike ? g_jce.shatterTargetsHit : g_jce.firstStrikeTargetsHit);
+
+        if (finalStrike) {
+            if (!JceReleaseCapturedEntryVip(ent, true)) {
+                JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            }
         } else {
-            // The cut could not be applied (actor vanished between resolution and the
-            // shockwave) — count it as missed instead of pretending it was hit.
-            ++g_jce.shatterMissed;
-        }
-        if (!JceReleaseCapturedEntryVip(ent, true)) {
-            JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            // Re-resolve after the native cut (it may have destroyed the actor). Only a live
+            // survivor is pinned again, extending the existing JCE pin through the final pass.
+            void* survivor = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+            if (!survivor) survivor = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
+            if (survivor && !IsEnemyDead(survivor)) {
+                ApplyPinOrPull(survivor, nowSec, kJcePinDurPhase5, false, {}, /*jceOwned=*/true);
+            }
         }
     }
 
-    if (batchDidWork) {
-        ++g_jce.shatterBatchesRun;
-    }
+    if (batchDidWork) ++g_jce.shatterBatchesRun;
 
-    // The settlement is finished once every captured entry is finalized (hit, dead, missed).
-    bool allFinalized = true;
+    // The queue is only drained when EVERY entry retired (landed cut, confirmed death or the
+    // final flush). A pending entry keeps the JCE alive so it can still be retried.
     for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
-        if (!ent.shattered) { allFinalized = false; break; }
+        if (finalStrike ? !ent.shattered : !ent.firstStrikeDone) return false;
     }
-    if (allFinalized && !g_jce.shatterExecuted) {
+    if (finalStrike) {
+        // The finisher queue drained: the Phase 5 exit may fire now. A later supplemental
+        // capture clears the flag again (see JceCaptureAndFreezeInSphere).
         g_jce.shatterExecuted = true;
-        LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu deadPre=%d missed=%d batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm totalDmgMul=%.1fx (storm=%.1fx+finisher=%.1fx)",
-               g_jce.shatterTargetsHit, g_jce.capturedEnemies.size(),
-               g_jce.shatterDeadPre, g_jce.shatterMissed, g_jce.shatterBatchesRun,
-               g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
-               g_cfg.jceAttackRadius, totalDmgMul,
-               g_cfg.jceStormTotalDmgMul, g_cfg.jceFinisherDmgMul);
-        if (g_jce.shatterMissed > 0) {
-            // One single summary line — never a per-target log spam.
-            LogMsg("JCE Phase 5 SHATTER DIAG: %d of %zu captured target(s) survived (unregistered_evicted/undamaged); deadPre=%d",
-                   g_jce.shatterMissed, g_jce.capturedEnemies.size(), g_jce.shatterDeadPre);
+        if (!g_jce.shatterLogged) {
+            g_jce.shatterLogged = true;
+            LogMsg("JCE Phase 5 DOUBLE SHATTER EXECUTED: first(targets=%d deadPre=%d missed=%d) final(targets=%d deadPre=%d missed=%d) captured=%zu batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm dmgMulPerHit=%.1fx (storm=%.1fx+finisher=%.1fx)",
+                   g_jce.firstStrikeTargetsHit, g_jce.firstStrikeDeadPre, g_jce.firstStrikeMissed,
+                   g_jce.shatterTargetsHit, g_jce.shatterDeadPre, g_jce.shatterMissed,
+                   g_jce.capturedEnemies.size(), g_jce.shatterBatchesRun,
+                   g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
+                   g_cfg.jceAttackRadius, totalDmgMul,
+                   g_cfg.jceStormTotalDmgMul, g_cfg.jceFinisherDmgMul);
         }
     }
+    return true;
 }
 
 void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
@@ -3248,11 +3422,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.silenceTriggered  = false;
             g_jce.shatterStarted    = false;
             g_jce.shatterExecuted   = false;
+            g_jce.shatterLogged     = false;
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
             g_jce.shatterDeadPre    = 0;
             g_jce.shatterMissed     = 0;
+            g_jce.firstStrikeTargetsHit = 0;
+            g_jce.firstStrikeDeadPre = 0;
+            g_jce.firstStrikeMissed  = 0;
             g_jce.lastPhase4RecaptureSec = 0.0;
             g_jce.lastPhase5RecaptureSec = 0.0;
             g_jce.flashAlpha        = 1.0f;
@@ -3309,11 +3487,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         g_jce.requireRelease    = true;
         g_jce.shatterStarted    = false;
         g_jce.shatterExecuted   = false;
+        g_jce.shatterLogged     = false;
         g_jce.shatterCursor     = 0;
         g_jce.shatterTargetsHit = 0;
         g_jce.shatterBatchesRun = 0;
         g_jce.shatterDeadPre    = 0;
         g_jce.shatterMissed     = 0;
+        g_jce.firstStrikeTargetsHit = 0;
+        g_jce.firstStrikeDeadPre = 0;
+        g_jce.firstStrikeMissed  = 0;
         g_jce.lastPhase4RecaptureSec = 0.0;
         g_jce.lastPhase5RecaptureSec = 0.0;
         g_jce.flashAlpha        = 0.85f;
@@ -3389,11 +3571,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.phaseStartSec     = nowSec;
             g_jce.shatterStarted    = false;
             g_jce.shatterExecuted   = false;
+            g_jce.shatterLogged     = false;
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
             g_jce.shatterDeadPre    = 0;
             g_jce.shatterMissed     = 0;
+            g_jce.firstStrikeTargetsHit = 0;
+            g_jce.firstStrikeDeadPre = 0;
+            g_jce.firstStrikeMissed  = 0;
             g_jce.lastPhase5RecaptureSec = nowSec;
             g_jce.clickFlash        = 1.0f;
             g_state.jcClickFlashAlpha = 1.0f;
@@ -3406,11 +3592,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
     } else if (g_jce.phase == JcePhase::ShatterFin) {
         if (!g_jce.shatterStarted && el >= 0.060) {
             g_jce.shatterStarted    = true;
+            g_jce.shatterLogged     = false;
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
             g_jce.shatterDeadPre    = 0;
             g_jce.shatterMissed     = 0;
+            g_jce.firstStrikeTargetsHit = 0;
+            g_jce.firstStrikeDeadPre = 0;
+            g_jce.firstStrikeMissed  = 0;
             g_jce.hasMoveAnchor     = false; // Release player movement lock immediately upon shatter onset!
             g_jce.lockedPlayer      = nullptr;
             g_jce.flashAlpha        = 0.92f;
@@ -3434,11 +3624,17 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
                     JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase5, /*logDiag=*/false);
                 }
             }
-            // Micro-batch settlement. The retry queue keeps every unresolved entry pending
-            // across frames; only after the bounded grace window do we give up on them.
+            // Both settlement queues run EVERY frame: the finisher of a target is released by its
+            // own 0.15s gap after its successful first hit, so neither queue has to wait for the
+            // other one to drain. The first queue always runs before the finisher queue, so the
+            // final flush of the first queue can still release the finisher in the same frame.
+            // finalFlush allows both bounded queues to drain on one low-FPS frame, in order.
             const bool graceOver = (el >= (kDurP5 + kJceShatterGraceSec));
             const size_t budget = graceOver ? static_cast<size_t>(-1) : kJceShatterBatchPerFrame;
-            JceExecutePhase5ShatterBatch(wmc, player, budget, graceOver);
+            JceExecuteShatterSettlementBatch(
+                wmc, player, /*finalStrike=*/false, budget, graceOver, nowSec);
+            JceExecuteShatterSettlementBatch(
+                wmc, player, /*finalStrike=*/true, budget, graceOver, nowSec);
         }
         if (el >= kDurP5 && g_jce.shatterExecuted) {
             g_jce.phase         = JcePhase::Recover;
@@ -5376,8 +5572,11 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         float hpBefore = 0.0f, hpMax = 0.0f, hpAfter = 0.0f;
                         ReadEnemyHealth(e, hpBefore, hpMax);
                         float spiralDmg = YamatoProgression::GetCurrentMirageBaseDamage() * b.dmgMul;
+                        // The orbiting blade position IS the landing point of this cut, so the
+                        // per-part armor can pick head / chest / abdomen from the blade height.
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, spiralDmg,
-                                              false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
+                                              false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage,
+                                              0, false, &b.pos);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         PlayMiragePierceSfx(nowSec, 0.62f, 0.050);
@@ -5568,7 +5767,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         Vec3 flatFwd = VNorm({camFwd.x, 0.0f, camFwd.z}, {0, 0, 1});
                         Vec3 vertOrig = {ep.x + flatFwd.x * 0.05f, ep.y - 2.50f, ep.z + flatFwd.z * 0.05f};
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage);
+                                              true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage,
+                                              0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         if (!stormPierceSfxPlayed) {
@@ -5586,7 +5786,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         if (b.hitCooldowns.find(ek) != b.hitCooldowns.end()) continue;
                         b.hitCooldowns[ek] = nowSec;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              false, 0.0f, 0.0f, b.pos, g_cfg.dtGainHitMirage);
+                                              false, 0.0f, 0.0f, b.pos, g_cfg.dtGainHitMirage,
+                                              0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) {
                             ApplyPinOrPull(liveAfter, nowSec, g_cfg.heavyRainPinSec, false, {});
@@ -5602,7 +5803,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         // Blistering adds a heavy stagger knockback (48.0f) instead of the light 18.0f flinch.
                         const float hitForce = (b.skillIdx == YamatoProgression::kSkillBlistering) ? 48.0f : 18.0f;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              false, hitForce, 0.0f, b.prevPos, g_cfg.dtGainHitMirage);
+                                              false, hitForce, 0.0f, b.prevPos, g_cfg.dtGainHitMirage,
+                                              0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         bool deadNow = (!liveAfter || IsEnemyDead(liveAfter));
@@ -6870,6 +7072,8 @@ void TickCombatFrame() {
                         }
                         // Horizontal impulse origin at enemy feet Y + triggerRagdoll=false + upLift=0.0f
                         // -> 100% vanilla DL1 animated small impact/stagger with zero live physics ragdoll!
+                        // The JC sphere pulse has no blade contact point, so the armor redirect
+                        // uses the chest.
                         Vec3 orig = {cp.center.x, ep.y, cp.center.z};
                         ApplyCustomCutToEnemy(wmc, player, e, cp.dmgMul, false, 0.0f,
                                               false, cp.impactForce, 0.0f,
@@ -7377,6 +7581,132 @@ void __fastcall Hook_Player_CalcFallDmg(void* player, float fallMetric) {
     if (orig) orig(player, fallMetric);
 }
 
+// Damage type of the Yamato cut pipeline (see Hook_ItemDesc_GetDamageType).
+// DamageType_Cut (1) is the only redirectable type; DamageType_Push (20) is the
+// zero-damage ragdoll activator and never redirects a body part.
+constexpr int kDmgTypeCut  = 1;
+
+// Chooses the armor bone that matches a custom-cut landing point:
+// head (8) above 84% of the body height, abdomen (2) below 48%, chest (4) in between.
+// When the body height can not be measured the chest is used.
+int SelectArmorBoneByHeight(void* enemy, const Vec3& hitPoint) {
+    Vec3 foot{}, head{};
+    if (!GetActorPos(enemy, foot) || !GetEnemyHeadPos(enemy, head)) return kArmorBoneChest;
+    const float height = std::max(0.95f, head.y - foot.y);
+    const float rel    = (hitPoint.y - foot.y) / height;
+    if (rel >= 0.84f) return kArmorBoneHead;
+    if (rel <  0.48f) return kArmorBoneAbdomen;
+    return kArmorBoneChest;
+}
+
+float __fastcall Hook_ArmorDamage(void* module, void* source, float damage, float other,
+                                  int type, uint32_t flags, int bone, int arg8,
+                                  uint8_t front, uint8_t arg10, uint8_t preview, void* out) {
+    auto orig = g_detArmorDamage.Original<FnArmorDamage>();
+    if (!orig) {
+        LogMsg("ERROR: ArmorHealthModule::Damage original unavailable; hit dropped safely");
+        return 0.0f;
+    }
+    // Untouched passthrough: original bone, original flags, original front.
+    const auto passthrough = [&](int b, uint32_t f) {
+        return orig(module, source, damage, other, type, f, b, arg8, front, arg10, preview, out);
+    };
+
+    const ArmorHitBinding hit = g_armorHit;
+
+    // ---- Exclusions ---------------------------------------------------------
+    // preview != 0 : the gamedll+0x2CAEEC preview path is never settled damage.
+    // type != Cut  : the zero-damage Push (20) and every other damage type stay untouched.
+    // no binding   : the hit did not come from a confirmed Yamato cut.
+    if (preview != 0 || type != kDmgTypeCut || hit.enemy == nullptr ||
+        !IsReadablePtr(module, kArmorModuleOwnerOff + sizeof(void*))) {
+        return passthrough(bone, flags);
+    }
+    // front > 1 is outside the front range of the original table -> pass through as-is.
+    if (front > 1) return passthrough(bone, flags);
+
+    const auto* moduleBytes = reinterpret_cast<const uint8_t*>(module);
+    void* enemy = *reinterpret_cast<void* const*>(moduleBytes + kArmorModuleOwnerOff);
+    if (!IsReadablePtr(enemy, 0x20) || enemy != hit.enemy ||
+        !IsDemolisherArmorTarget(enemy)) {
+        return passthrough(bone, flags);
+    }
+    if (hit.kind == ArmorHitKind::CustomCut) {
+        // A custom cut only redirects inside its own Cut pass (pass 2). Pass 1 is the
+        // zero-damage Push and is excluded here and additionally suspended at the call site.
+        if (!g_inYamatoCustomCut || g_hitCtx.pass != 2) return passthrough(bone, flags);
+    }
+
+    // ---- Original bone -> armor slot ----------------------------------------
+    const auto* table = reinterpret_cast<const int*>(g_gameBase + RVA_GAME_ARMOR_BONE_TABLE);
+    if (!IsReadablePtr(table, kArmorBoneTableStride * 2 * sizeof(int))) {
+        return passthrough(bone, flags);
+    }
+    int nativeSlot   = -1;
+    bool hasNativeSlot = false;
+    if (bone >= 0 && bone < kArmorBoneTableStride) {
+        nativeSlot    = table[front * kArmorBoneTableStride + bone];
+        hasNativeSlot = (nativeSlot >= kArmorSlotMin && nativeSlot <= kArmorSlotMax);
+    }
+
+    int redirectBone = bone;
+    if (hit.kind == ArmorHitKind::NativeMelee) {
+        // Native hit: keep the original body part; only a missing part falls back to the chest.
+        if (!hasNativeSlot) redirectBone = kArmorBoneChest;
+    } else if (hit.hasHitPoint) {
+        // Custom cut with a reliable landing point: aim at head / chest / abdomen.
+        redirectBone = SelectArmorBoneByHeight(enemy, hit.hitPoint);
+    } else {
+        // No reliable landing point (JC sphere, JCE strikes, area pulses): chest.
+        redirectBone = kArmorBoneChest;
+    }
+
+    int selectedSlot = table[front * kArmorBoneTableStride + redirectBone];
+    if (selectedSlot < kArmorSlotMin || selectedSlot > kArmorSlotMax) {
+        // The aimed part carries no armor plate -> fall back to the chest.
+        redirectBone  = kArmorBoneChest;
+        selectedSlot  = table[front * kArmorBoneTableStride + kArmorBoneChest];
+        if (selectedSlot < kArmorSlotMin || selectedSlot > kArmorSlotMax) {
+            return passthrough(bone, flags);  // no per-part armor at all -> vanilla behavior
+        }
+    }
+
+    // The per-slot float is only addressed for a slot that really exists (0..12).
+    const bool  hasSlot     = (selectedSlot >= kArmorSlotMin && selectedSlot <= kArmorSlotMax);
+    const void* slotAddress  = hasSlot
+        ? (moduleBytes + kArmorModuleSlotArrayOff + 4 * static_cast<size_t>(selectedSlot))
+        : nullptr;
+    const bool  hasSlotData = hasSlot && IsReadablePtr(slotAddress, sizeof(float));
+    const bool  hasTotal    = IsReadablePtr(moduleBytes + kArmorModuleTotalOff, sizeof(float));
+    const float totalBefore = hasTotal
+        ? *reinterpret_cast<const float*>(moduleBytes + kArmorModuleTotalOff) : 0.0f;
+    const float slotBefore  = hasSlotData
+        ? *reinterpret_cast<const float*>(slotAddress) : 0.0f;
+
+    // ---- Exactly one original call ------------------------------------------
+    // No armor/health/IgnoreArmor write is performed here: only the resolved body part
+    // and the native 0x500 skip bits are changed. The original front value is kept.
+    const float result = orig(module, source, damage, other, type, flags & ~uint32_t(0x500),
+                              redirectBone, arg8, front, arg10, preview, out);
+
+    // ---- Logging --------------------------------------------------------------
+    // Include unchanged chest hits so a zero armor delta can be diagnosed in game.
+    if (hasTotal && hasSlotData) {
+        static std::atomic<uint32_t> s_armorLogCount{0};   // thread-safe budget
+        const uint32_t seq = s_armorLogCount.fetch_add(1, std::memory_order_relaxed);
+        if (seq < 256 && IsReadablePtr(module, kArmorModuleReadBytes) &&
+            *reinterpret_cast<void* const*>(moduleBytes + kArmorModuleOwnerOff) == enemy) {
+            const float totalAfter = *reinterpret_cast<const float*>(moduleBytes + kArmorModuleTotalOff);
+            const float slotAfter = *reinterpret_cast<const float*>(slotAddress);
+            LogMsg("Yamato armor: enemy=%p kind=%d bone=%d->%d front=%u slot=%d part=%.2f->%.2f total=%.2f->%.2f flags=%X preview=%u",
+                   enemy, static_cast<int>(hit.kind), bone, redirectBone, static_cast<unsigned>(front),
+                   selectedSlot, slotBefore, slotAfter, totalBefore, totalAfter, flags,
+                   static_cast<unsigned>(preview));
+        }
+    }
+    return result;
+}
+
 void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
     if (IsJcePlayerInvulnerable()) {
         void* lp = GetLocalPlayer();
@@ -7400,7 +7730,29 @@ void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
         dmgType        = *reinterpret_cast<const int32_t*>(di + 0x3C);
     }
 
-    g_detTakeDamage.Original<FnTakeDamage>()(controlObj, dmgInfo);
+    void* localPlayerForHit = GetLocalPlayer();
+    void* localPlayerGsForHit = IsValidPtr(localPlayerForHit)
+        ? reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(localPlayerForHit) + 0x28)
+        : nullptr;
+    // A custom cut already owns the binding (armed by ApplyCustomCutToEnemy): a re-entrant
+    // damage event inside that cut must inherit it and must never arm a second one.
+    const bool insideYamatoCustomCut = g_inYamatoCustomCut && g_hitCtx.pass == 2;
+    const bool nativeYamatoCut = !insideYamatoCustomCut && isEnemyAI && hpBefore > 0.01f &&
+        dmgType == kDmgTypeCut && attackerGSObj != nullptr && attackerGSObj == localPlayerGsForHit &&
+        IsYamatoDesc(GetEquippedWeapon(localPlayerForHit));
+    {
+        // Native Yamato cut   -> arm the binding for this damage event.
+        // Inside a custom cut -> keep the live binding untouched.
+        // Any other damage    -> suspend the binding, so a nested NON-Yamato hit on the
+        //                         same target can not inherit the Yamato armor redirect.
+        const ArmorBindMode mode = nativeYamatoCut ? ArmorBindMode::Publish
+                             : insideYamatoCustomCut ? ArmorBindMode::Inherit
+                                                     : ArmorBindMode::Suspend;
+        ScopedArmorHitBinding armorGuard(mode,
+                                         nativeYamatoCut ? reinterpret_cast<void*>(enemy) : nullptr,
+                                         ArmorHitKind::NativeMelee, false, {});
+        g_detTakeDamage.Original<FnTakeDamage>()(controlObj, dmgInfo);
+    }
 
     if (!isEnemyAI || hpBefore <= 0.01f) return;
 
@@ -7956,6 +8308,19 @@ bool Install() {
     bool takeDmgOk = g_detTakeDamage.Install(
         pTakeDmg, reinterpret_cast<void*>(&Hook_TakeDamage), 17, sigTakeDmg, sizeof(sigTakeDmg), true);
 
+    // ArmorHealthModule::Damage: exact 15-byte, whole-instruction, non-RIP prologue.
+    static const uint8_t sigArmorDamage[15] = {
+        0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0xF3,0x0F,0x11,0x50,0x18,0x55,0x56,0x57
+    };
+    bool armorDmgOk = g_detArmorDamage.Install(
+        reinterpret_cast<void*>(g_gameBase + RVA_GAME_ARMOR_DAMAGE),
+        reinterpret_cast<void*>(&Hook_ArmorDamage), 15, sigArmorDamage, sizeof(sigArmorDamage), true);
+    LogMsg("Hook ArmorHealthModule::Damage -> ok=%d chained=%d (gamedll+0x00279AF0)",
+           armorDmgOk ? 1 : 0, g_detArmorDamage.IsChained() ? 1 : 0);
+    if (!armorDmgOk) {
+        LogMsg("ERROR: ArmorHealthModule::Damage hook failed (signature/target); per-part armor disabled, vanilla behavior retained");
+    }
+
     // Hook CameraFPPDI::Update (chainable so dl1-agent-debug if present coexists cleanly!)
     static const uint8_t sigFppCamUpd[14] = {0x48,0x8B,0xC4,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00,0x48,0x8B,0xF9};
     bool fppCamOk = g_detFppCamUpdate.Install(
@@ -8204,6 +8569,7 @@ void Uninstall() {
     g_detGetMaxHealth.Uninstall();
     g_detCalcFallDmg.Uninstall();
     g_detFppCamUpdate.Uninstall();
+    g_detArmorDamage.Uninstall();
     g_detTakeDamage.Uninstall();
     g_detHudEnemyHp.Uninstall();
     g_detCraftItem.Uninstall();
