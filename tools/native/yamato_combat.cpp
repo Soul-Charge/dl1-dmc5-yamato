@@ -78,6 +78,7 @@ constexpr uintptr_t RVA_GAME_FPP_CAM_UPDATE    = 0x003431D0; // CameraFPPDI::Upd
 constexpr uintptr_t RVA_GAME_CALC_FALL_DMG     = 0x00BD7C00; // PlayerDI::CalcFallDmg (20B non-RIP prologue)
 constexpr uintptr_t RVA_GAME_PLAYER_MAX_HEALTH = 0x00BA7170; // PlayerDI::GetMaxHealth(this, int32_t) (16B non-RIP prologue)
 constexpr uintptr_t RVA_GAME_NGPLUS_FLAG       = 0x01C11F8F; // uint8_t NG+ active flag (fallback probe)
+constexpr uintptr_t RVA_GAME_ARMOR_DAMAGE      = 0x00279AF0; // ArmorHealthModule::Damage (15B non-RIP prologue)
 
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP1 = 0x00BB5811;
 constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP2 = 0x00BB5961;
@@ -119,6 +120,9 @@ using FnTakeDamage          = void        (__fastcall*)(void* ctrlObj, const voi
 using FnSetVisible          = void        (__fastcall*)(void* uiObj, bool vis);
 using FnCalcFallDmg         = void        (__fastcall*)(void* player, float fallMetric);
 using FnGetMaxHealth        = float       (__fastcall*)(void* player, int32_t param);
+using FnArmorDamage         = float       (__fastcall*)(void* module, void* source, float damage, float other,
+                                                        int type, uint32_t flags, int bone, int arg8,
+                                                        uint8_t front, uint8_t arg10, uint8_t preview, void* out);
 
 using FnSpatialSphere       = void        (__fastcall*)(void* spatialMgr, int mask, const float* sphere4, TtlPtrVec* out);
 using FnApplyShockwaveHit   = void        (__fastcall*)(void* wmc, void* target, void* desc, float dmgMul, const Vec3* origin);
@@ -263,6 +267,7 @@ ChainDetour64 g_detItemGetDamage;
 ChainDetour64 g_detCraftItem;
 ChainDetour64 g_detHudEnemyHp;
 ChainDetour64 g_detTakeDamage;
+ChainDetour64 g_detArmorDamage;
 ChainDetour64 g_detFppCamUpdate;
 ChainDetour64 g_detLoadSavedState;
 ChainDetour64 g_detCalcFallDmg;
@@ -1688,6 +1693,70 @@ struct HitOverrideScope {
     float fixedDmgVal = 0.0f;
 } g_hitCtx;
 
+// ---------------------------------------------------------------------------
+// Per-part armor redirect (Demolisher / armored family)
+// ---------------------------------------------------------------------------
+// Original gamedll bone->slot mapping table (gamedll+0x139DBB0): int[52].
+// The ORIGINAL index order is  table[front * 26 + bone]  (NOT bone*2+front).
+//   front : 0..1      (attack direction selector)
+//   bone  : 0..25     (body bone index)
+//   value : armor slot 0..12, or -1 when that bone carries no armor plate.
+constexpr uintptr_t RVA_GAME_ARMOR_BONE_TABLE  = 0x0139DBB0;
+constexpr int      kArmorBoneTableStride      = 26;
+constexpr int      kArmorSlotMin               = 0;
+constexpr int      kArmorSlotMax               = 12;
+// Bone indices of the three armor parts the Yamato can aim at.
+constexpr int      kArmorBoneHead              = 8;   // head
+constexpr int      kArmorBoneChest             = 4;   // chest
+constexpr int      kArmorBoneAbdomen           = 2;   // abdomen
+// ArmorHealthModule layout: +0x40 owner enemy, +0x120 total armor,
+// +0x158 float[13] per-slot armor (slots 0..12).
+constexpr size_t   kArmorModuleOwnerOff        = 0x40;
+constexpr size_t   kArmorModuleTotalOff        = 0x120;
+constexpr size_t   kArmorModuleSlotArrayOff    = 0x158;
+constexpr size_t   kArmorModuleReadBytes       =
+    kArmorModuleSlotArrayOff + (kArmorSlotMax + 1) * sizeof(float);   // 0x18C
+
+// One synchronous Yamato hit owns one exact target. The binding is thread-local
+// and strictly scoped: it lives for exactly one damage event.
+enum class ArmorHitKind : uint8_t { CustomCut, NativeMelee };
+enum class ArmorBindMode : uint8_t {
+    Publish,   // arm the binding (only when no binding is live yet)
+    Inherit,   // keep the live binding untouched (re-entrant call inside the same cut)
+    Suspend,   // drop the live binding (nested NON-Yamato damage event on the same target)
+};
+struct ArmorHitBinding {
+    void*        enemy = nullptr;   // nullptr => no binding is live
+    ArmorHitKind kind = ArmorHitKind::CustomCut;
+    bool         hasHitPoint = false;
+    Vec3         hitPoint = {};
+};
+thread_local ArmorHitBinding g_armorHit;
+
+class ScopedArmorHitBinding {
+public:
+    ScopedArmorHitBinding(ArmorBindMode mode, void* enemy, ArmorHitKind kind,
+                          bool hasHitPoint, const Vec3& hitPoint)
+        : prev_(g_armorHit) {
+        if (mode == ArmorBindMode::Inherit) {
+            return;                                     // outer binding stays live
+        }
+        if (mode == ArmorBindMode::Suspend) {
+            g_armorHit = ArmorHitBinding{};              // nested non-Yamato hit: no redirect
+            return;
+        }
+        // Publish: never overwrite a live binding, so a re-entrant event can not hijack it.
+        if (prev_.enemy != nullptr || !IsReadablePtr(enemy, 0x20)) return;
+        g_armorHit.enemy = enemy;
+        g_armorHit.kind = kind;
+        g_armorHit.hasHitPoint = hasHitPoint;
+        g_armorHit.hitPoint = hitPoint;
+    }
+    ~ScopedArmorHitBinding() { g_armorHit = prev_; }
+private:
+    ArmorHitBinding prev_;
+};
+
 // =========================================================================
 // Progression Engine Probes (Survivor Level, Legend Cancellation, Enemy AI,
 // Kill Attribution <= 0.25s, Cutscene/Freeze Gate — Verified DL1 Steam 1.55)
@@ -1855,6 +1924,29 @@ uintptr_t SafeReadHealthModPtr(void* enemy) {
     return *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(enemy) + 0xCE8);
 }
 
+// Demolisher (armored) family detection. Single source of truth for BOTH the orb
+// attribution table and the per-part armor hook, so the two can never drift apart.
+// Mirrors the family rules verified for gamedll_x64_rwdi.dll (Steam 1.55).
+bool IsDemolisherFamilyEnemy(void* enemy, uint32_t logicRva, int32_t hudType,
+                              const char* preset, const char* modPreset) {
+    if (logicRva == RVA_VTBL_HUMAN_LOGIC_MOD) return false; // real humans never carry armor
+    if (logicRva == RVA_VTBL_ARMORED_LOGIC_MOD) return true;
+    if (hudType == 11) return true;
+    if (StartsWithICase(preset, "armored")) return true;
+    if (SafeHasAIModule(enemy, 0x0D90)) return true;
+    if (!modPreset) return false;
+    return std::strcmp(modPreset, "7") == 0 || std::strcmp(modPreset, "14") == 0;
+}
+
+bool IsDemolisherArmorTarget(void* enemy) {
+    if (!IsReadablePtr(enemy, 0xD98)) return false;
+    const uint32_t logicRva = SafeReadAIModuleVtblRva(enemy, 0x0D58);
+    const int32_t  hudType  = SafeReadEAIHudType(enemy);
+    const char*    preset   = SafeReadTtlStringAt(enemy, 0x0B18, nullptr);
+    const char*    modPreset= SafeReadTtlStringAt(enemy, 0x0B28, nullptr);
+    return IsDemolisherFamilyEnemy(enemy, logicRva, hudType, preset, modPreset);
+}
+
 struct YamatoHitAttribRecord {
     double                              lastYamatoHitSec = 0.0;
     uintptr_t                           healthMod        = 0;
@@ -1932,9 +2024,7 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
          !StartsWithICase(rec.preset, "armored"));
 
     const bool isDemolisherFamily = !isHumanAI &&
-        (logicRva == RVA_VTBL_ARMORED_LOGIC_MOD || rec.hudType == 11 ||
-         StartsWithICase(rec.preset, "armored") || SafeHasAIModule(enemy, 0x0D90) ||
-         std::strcmp(rec.modPreset, "7") == 0 || std::strcmp(rec.modPreset, "14") == 0);
+        IsDemolisherFamilyEnemy(enemy, rec.logicRva, rec.hudType, rec.preset, rec.modPreset);
 
     const bool isVolatileFamily = !isHumanAI &&
         (logicRva == RVA_VTBL_VOLATILE_MOD || rec.hudType == 5 ||
@@ -2326,7 +2416,8 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                            bool fixedDamageMode, float fixedDamageAmount,
                            bool triggerRagdoll, float ragdollForce, float ragdollUpLift,
                            const Vec3& impulseOrigin, float dtRewardRunes,
-                           uintptr_t expectedHealthMod = 0, bool allowUnregisteredFallback = false) {
+                           uintptr_t expectedHealthMod = 0, bool allowUnregisteredFallback = false,
+                           const Vec3* armorHitPoint = nullptr) {
     if (!g_fnApplyShockwave || !IsValidPtr(wmc) || !IsValidPtr(player) || !IsValidPtr(enemy)) return false;
 
     // Single re-resolution policy for every internal resolve step (registry first; the safe
@@ -2380,16 +2471,21 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
     }
 
     bool applied = false;
+    const bool armorBindingEligible = IsYamatoDesc(weaponDesc);
     {
         ScopedYamatoCutFlag cutGuard;
         if (triggerRagdoll) {
-            // Pass 1: DamageType_Push (20) with 0 damage -> activates live zombie Ragdoll cleanly
-            // ONLY if not already ragdolled (avoids re-slamming live ragdolls mid-PABlender stand-up blend!)
+            // Pass 1: zero-damage Push (20) activates ragdoll. It is a PUSH, not a Cut:
+            // it never carries damage and must never inherit or publish an armor binding.
             if (!IsTargetRagdollActive(enemy)) {
                 g_hitCtx.pass      = 1;
                 g_hitCtx.forceVal  = ragdollForce;
                 g_hitCtx.upLiftVal = ragdollUpLift;
-                g_fnApplyShockwave(wmc, enemy, weaponDesc, 0.0f, &impulseOrigin);
+                {
+                    ScopedArmorHitBinding armorSuspend(ArmorBindMode::Suspend, nullptr,
+                                                        ArmorHitKind::CustomCut, false, {});
+                    g_fnApplyShockwave(wmc, enemy, weaponDesc, 0.0f, &impulseOrigin);
+                }
             }
 
             // Re-validate against AIManager in case Pass 1 synchronously destroyed the enemy!
@@ -2400,7 +2496,13 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
                 g_hitCtx.pass      = 2;
                 g_hitCtx.forceVal  = inRag ? 0.0f : ragdollForce;
                 g_hitCtx.upLiftVal = 0.0f;
-                g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+                {
+                    ScopedArmorHitBinding armorGuard(
+                        armorBindingEligible ? ArmorBindMode::Publish : ArmorBindMode::Suspend,
+                        enemy, ArmorHitKind::CustomCut,
+                        armorHitPoint != nullptr, armorHitPoint ? *armorHitPoint : Vec3{});
+                    g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+                }
                 applied = true;
             }
         } else {
@@ -2408,7 +2510,13 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
             g_hitCtx.pass      = 2;
             g_hitCtx.forceVal  = ragdollForce; // 0.0f keeps enemy right inside sphere!
             g_hitCtx.upLiftVal = 0.0f;
-            g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            {
+                ScopedArmorHitBinding armorGuard(
+                    armorBindingEligible ? ArmorBindMode::Publish : ArmorBindMode::Suspend,
+                    enemy, ArmorHitKind::CustomCut,
+                    armorHitPoint != nullptr, armorHitPoint ? *armorHitPoint : Vec3{});
+                g_fnApplyShockwave(wmc, enemy, weaponDesc, mulToPass, &impulseOrigin);
+            }
             applied = true;
         }
         g_hitCtx.pass = 0;
@@ -3183,6 +3291,8 @@ static bool JceExecuteShatterSettlementBatch(void* wmc, void* player, bool final
         // First hit: slash only (triggerRagdoll=false + zero force) -> the victim is NOT
         // launched out of the JCE sphere and takes the same damage as the finisher.
         // Finisher: unchanged, the original ragdoll blend and the original force.
+        // The JCE sphere has no per-target landing point (the victim is frozen inside the
+        // sphere), so no armor hit point is passed and the armor redirect uses the chest.
         const bool applied = finalStrike
             ? ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
                                     true, g_cfg.jceFinisherForce, 115.0f,
@@ -5462,8 +5572,11 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         float hpBefore = 0.0f, hpMax = 0.0f, hpAfter = 0.0f;
                         ReadEnemyHealth(e, hpBefore, hpMax);
                         float spiralDmg = YamatoProgression::GetCurrentMirageBaseDamage() * b.dmgMul;
+                        // The orbiting blade position IS the landing point of this cut, so the
+                        // per-part armor can pick head / chest / abdomen from the blade height.
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, spiralDmg,
-                                              false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
+                                              false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage,
+                                              0, false, &b.pos);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         PlayMiragePierceSfx(nowSec, 0.62f, 0.050);
@@ -5654,7 +5767,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         Vec3 flatFwd = VNorm({camFwd.x, 0.0f, camFwd.z}, {0, 0, 1});
                         Vec3 vertOrig = {ep.x + flatFwd.x * 0.05f, ep.y - 2.50f, ep.z + flatFwd.z * 0.05f};
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage);
+                                              true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage,
+                                              0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         if (!stormPierceSfxPlayed) {
@@ -5672,7 +5786,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         if (b.hitCooldowns.find(ek) != b.hitCooldowns.end()) continue;
                         b.hitCooldowns[ek] = nowSec;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              false, 0.0f, 0.0f, b.pos, g_cfg.dtGainHitMirage);
+                                              false, 0.0f, 0.0f, b.pos, g_cfg.dtGainHitMirage,
+                                              0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) {
                             ApplyPinOrPull(liveAfter, nowSec, g_cfg.heavyRainPinSec, false, {});
@@ -5688,7 +5803,8 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         // Blistering adds a heavy stagger knockback (48.0f) instead of the light 18.0f flinch.
                         const float hitForce = (b.skillIdx == YamatoProgression::kSkillBlistering) ? 48.0f : 18.0f;
                         ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
-                                              false, hitForce, 0.0f, b.prevPos, g_cfg.dtGainHitMirage);
+                                              false, hitForce, 0.0f, b.prevPos, g_cfg.dtGainHitMirage,
+                                              0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
                         if (liveAfter) ReadEnemyHealth(liveAfter, hpAfter, hpMax);
                         bool deadNow = (!liveAfter || IsEnemyDead(liveAfter));
@@ -6956,6 +7072,8 @@ void TickCombatFrame() {
                         }
                         // Horizontal impulse origin at enemy feet Y + triggerRagdoll=false + upLift=0.0f
                         // -> 100% vanilla DL1 animated small impact/stagger with zero live physics ragdoll!
+                        // The JC sphere pulse has no blade contact point, so the armor redirect
+                        // uses the chest.
                         Vec3 orig = {cp.center.x, ep.y, cp.center.z};
                         ApplyCustomCutToEnemy(wmc, player, e, cp.dmgMul, false, 0.0f,
                                               false, cp.impactForce, 0.0f,
@@ -7463,6 +7581,132 @@ void __fastcall Hook_Player_CalcFallDmg(void* player, float fallMetric) {
     if (orig) orig(player, fallMetric);
 }
 
+// Damage type of the Yamato cut pipeline (see Hook_ItemDesc_GetDamageType).
+// DamageType_Cut (1) is the only redirectable type; DamageType_Push (20) is the
+// zero-damage ragdoll activator and never redirects a body part.
+constexpr int kDmgTypeCut  = 1;
+
+// Chooses the armor bone that matches a custom-cut landing point:
+// head (8) above 84% of the body height, abdomen (2) below 48%, chest (4) in between.
+// When the body height can not be measured the chest is used.
+int SelectArmorBoneByHeight(void* enemy, const Vec3& hitPoint) {
+    Vec3 foot{}, head{};
+    if (!GetActorPos(enemy, foot) || !GetEnemyHeadPos(enemy, head)) return kArmorBoneChest;
+    const float height = std::max(0.95f, head.y - foot.y);
+    const float rel    = (hitPoint.y - foot.y) / height;
+    if (rel >= 0.84f) return kArmorBoneHead;
+    if (rel <  0.48f) return kArmorBoneAbdomen;
+    return kArmorBoneChest;
+}
+
+float __fastcall Hook_ArmorDamage(void* module, void* source, float damage, float other,
+                                  int type, uint32_t flags, int bone, int arg8,
+                                  uint8_t front, uint8_t arg10, uint8_t preview, void* out) {
+    auto orig = g_detArmorDamage.Original<FnArmorDamage>();
+    if (!orig) {
+        LogMsg("ERROR: ArmorHealthModule::Damage original unavailable; hit dropped safely");
+        return 0.0f;
+    }
+    // Untouched passthrough: original bone, original flags, original front.
+    const auto passthrough = [&](int b, uint32_t f) {
+        return orig(module, source, damage, other, type, f, b, arg8, front, arg10, preview, out);
+    };
+
+    const ArmorHitBinding hit = g_armorHit;
+
+    // ---- Exclusions ---------------------------------------------------------
+    // preview != 0 : the gamedll+0x2CAEEC preview path is never settled damage.
+    // type != Cut  : the zero-damage Push (20) and every other damage type stay untouched.
+    // no binding   : the hit did not come from a confirmed Yamato cut.
+    if (preview != 0 || type != kDmgTypeCut || hit.enemy == nullptr ||
+        !IsReadablePtr(module, kArmorModuleOwnerOff + sizeof(void*))) {
+        return passthrough(bone, flags);
+    }
+    // front > 1 is outside the front range of the original table -> pass through as-is.
+    if (front > 1) return passthrough(bone, flags);
+
+    const auto* moduleBytes = reinterpret_cast<const uint8_t*>(module);
+    void* enemy = *reinterpret_cast<void* const*>(moduleBytes + kArmorModuleOwnerOff);
+    if (!IsReadablePtr(enemy, 0x20) || enemy != hit.enemy ||
+        !IsDemolisherArmorTarget(enemy)) {
+        return passthrough(bone, flags);
+    }
+    if (hit.kind == ArmorHitKind::CustomCut) {
+        // A custom cut only redirects inside its own Cut pass (pass 2). Pass 1 is the
+        // zero-damage Push and is excluded here and additionally suspended at the call site.
+        if (!g_inYamatoCustomCut || g_hitCtx.pass != 2) return passthrough(bone, flags);
+    }
+
+    // ---- Original bone -> armor slot ----------------------------------------
+    const auto* table = reinterpret_cast<const int*>(g_gameBase + RVA_GAME_ARMOR_BONE_TABLE);
+    if (!IsReadablePtr(table, kArmorBoneTableStride * 2 * sizeof(int))) {
+        return passthrough(bone, flags);
+    }
+    int nativeSlot   = -1;
+    bool hasNativeSlot = false;
+    if (bone >= 0 && bone < kArmorBoneTableStride) {
+        nativeSlot    = table[front * kArmorBoneTableStride + bone];
+        hasNativeSlot = (nativeSlot >= kArmorSlotMin && nativeSlot <= kArmorSlotMax);
+    }
+
+    int redirectBone = bone;
+    if (hit.kind == ArmorHitKind::NativeMelee) {
+        // Native hit: keep the original body part; only a missing part falls back to the chest.
+        if (!hasNativeSlot) redirectBone = kArmorBoneChest;
+    } else if (hit.hasHitPoint) {
+        // Custom cut with a reliable landing point: aim at head / chest / abdomen.
+        redirectBone = SelectArmorBoneByHeight(enemy, hit.hitPoint);
+    } else {
+        // No reliable landing point (JC sphere, JCE strikes, area pulses): chest.
+        redirectBone = kArmorBoneChest;
+    }
+
+    int selectedSlot = table[front * kArmorBoneTableStride + redirectBone];
+    if (selectedSlot < kArmorSlotMin || selectedSlot > kArmorSlotMax) {
+        // The aimed part carries no armor plate -> fall back to the chest.
+        redirectBone  = kArmorBoneChest;
+        selectedSlot  = table[front * kArmorBoneTableStride + kArmorBoneChest];
+        if (selectedSlot < kArmorSlotMin || selectedSlot > kArmorSlotMax) {
+            return passthrough(bone, flags);  // no per-part armor at all -> vanilla behavior
+        }
+    }
+
+    // The per-slot float is only addressed for a slot that really exists (0..12).
+    const bool  hasSlot     = (selectedSlot >= kArmorSlotMin && selectedSlot <= kArmorSlotMax);
+    const void* slotAddress  = hasSlot
+        ? (moduleBytes + kArmorModuleSlotArrayOff + 4 * static_cast<size_t>(selectedSlot))
+        : nullptr;
+    const bool  hasSlotData = hasSlot && IsReadablePtr(slotAddress, sizeof(float));
+    const bool  hasTotal    = IsReadablePtr(moduleBytes + kArmorModuleTotalOff, sizeof(float));
+    const float totalBefore = hasTotal
+        ? *reinterpret_cast<const float*>(moduleBytes + kArmorModuleTotalOff) : 0.0f;
+    const float slotBefore  = hasSlotData
+        ? *reinterpret_cast<const float*>(slotAddress) : 0.0f;
+
+    // ---- Exactly one original call ------------------------------------------
+    // No armor/health/IgnoreArmor write is performed here: only the resolved body part
+    // and the native 0x500 skip bits are changed. The original front value is kept.
+    const float result = orig(module, source, damage, other, type, flags & ~uint32_t(0x500),
+                              redirectBone, arg8, front, arg10, preview, out);
+
+    // ---- Logging --------------------------------------------------------------
+    // Include unchanged chest hits so a zero armor delta can be diagnosed in game.
+    if (hasTotal && hasSlotData) {
+        static std::atomic<uint32_t> s_armorLogCount{0};   // thread-safe budget
+        const uint32_t seq = s_armorLogCount.fetch_add(1, std::memory_order_relaxed);
+        if (seq < 256 && IsReadablePtr(module, kArmorModuleReadBytes) &&
+            *reinterpret_cast<void* const*>(moduleBytes + kArmorModuleOwnerOff) == enemy) {
+            const float totalAfter = *reinterpret_cast<const float*>(moduleBytes + kArmorModuleTotalOff);
+            const float slotAfter = *reinterpret_cast<const float*>(slotAddress);
+            LogMsg("Yamato armor: enemy=%p kind=%d bone=%d->%d front=%u slot=%d part=%.2f->%.2f total=%.2f->%.2f flags=%X preview=%u",
+                   enemy, static_cast<int>(hit.kind), bone, redirectBone, static_cast<unsigned>(front),
+                   selectedSlot, slotBefore, slotAfter, totalBefore, totalAfter, flags,
+                   static_cast<unsigned>(preview));
+        }
+    }
+    return result;
+}
+
 void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
     if (IsJcePlayerInvulnerable()) {
         void* lp = GetLocalPlayer();
@@ -7486,7 +7730,29 @@ void __fastcall Hook_TakeDamage(void* controlObj, const void* dmgInfo) {
         dmgType        = *reinterpret_cast<const int32_t*>(di + 0x3C);
     }
 
-    g_detTakeDamage.Original<FnTakeDamage>()(controlObj, dmgInfo);
+    void* localPlayerForHit = GetLocalPlayer();
+    void* localPlayerGsForHit = IsValidPtr(localPlayerForHit)
+        ? reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(localPlayerForHit) + 0x28)
+        : nullptr;
+    // A custom cut already owns the binding (armed by ApplyCustomCutToEnemy): a re-entrant
+    // damage event inside that cut must inherit it and must never arm a second one.
+    const bool insideYamatoCustomCut = g_inYamatoCustomCut && g_hitCtx.pass == 2;
+    const bool nativeYamatoCut = !insideYamatoCustomCut && isEnemyAI && hpBefore > 0.01f &&
+        dmgType == kDmgTypeCut && attackerGSObj != nullptr && attackerGSObj == localPlayerGsForHit &&
+        IsYamatoDesc(GetEquippedWeapon(localPlayerForHit));
+    {
+        // Native Yamato cut   -> arm the binding for this damage event.
+        // Inside a custom cut -> keep the live binding untouched.
+        // Any other damage    -> suspend the binding, so a nested NON-Yamato hit on the
+        //                         same target can not inherit the Yamato armor redirect.
+        const ArmorBindMode mode = nativeYamatoCut ? ArmorBindMode::Publish
+                             : insideYamatoCustomCut ? ArmorBindMode::Inherit
+                                                     : ArmorBindMode::Suspend;
+        ScopedArmorHitBinding armorGuard(mode,
+                                         nativeYamatoCut ? reinterpret_cast<void*>(enemy) : nullptr,
+                                         ArmorHitKind::NativeMelee, false, {});
+        g_detTakeDamage.Original<FnTakeDamage>()(controlObj, dmgInfo);
+    }
 
     if (!isEnemyAI || hpBefore <= 0.01f) return;
 
@@ -8042,6 +8308,19 @@ bool Install() {
     bool takeDmgOk = g_detTakeDamage.Install(
         pTakeDmg, reinterpret_cast<void*>(&Hook_TakeDamage), 17, sigTakeDmg, sizeof(sigTakeDmg), true);
 
+    // ArmorHealthModule::Damage: exact 15-byte, whole-instruction, non-RIP prologue.
+    static const uint8_t sigArmorDamage[15] = {
+        0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0xF3,0x0F,0x11,0x50,0x18,0x55,0x56,0x57
+    };
+    bool armorDmgOk = g_detArmorDamage.Install(
+        reinterpret_cast<void*>(g_gameBase + RVA_GAME_ARMOR_DAMAGE),
+        reinterpret_cast<void*>(&Hook_ArmorDamage), 15, sigArmorDamage, sizeof(sigArmorDamage), true);
+    LogMsg("Hook ArmorHealthModule::Damage -> ok=%d chained=%d (gamedll+0x00279AF0)",
+           armorDmgOk ? 1 : 0, g_detArmorDamage.IsChained() ? 1 : 0);
+    if (!armorDmgOk) {
+        LogMsg("ERROR: ArmorHealthModule::Damage hook failed (signature/target); per-part armor disabled, vanilla behavior retained");
+    }
+
     // Hook CameraFPPDI::Update (chainable so dl1-agent-debug if present coexists cleanly!)
     static const uint8_t sigFppCamUpd[14] = {0x48,0x8B,0xC4,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00,0x48,0x8B,0xF9};
     bool fppCamOk = g_detFppCamUpdate.Install(
@@ -8290,6 +8569,7 @@ void Uninstall() {
     g_detGetMaxHealth.Uninstall();
     g_detCalcFallDmg.Uninstall();
     g_detFppCamUpdate.Uninstall();
+    g_detArmorDamage.Uninstall();
     g_detTakeDamage.Uninstall();
     g_detHudEnemyHp.Uninstall();
     g_detCraftItem.Uninstall();
