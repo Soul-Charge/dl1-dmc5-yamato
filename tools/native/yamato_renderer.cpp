@@ -5165,14 +5165,81 @@ void RenderFrame(IDXGISwapChain* sc) {
     g_inOurRender = false;
 }
 
+thread_local bool g_inPresentHook = false;
+thread_local bool g_inResizeHook  = false;
+
+bool IsYamatoGameMainWindowReady(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+bool WaitForYamatoGameMainWindow(DWORD timeoutMs) {
+    const DWORD pollMs = 100;
+    DWORD waited = 0;
+    while (waited <= timeoutMs) {
+        HWND hwnd = FindWindowA("techland_game_class", nullptr);
+        if (IsYamatoGameMainWindowReady(hwnd)) {
+            LogMsg("DX11 game main window ready (hwnd=%p) after %lu ms",
+                   static_cast<void*>(hwnd), static_cast<unsigned long>(waited));
+            return true;
+        }
+        Sleep(pollMs);
+        waited += pollMs;
+    }
+    LogMsg("DX11 game main window wait timed out after %lu ms; proceeding",
+           static_cast<unsigned long>(timeoutMs));
+    return false;
+}
+
+void** TryReadSharedSwapChainVTable() {
+    char buf[64] = {};
+    DWORD n = GetEnvironmentVariableA("DL1_MOD_DXGI_VTBL", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return nullptr;
+    unsigned long pid = 0;
+    unsigned long long ptr = 0;
+    if (std::sscanf(buf, "%lu:%llx", &pid, &ptr) != 2) return nullptr;
+    if (pid != GetCurrentProcessId() || ptr == 0) return nullptr;
+    void* raw = reinterpret_cast<void*>(static_cast<uintptr_t>(ptr));
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(raw, &mbi, sizeof(mbi))) return nullptr;
+    if (mbi.State != MEM_COMMIT) return nullptr;
+    DWORD prot = mbi.Protect & 0xFFu;
+    if (prot != PAGE_READONLY && prot != PAGE_READWRITE &&
+        prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE) {
+        return nullptr;
+    }
+    return reinterpret_cast<void**>(raw);
+}
+
+void PublishSharedSwapChainVTable(void** vtbl) {
+    if (!vtbl) return;
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%lu:%llx",
+                  static_cast<unsigned long>(GetCurrentProcessId()),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtbl)));
+    SetEnvironmentVariableA("DL1_MOD_DXGI_VTBL", buf);
+}
+
 HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    if (!g_origPresent || g_origPresent == &Hook_Present) return E_FAIL;
+    if (g_inPresentHook) return S_OK;
+    g_inPresentHook = true;
     RenderFrame(sc);
-    return g_origPresent(sc, sync, flags);
+    HRESULT hr = g_origPresent(sc, sync, flags);
+    g_inPresentHook = false;
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* sc, UINT cnt, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
+    if (!g_origResize || g_origResize == &Hook_ResizeBuffers) return E_FAIL;
+    if (g_inResizeHook) return S_OK;
+    g_inResizeHook = true;
     ReleaseRenderTargets();
-    return g_origResize(sc, cnt, w, h, fmt, flags);
+    HRESULT hr = g_origResize(sc, cnt, w, h, fmt, flags);
+    g_inResizeHook = false;
+    return hr;
 }
 
 } // namespace
@@ -5184,69 +5251,108 @@ bool Install() {
         if (GetModuleHandleA("rd3d11_x64_rwdi.dll") && GetModuleHandleA("d3d11.dll")) break;
         Sleep(200);
     }
-    // Wait after avifil32.dll (2500ms) so our SwapChain vtable swap chains cleanly!
+    // Wait for the real game window (and Steam overlay's own hook on the real
+    // swapchain) before touching the shared IDXGISwapChain vtable.
+    WaitForYamatoGameMainWindow(30000);
+    // Extra settle so CreateSwapChain + first ResizeBuffers + sibling mods finish cleanly.
     Sleep(1800);
 
-    HMODULE hD3D11 = GetModuleHandleA("d3d11.dll");
-    if (!hD3D11) return false;
+    char mtxName[64] = {};
+    std::snprintf(mtxName, sizeof(mtxName), "Local\\DL1_Mod_DXGI_VTable_Init_%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    HANDLE hMtx = CreateMutexA(nullptr, FALSE, mtxName);
+    if (hMtx) WaitForSingleObject(hMtx, 15000);
 
-    using FnCreateDevSC = HRESULT (WINAPI*)(
-        IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
-        const D3D_FEATURE_LEVEL*, UINT, UINT,
-        const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**,
-        D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
-    auto fnCreate = reinterpret_cast<FnCreateDevSC>(reinterpret_cast<void*>(GetProcAddress(hD3D11, "D3D11CreateDeviceAndSwapChain")));
-    if (!fnCreate) return false;
+    bool reusedShared = false;
+    g_swapVtbl = TryReadSharedSwapChainVTable();
+    if (g_swapVtbl) {
+        reusedShared = true;
+        LogMsg("DX11 SwapChain vtable reused from shared DL1_MOD_DXGI_VTBL=%p (skipped dummy CreateSwapChain)",
+               static_cast<void*>(g_swapVtbl));
+    } else {
+        HMODULE hD3D11 = GetModuleHandleA("d3d11.dll");
+        if (!hD3D11) {
+            if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
+            return false;
+        }
 
-    WNDCLASSEXA wc{};
-    wc.cbSize        = sizeof(wc);
-    wc.lpfnWndProc   = DefWindowProcA;
-    wc.hInstance     = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "DMC5_Yamato_DummyDX11Wnd";
-    RegisterClassExA(&wc);
-    HWND dummyWnd = CreateWindowExA(0, wc.lpszClassName, "", WS_OVERLAPPEDWINDOW,
-                                    0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!dummyWnd) {
+        using FnCreateDevSC = HRESULT (WINAPI*)(
+            IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+            const D3D_FEATURE_LEVEL*, UINT, UINT,
+            const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**,
+            D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+        auto fnCreate = reinterpret_cast<FnCreateDevSC>(reinterpret_cast<void*>(GetProcAddress(hD3D11, "D3D11CreateDeviceAndSwapChain")));
+        if (!fnCreate) {
+            if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
+            return false;
+        }
+
+        WNDCLASSEXA wc{};
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = DefWindowProcA;
+        wc.hInstance     = GetModuleHandleA(nullptr);
+        wc.lpszClassName = "DMC5_Yamato_DummyDX11Wnd";
+        RegisterClassExA(&wc);
+        HWND dummyWnd = CreateWindowExA(0, wc.lpszClassName, "", WS_OVERLAPPEDWINDOW,
+                                        0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!dummyWnd) {
+            UnregisterClassA(wc.lpszClassName, wc.hInstance);
+            if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
+            return false;
+        }
+
+        DXGI_SWAP_CHAIN_DESC scd{};
+        scd.BufferCount       = 1;
+        scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.OutputWindow      = dummyWnd;
+        scd.SampleDesc.Count  = 1;
+        scd.Windowed          = TRUE;
+        scd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+
+        IDXGISwapChain* dummySC = nullptr;
+        ID3D11Device* dummyDev = nullptr;
+        ID3D11DeviceContext* dummyCtx = nullptr;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = fnCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                              &fl, 1, D3D11_SDK_VERSION, &scd, &dummySC, &dummyDev, nullptr, &dummyCtx);
+        if (SUCCEEDED(hr) && dummySC) {
+            g_swapVtbl = *reinterpret_cast<void***>(dummySC);
+            dummySC->Release();
+            if (dummyCtx) dummyCtx->Release();
+            if (dummyDev) dummyDev->Release();
+            if (g_swapVtbl) {
+                PublishSharedSwapChainVTable(g_swapVtbl);
+            }
+        }
+
+        DestroyWindow(dummyWnd);
         UnregisterClassA(wc.lpszClassName, wc.hInstance);
-        return false;
     }
 
-    DXGI_SWAP_CHAIN_DESC scd{};
-    scd.BufferCount       = 1;
-    scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scd.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.OutputWindow      = dummyWnd;
-    scd.SampleDesc.Count  = 1;
-    scd.Windowed          = TRUE;
-    scd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
-
-    IDXGISwapChain* dummySC = nullptr;
-    ID3D11Device* dummyDev = nullptr;
-    ID3D11DeviceContext* dummyCtx = nullptr;
-    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = fnCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                          &fl, 1, D3D11_SDK_VERSION, &scd, &dummySC, &dummyDev, nullptr, &dummyCtx);
-    if (SUCCEEDED(hr) && dummySC) {
-        g_swapVtbl = *reinterpret_cast<void***>(dummySC);
+    if (g_swapVtbl) {
         DWORD oldProt = 0;
         if (VirtualProtect(&g_swapVtbl[8], sizeof(void*) * 8, PAGE_READWRITE, &oldProt)) {
-            g_origPresent  = reinterpret_cast<FnPresent>(g_swapVtbl[8]);
-            g_origResize   = reinterpret_cast<FnResizeBuffers>(g_swapVtbl[13]);
-            g_swapVtbl[8]  = reinterpret_cast<void*>(&Hook_Present);
-            g_swapVtbl[13] = reinterpret_cast<void*>(&Hook_ResizeBuffers);
+            void* myPresent = reinterpret_cast<void*>(&Hook_Present);
+            void* myResize  = reinterpret_cast<void*>(&Hook_ResizeBuffers);
+            if (g_swapVtbl[8] != myPresent) {
+                g_origPresent = reinterpret_cast<FnPresent>(g_swapVtbl[8]);
+                g_swapVtbl[8] = myPresent;
+            }
+            if (g_swapVtbl[13] != myResize) {
+                g_origResize   = reinterpret_cast<FnResizeBuffers>(g_swapVtbl[13]);
+                g_swapVtbl[13] = myResize;
+            }
             VirtualProtect(&g_swapVtbl[8], sizeof(void*) * 8, oldProt, &oldProt);
             g_vtableHooked = true;
             g_state.hookOverlayOk = true;
-            LogMsg("DX11 SwapChain vtable hooked: Present=%p Resize=%p",
+            LogMsg("DX11 SwapChain vtable hooked (shared=%d): Present=%p Resize=%p",
+                   reusedShared ? 1 : 0,
                    reinterpret_cast<void*>(g_origPresent), reinterpret_cast<void*>(g_origResize));
         }
-        dummySC->Release();
-        if (dummyCtx) dummyCtx->Release();
-        if (dummyDev) dummyDev->Release();
     }
 
-    DestroyWindow(dummyWnd);
-    UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
     return g_vtableHooked;
 }
 
@@ -5254,8 +5360,12 @@ void Uninstall() {
     if (g_vtableHooked && g_swapVtbl) {
         DWORD oldProt = 0;
         if (VirtualProtect(&g_swapVtbl[8], sizeof(void*) * 8, PAGE_READWRITE, &oldProt)) {
-            g_swapVtbl[8]  = reinterpret_cast<void*>(g_origPresent);
-            g_swapVtbl[13] = reinterpret_cast<void*>(g_origResize);
+            if (g_origPresent && g_swapVtbl[8] == reinterpret_cast<void*>(&Hook_Present)) {
+                g_swapVtbl[8] = reinterpret_cast<void*>(g_origPresent);
+            }
+            if (g_origResize && g_swapVtbl[13] == reinterpret_cast<void*>(&Hook_ResizeBuffers)) {
+                g_swapVtbl[13] = reinterpret_cast<void*>(g_origResize);
+            }
             VirtualProtect(&g_swapVtbl[8], sizeof(void*) * 8, oldProt, &oldProt);
         }
         g_vtableHooked = false;
