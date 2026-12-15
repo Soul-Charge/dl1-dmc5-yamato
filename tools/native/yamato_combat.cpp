@@ -2595,6 +2595,10 @@ constexpr double kJceP5RecaptureWindowSec       = 0.35; // last 0.35s of Phase 5
 constexpr double kJceP5RecaptureIntervalSec     = 0.15; // throttle inside that window
 constexpr double kJceShatterGraceSec            = 0.35; // extra settle time before giving up
 
+// Per-target release delay: a target may only be finished kJceShatterFinalDelaySec after its
+// OWN successful first hit. The final flush waives the delay so nothing survives the cinematic.
+constexpr double kJceShatterFinalDelaySec       = 0.15;
+
 // Deferred cleanup window for actors that could not be resolved at the end of the JCE.
 constexpr double kJcePendingRestoreSec = 6.0;
 
@@ -2604,7 +2608,9 @@ struct JceCapturedEntry {
     float     distSq    = 0.0f;
     uint8_t   origVip   = 0;
     bool      vipLocked = false;
-    bool      shattered = false;
+    bool      firstStrikeDone = false; // Shatter-onset hit LANDED (a landed first hit is never repeated).
+    double    firstStrikeSec  = -1.0;  // nowSec of the landed first hit; the finisher waits >= 0.15s.
+    bool      shattered = false;       // Finisher: landed, retired as corpse, or given up by the final flush.
 };
 
 struct JcePinnedRef {
@@ -2626,11 +2632,15 @@ struct JceController {
     bool     silenceTriggered  = false;
     bool     shatterStarted    = false;
     bool     shatterExecuted   = false;
+    bool     shatterLogged     = false; // DOUBLE SHATTER summary is written only once per JCE run
     size_t   shatterCursor     = 0;
     int      shatterTargetsHit = 0;
     int      shatterBatchesRun = 0;
-    int      shatterDeadPre    = 0;   // entries confirmed dead before the settlement
-    int      shatterMissed     = 0;   // entries that could never be resolved / settled
+    int      shatterDeadPre    = 0;   // entries confirmed dead before the original finisher
+    int      shatterMissed     = 0;   // entries that could never receive the original finisher
+    int      firstStrikeTargetsHit = 0;
+    int      firstStrikeDeadPre = 0;
+    int      firstStrikeMissed  = 0;
     double   lastPhase4RecaptureSec = 0.0;
     double   lastPhase5RecaptureSec = 0.0;
     bool     prevHoldKeyDown   = false;
@@ -2863,11 +2873,15 @@ void ResetJceStateForLevelChange(bool restoreLiveActors = false) {
     g_jce.silenceTriggered  = false;
     g_jce.shatterStarted    = false;
     g_jce.shatterExecuted   = false;
+    g_jce.shatterLogged     = false;
     g_jce.shatterCursor     = 0;
     g_jce.shatterTargetsHit = 0;
     g_jce.shatterBatchesRun = 0;
     g_jce.shatterDeadPre    = 0;
     g_jce.shatterMissed     = 0;
+    g_jce.firstStrikeTargetsHit = 0;
+    g_jce.firstStrikeDeadPre = 0;
+    g_jce.firstStrikeMissed  = 0;
     g_jce.lastPhase4RecaptureSec = 0.0;
     g_jce.lastPhase5RecaptureSec = 0.0;
     g_jce.prevHoldKeyDown   = false;
@@ -2978,7 +2992,10 @@ static void JceCaptureAndFreezeInSphere(void* player, double nowSec, float pinDu
                 *vipByte = 1;
                 vipApplied = true;
             }
-            g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false});
+            g_jce.capturedEnemies.push_back({eid, hm, distSq, origVip, vipApplied, false, -1.0, false});
+            // Supplemental capture: a NEW target joins the settlement, so the Phase 5 exit must not
+            // fire before this target got its own first hit and its own finisher.
+            g_jce.shatterExecuted = false;
         }
         // Pin (freeze only — the JCE never deals damage outside the Phase 5 settlement).
         // jceOwned=true keeps the pin alive across a temporary AIManager eviction.
@@ -3072,119 +3089,166 @@ static void JceApplyStormTickCaptureOnly(void* player, double nowSec) {
 
 // Layer 3: Micro-batched inner-to-outer shatter wave.
 //
-// The settlement is a RETRY QUEUE, not a one-shot cursor walk:
-//   * every frame the whole captured list is walked and up to `maxLiveTargets` entries are
-//     settled (default kJceShatterBatchPerFrame = 6) — the micro-batch keeps the ODE bone
-//     pool from spiking when 30+ zombies are shattered at once,
-//   * an entry is only finalized (ent.shattered = true) when the damage was really applied
-//     or when the actor was confirmed dead,
-//   * an entry whose actor is momentarily missing from AIManager's registered-AI vectors
-//     STAYS PENDING and is retried on the following frames. Killing the surrounding zombies
-//     frees 28-AI slots, and the engine re-activates the evicted actors within a few frames.
-//     The old code advanced shatterCursor unconditionally, so those zombies were silently
-//     skipped and survived the whole cinematic (captured=38 but only targets=32 settled).
-//   * `finalFlush` is the last chance: entries that still cannot be resolved are counted as
-//     missed, logged once, and the cinematic continues (never an endless loop).
-static void JceExecutePhase5ShatterBatch(void* wmc, void* player, size_t maxLiveTargets,
-                                          bool finalFlush) {
+// Both the additional shatter-onset hit and the retained original finisher use this exact
+// native settlement helper, with the same combined damage multiplier and zero extra DT reward.
+// The two queues are independent and BOTH run every frame: a target leaves the first queue as
+// soon as its own first hit landed, and its finisher is released kJceShatterFinalDelaySec
+// (0.15s) later through the per-target timestamp (ent.firstStrikeSec). The final flush waives
+// that delay so that nothing survives the cinematic.
+//
+// Per-target rules:
+//   * first hit -> slash only, no ragdoll push and no launch: the victim stays inside the JCE
+//                  sphere and takes the same damage as the finisher.
+//   * finisher  -> unchanged: the original unfreeze -> ragdoll -> cut -> VIP release sequence
+//                  and the original force (g_cfg.jceFinisherForce).
+//   * a target that cannot be resolved right now (temporary AIManager eviction) or whose cut
+//     did not land stays PENDING and is retried on the next frame. A single stale target never
+//     blocks the other targets of its queue; only the final flush gives up on it.
+static bool JceExecuteShatterSettlementBatch(void* wmc, void* player, bool finalStrike,
+                                             size_t maxLiveTargets, bool finalFlush,
+                                             double nowSec) {
+    // Revalidate both external pointers at every batch boundary. Every per-target operation
+    // below also uses the existing registry / identity-checked fallback instead of stale refs.
     if (!IsValidPtr(wmc) || !IsValidPtr(player)) {
         JceClearCapturedEnemies(true);
-        g_jce.shatterExecuted = true;
-        return;
+        if (finalStrike) g_jce.shatterExecuted = true;
+        return true;
     }
 
-    // Single, one-shot settlement of the whole JCE damage budget:
-    //   storm part (Phase 3)  +  finisher part (Phase 5)  =  totalDmgMul
-    // Both ini knobs stay untouched, the damage simply moves to the moment of the shatter.
     const float totalDmgMul = g_cfg.jceStormTotalDmgMul + g_cfg.jceFinisherDmgMul;
-
     size_t processedLive = 0;
-    bool   batchDidWork  = false;
+    bool batchDidWork = false;
 
-    for (size_t i = 0; i < g_jce.capturedEnemies.size(); ++i) {
+    for (JceCapturedEntry& ent : g_jce.capturedEnemies) {
         if (processedLive >= maxLiveTargets) break;
-        JceCapturedEntry& ent = g_jce.capturedEnemies[i];
-        if (ent.shattered) continue;
+        bool& strikeDone = finalStrike ? ent.shattered : ent.firstStrikeDone;
+        if (strikeDone) continue;
 
-        // 1) Authoritative registry lookup (AIManager master + active vectors).
-        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
-        // 2) Safe back-pointer fallback for actors that were evicted from the registry but
-        //    are still alive and identifiable (see ResolveJceCapturedEnemyFallback).
-        if (!e) {
-            e = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
+        if (finalStrike) {
+            // A finisher needs this target's OWN landed first hit ...
+            if (!ent.firstStrikeDone) continue;
+            // ... and must stay kJceShatterFinalDelaySec behind it. The final flush waives both
+            // conditions so that nothing survives the cinematic.
+            if (!finalFlush) {
+                if (ent.firstStrikeSec < 0.0) continue;
+                if ((nowSec - ent.firstStrikeSec) < kJceShatterFinalDelaySec) continue;
+            }
         }
 
+        // The registry is authoritative; the fallback repeats full pointer/vtable/health-module
+        // identity validation for temporarily evicted actors. No persistent enemy pointer is used.
+        void* e = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+        if (!e) e = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
+
         if (!e) {
-            // Still unavailable: keep the entry pending for a later frame. Only when the
-            // final flush runs do we give up and count it as missed.
+            // Temporarily evicted from AIManager: keep the entry PENDING and retry it on the
+            // next frame. A single stale target never blocks the other targets of this queue.
             if (finalFlush) {
-                ent.shattered = true;
-                ++g_jce.shatterMissed;
+                strikeDone = true;
+                ++(finalStrike ? g_jce.shatterMissed : g_jce.firstStrikeMissed);
                 batchDidWork = true;
-                if (!JceReleaseCapturedEntryVip(ent, true)) {
-                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                // The first pass must never unfreeze a live survivor or end its VIP protection.
+                if (finalStrike) {
+                    JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+                    if (!JceReleaseCapturedEntryVip(ent, true)) {
+                        JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, true);
+                    }
                 }
             }
             continue;
         }
 
         if (IsEnemyDead(e)) {
-            // Already dead before the settlement — nothing to damage, count it as deadPre.
-            ent.shattered = true;
-            ++g_jce.shatterDeadPre;
+            // Includes targets killed by the additional first hit: no duplicate damage or reward.
+            strikeDone = true;
+            ++(finalStrike ? g_jce.shatterDeadPre : g_jce.firstStrikeDeadPre);
             batchDidWork = true;
-            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
-            if (!JceReleaseCapturedEntryVip(ent, true)) {
-                JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            if (finalStrike) {
+                JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+                if (!JceReleaseCapturedEntryVip(ent, true)) {
+                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                }
+            } else if (ent.firstStrikeSec < 0.0) {
+                // Already dead before the first hit: stamp the entry so the finisher queue is
+                // not held back by the 0.15s gate (it only has to retire the corpse).
+                ent.firstStrikeSec = nowSec;
             }
             continue;
         }
 
-        // Release the anim freeze right before the cut so the ragdoll blend is clean.
-        JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
-
-        const bool applied = ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
-                                                   true, g_cfg.jceFinisherForce, 115.0f,
-                                                   g_jce.originWorld, 0.0f,
-                                                   ent.healthMod, /*allowUnregisteredFallback=*/true);
-        ent.shattered = true;
+        if (finalStrike) {
+            // Retain the original final-hit ragdoll blend. The first-hit queue deliberately skips this.
+            JceUnfreezeEnemyById(ent.actorId, ent.healthMod);
+        }
+        // First hit: slash only (triggerRagdoll=false + zero force) -> the victim is NOT
+        // launched out of the JCE sphere and takes the same damage as the finisher.
+        // Finisher: unchanged, the original ragdoll blend and the original force.
+        const bool applied = finalStrike
+            ? ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+                                    true, g_cfg.jceFinisherForce, 115.0f,
+                                    g_jce.originWorld, 0.0f,
+                                    ent.healthMod, /*allowUnregisteredFallback=*/true)
+            : ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+                                    false, 0.0f, 0.0f,
+                                    g_jce.originWorld, 0.0f,
+                                    ent.healthMod, /*allowUnregisteredFallback=*/true);
+        if (!applied) {
+            // The cut did not land (the actor vanished mid-cut): stay PENDING and retry it on the
+            // next frame. Only the final flush gives up on this target.
+            if (finalFlush) {
+                strikeDone = true;
+                ++(finalStrike ? g_jce.shatterMissed : g_jce.firstStrikeMissed);
+                batchDidWork = true;
+                if (finalStrike && !JceReleaseCapturedEntryVip(ent, true)) {
+                    JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+                }
+            }
+            continue;
+        }
+        strikeDone = true;                        // A landed cut retires this queue for this target.
+        if (!finalStrike) ent.firstStrikeSec = nowSec; // releases the finisher of this target
         ++processedLive;
-        batchDidWork  = true;
-        if (applied) {
-            ++g_jce.shatterTargetsHit;
+        batchDidWork = true;
+        ++(finalStrike ? g_jce.shatterTargetsHit : g_jce.firstStrikeTargetsHit);
+
+        if (finalStrike) {
+            if (!JceReleaseCapturedEntryVip(ent, true)) {
+                JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            }
         } else {
-            // The cut could not be applied (actor vanished between resolution and the
-            // shockwave) — count it as missed instead of pretending it was hit.
-            ++g_jce.shatterMissed;
-        }
-        if (!JceReleaseCapturedEntryVip(ent, true)) {
-            JceQueuePendingRestore(ent.actorId, ent.healthMod, ent.origVip, false);
+            // Re-resolve after the native cut (it may have destroyed the actor). Only a live
+            // survivor is pinned again, extending the existing JCE pin through the final pass.
+            void* survivor = ResolveLiveRegisteredHumanAi(ent.actorId, ent.healthMod);
+            if (!survivor) survivor = ResolveJceCapturedEnemyFallback(ent.actorId, ent.healthMod);
+            if (survivor && !IsEnemyDead(survivor)) {
+                ApplyPinOrPull(survivor, nowSec, kJcePinDurPhase5, false, {}, /*jceOwned=*/true);
+            }
         }
     }
 
-    if (batchDidWork) {
-        ++g_jce.shatterBatchesRun;
-    }
+    if (batchDidWork) ++g_jce.shatterBatchesRun;
 
-    // The settlement is finished once every captured entry is finalized (hit, dead, missed).
-    bool allFinalized = true;
+    // The queue is only drained when EVERY entry retired (landed cut, confirmed death or the
+    // final flush). A pending entry keeps the JCE alive so it can still be retried.
     for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
-        if (!ent.shattered) { allFinalized = false; break; }
+        if (finalStrike ? !ent.shattered : !ent.firstStrikeDone) return false;
     }
-    if (allFinalized && !g_jce.shatterExecuted) {
+    if (finalStrike) {
+        // The finisher queue drained: the Phase 5 exit may fire now. A later supplemental
+        // capture clears the flag again (see JceCaptureAndFreezeInSphere).
         g_jce.shatterExecuted = true;
-        LogMsg("JCE Phase 5 SHATTER EXECUTED: targets=%d captured=%zu deadPre=%d missed=%d batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm totalDmgMul=%.1fx (storm=%.1fx+finisher=%.1fx)",
-               g_jce.shatterTargetsHit, g_jce.capturedEnemies.size(),
-               g_jce.shatterDeadPre, g_jce.shatterMissed, g_jce.shatterBatchesRun,
-               g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
-               g_cfg.jceAttackRadius, totalDmgMul,
-               g_cfg.jceStormTotalDmgMul, g_cfg.jceFinisherDmgMul);
-        if (g_jce.shatterMissed > 0) {
-            // One single summary line — never a per-target log spam.
-            LogMsg("JCE Phase 5 SHATTER DIAG: %d of %zu captured target(s) survived (unregistered_evicted/undamaged); deadPre=%d",
-                   g_jce.shatterMissed, g_jce.capturedEnemies.size(), g_jce.shatterDeadPre);
+        if (!g_jce.shatterLogged) {
+            g_jce.shatterLogged = true;
+            LogMsg("JCE Phase 5 DOUBLE SHATTER EXECUTED: first(targets=%d deadPre=%d missed=%d) final(targets=%d deadPre=%d missed=%d) captured=%zu batches=%d origin=(%.1f,%.1f,%.1f) r=%.1fm dmgMulPerHit=%.1fx (storm=%.1fx+finisher=%.1fx)",
+                   g_jce.firstStrikeTargetsHit, g_jce.firstStrikeDeadPre, g_jce.firstStrikeMissed,
+                   g_jce.shatterTargetsHit, g_jce.shatterDeadPre, g_jce.shatterMissed,
+                   g_jce.capturedEnemies.size(), g_jce.shatterBatchesRun,
+                   g_jce.originWorld.x, g_jce.originWorld.y, g_jce.originWorld.z,
+                   g_cfg.jceAttackRadius, totalDmgMul,
+                   g_cfg.jceStormTotalDmgMul, g_cfg.jceFinisherDmgMul);
         }
     }
+    return true;
 }
 
 void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
@@ -3248,11 +3312,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.silenceTriggered  = false;
             g_jce.shatterStarted    = false;
             g_jce.shatterExecuted   = false;
+            g_jce.shatterLogged     = false;
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
             g_jce.shatterDeadPre    = 0;
             g_jce.shatterMissed     = 0;
+            g_jce.firstStrikeTargetsHit = 0;
+            g_jce.firstStrikeDeadPre = 0;
+            g_jce.firstStrikeMissed  = 0;
             g_jce.lastPhase4RecaptureSec = 0.0;
             g_jce.lastPhase5RecaptureSec = 0.0;
             g_jce.flashAlpha        = 1.0f;
@@ -3309,11 +3377,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         g_jce.requireRelease    = true;
         g_jce.shatterStarted    = false;
         g_jce.shatterExecuted   = false;
+        g_jce.shatterLogged     = false;
         g_jce.shatterCursor     = 0;
         g_jce.shatterTargetsHit = 0;
         g_jce.shatterBatchesRun = 0;
         g_jce.shatterDeadPre    = 0;
         g_jce.shatterMissed     = 0;
+        g_jce.firstStrikeTargetsHit = 0;
+        g_jce.firstStrikeDeadPre = 0;
+        g_jce.firstStrikeMissed  = 0;
         g_jce.lastPhase4RecaptureSec = 0.0;
         g_jce.lastPhase5RecaptureSec = 0.0;
         g_jce.flashAlpha        = 0.85f;
@@ -3389,11 +3461,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.phaseStartSec     = nowSec;
             g_jce.shatterStarted    = false;
             g_jce.shatterExecuted   = false;
+            g_jce.shatterLogged     = false;
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
             g_jce.shatterDeadPre    = 0;
             g_jce.shatterMissed     = 0;
+            g_jce.firstStrikeTargetsHit = 0;
+            g_jce.firstStrikeDeadPre = 0;
+            g_jce.firstStrikeMissed  = 0;
             g_jce.lastPhase5RecaptureSec = nowSec;
             g_jce.clickFlash        = 1.0f;
             g_state.jcClickFlashAlpha = 1.0f;
@@ -3406,11 +3482,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
     } else if (g_jce.phase == JcePhase::ShatterFin) {
         if (!g_jce.shatterStarted && el >= 0.060) {
             g_jce.shatterStarted    = true;
+            g_jce.shatterLogged     = false;
             g_jce.shatterCursor     = 0;
             g_jce.shatterTargetsHit = 0;
             g_jce.shatterBatchesRun = 0;
             g_jce.shatterDeadPre    = 0;
             g_jce.shatterMissed     = 0;
+            g_jce.firstStrikeTargetsHit = 0;
+            g_jce.firstStrikeDeadPre = 0;
+            g_jce.firstStrikeMissed  = 0;
             g_jce.hasMoveAnchor     = false; // Release player movement lock immediately upon shatter onset!
             g_jce.lockedPlayer      = nullptr;
             g_jce.flashAlpha        = 0.92f;
@@ -3434,11 +3514,17 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
                     JceCaptureAndFreezeInSphere(player, nowSec, kJcePinDurPhase5, /*logDiag=*/false);
                 }
             }
-            // Micro-batch settlement. The retry queue keeps every unresolved entry pending
-            // across frames; only after the bounded grace window do we give up on them.
+            // Both settlement queues run EVERY frame: the finisher of a target is released by its
+            // own 0.15s gap after its successful first hit, so neither queue has to wait for the
+            // other one to drain. The first queue always runs before the finisher queue, so the
+            // final flush of the first queue can still release the finisher in the same frame.
+            // finalFlush allows both bounded queues to drain on one low-FPS frame, in order.
             const bool graceOver = (el >= (kDurP5 + kJceShatterGraceSec));
             const size_t budget = graceOver ? static_cast<size_t>(-1) : kJceShatterBatchPerFrame;
-            JceExecutePhase5ShatterBatch(wmc, player, budget, graceOver);
+            JceExecuteShatterSettlementBatch(
+                wmc, player, /*finalStrike=*/false, budget, graceOver, nowSec);
+            JceExecuteShatterSettlementBatch(
+                wmc, player, /*finalStrike=*/true, budget, graceOver, nowSec);
         }
         if (el >= kDurP5 && g_jce.shatterExecuted) {
             g_jce.phase         = JcePhase::Recover;
