@@ -14,6 +14,18 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# 共享库：common_texts_all.bin 逐键读写 / 语言包原地增量注入 / DLMM 判定
+#   Test-DlmmEnabled / Invoke-YamatoTextPatch / Invoke-YamatoTextUnpatch / Remove-EntryFromPak
+. (Join-Path $PSScriptRoot "lib_textsbin.ps1")
+
+# 版本号：打包时由 make_release_bundle.py 把 __YAMATO_VERSION__ 替换成真实版本；
+#           若脚本未经打包直接运行，则回退到内置默认版本（不再硬编码在横幅里）。
+$ModVersion = "__YAMATO_VERSION__"
+# 拆开占位符，避免打包器全局替换时连判断条件也一起改写。
+if ([string]::IsNullOrWhiteSpace($ModVersion) -or $ModVersion -eq ('__YAMATO_' + 'VERSION__')) {
+    $ModVersion = "0.6.4"
+}
+
 if ([string]::IsNullOrWhiteSpace($UiLang)) {
     $cult = [System.Globalization.CultureInfo]::CurrentUICulture.Name
     if ($cult -match '^zh') { $UiLang = "cn" } else { $UiLang = "en" }
@@ -81,8 +93,9 @@ function Set-IniVal([string]$Path, [string]$Section, [string]$Key, [string]$Valu
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host (Msg "  DL1 x DMC5 维吉尔【阎魔刀 & 幻影剑】一键安装程序 (v0.3.0)" "  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Installer (v0.3.0)") -ForegroundColor Cyan
+Write-Host (Msg "  DL1 x DMC5 维吉尔【阎魔刀 & 幻影剑】一键安装程序 (v$ModVersion)" "  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Installer (v$ModVersion)") -ForegroundColor Cyan
 Write-Host (Msg "  特性: 无损多模组叠注 (.backup-pre-yamato) + DLMM 动态合并共存" "  Features: Lossless Multi-Mod Stacking + Dynamic DLMM VFS Merge") -ForegroundColor Yellow
+Write-Host (Msg "  本地化: 方案 A+ 语言包原地增量注入（纯脚本包不含任何文本表）" "  Localization: Plan A+ in-place language-pak injection (the script pak carries no text table)") -ForegroundColor Yellow
 Write-Host (Msg "  提示: 安装前建议先双击 Backup_Saves.bat 备份游戏存档" "  Tip: Run Backup_Saves.bat first to back up your saves!") -ForegroundColor Yellow
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
@@ -204,27 +217,16 @@ if (-not (Test-ValidDyingLightDir $GameRoot)) {
 }
 $GameRoot = (Resolve-Path -LiteralPath $GameRoot).Path
 
-# 2. Choose localization language
+# 2. Localization language
+#    Since v0.6.4 the text entries are injected IN PLACE into every installed
+#    language pack (Simplified/Traditional Chinese -> Chinese, English and all
+#    other languages -> English fallback), so the old single-language prompt is
+#    retired. -Lang is kept only for backward compatibility with old launchers.
 if ([string]::IsNullOrWhiteSpace($Lang)) {
-    if ($NonInteractive) {
-        if ($isEn) { $Lang = "en" } else { $Lang = "cn" }
-    } else {
-        Write-Host ""
-        if ($isEn) {
-            Write-Host "Select in-game weapon & blueprint text language:" -ForegroundColor Cyan
-            Write-Host "  [1] English (Default, press Enter)"
-            Write-Host "  [2] Simplified Chinese (zh-CN)"
-            $lAns = Read-Host "Select [1/2]"
-            if ($lAns -eq "2") { $Lang = "cn" } else { $Lang = "en" }
-        } else {
-            Write-Host "请选择模组武器与蓝图的显示语言:" -ForegroundColor Cyan
-            Write-Host "  [1] 简体中文 (默认，直接按 Enter)"
-            Write-Host "  [2] English"
-            $lAns = Read-Host "请输入序号 [1/2]"
-            if ($lAns -eq "2") { $Lang = "en" } else { $Lang = "cn" }
-        }
-    }
+    if ($isEn) { $Lang = "en" } else { $Lang = "cn" }
 }
+Write-Host (Msg "  [提示] 已自动为全语言包原地增量注入：简繁中文自动中文，英语及其他语言自动英文。" "  [Note] Text is injected in place into every installed language pack: Simplified/Traditional Chinese get Chinese, English and all other languages get the English fallback.") -ForegroundColor DarkYellow
+Write-Host (Msg "         不再需要选择单一语言，也不会再挂载含文本表的 Data3_cn.pak / Data3_en.pak / DMC5_Yamato_text_*.pak。" "         No single-language prompt any more, and no text-bearing Data3_cn.pak / Data3_en.pak / DMC5_Yamato_text_*.pak is mounted.") -ForegroundColor DarkYellow
 Write-Host ""
 
 # 2b. Choose Purple Orb requirement preset for DT Gauge expansion (3->10 runes)
@@ -274,14 +276,14 @@ if ($PurpleOrbPreset -lt 0) {
 
 # 2c. Choose Blue Orb requirement preset for max-HP expansion (Lv.0->10)
 $bluePresetNamesCn = @{
-    0 = "稳健档 (满10级共 25 颗)"
-    1 = "耐玩档 (满10级共 42 颗 · 默认)"
-    2 = "硬核档 (满10级共 76 颗)"
+    0 = "稳健档 (满10级共 120 颗)"
+    1 = "耐玩档 (满10级共 200 颗 · 默认)"
+    2 = "硬核档 (满10级共 320 颗)"
 }
 $bluePresetNamesEn = @{
-    0 = "Steady (25 Blue Orbs total)"
-    1 = "Standard (42 Blue Orbs total, default)"
-    2 = "Hardcore (76 Blue Orbs total)"
+    0 = "Steady (120 Blue Orbs total)"
+    1 = "Standard (200 Blue Orbs total, default)"
+    2 = "Hardcore (320 Blue Orbs total)"
 }
 
 if ($BlueOrbPreset -lt 0) {
@@ -290,9 +292,9 @@ if ($BlueOrbPreset -lt 0) {
     } else {
         if ($isEn) {
             Write-Host "Select Blue Orb requirement preset for max-HP expansion (Lv.0->10):" -ForegroundColor Cyan
-            Write-Host "  [0] Steady   ( 25 Blue Orbs total : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
-            Write-Host "  [1] Standard ( 42 Blue Orbs total : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [Default, press Enter]"
-            Write-Host "  [2] Hardcore ( 76 Blue Orbs total : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+            Write-Host "  [0] Steady   (120 Blue Orbs total : 1 / 2 / 3 / 5 / 8 / 11 / 15 / 20 / 25 / 30)"
+            Write-Host "  [1] Standard (200 Blue Orbs total : 1 / 2 / 4 / 8 / 12 / 18 / 25 / 32 / 42 / 56)  [Default, press Enter]"
+            Write-Host "  [2] Hardcore (320 Blue Orbs total : 1 / 3 / 6 / 10 / 16 / 24 / 35 / 50 / 75 / 100)"
             Write-Host "  (Note: Can be changed later via Configure_Mod.bat; never shrinks unlocked max-HP levels.)" -ForegroundColor Gray
             while ($true) {
                 $bAns = (Read-Host "Select preset [0/1/2, default 1]").Trim()
@@ -302,9 +304,9 @@ if ($BlueOrbPreset -lt 0) {
             }
         } else {
             Write-Host "请选择最大生命扩容 (Lv.0→10) 蓝魔魂石需求档位:" -ForegroundColor Cyan
-            Write-Host "  [0] 稳健档  (满10级共 25 颗 : 1 / 1 / 1 / 1 / 2 / 2 / 3 / 4 /  5 /  5)"
-            Write-Host "  [1] 耐玩档  (满10级共 42 颗 : 1 / 1 / 2 / 2 / 3 / 4 / 5 / 6 /  8 / 10)  [默认，直接按 Enter]"
-            Write-Host "  [2] 硬核档  (满10级共 76 颗 : 1 / 2 / 3 / 4 / 5 / 7 / 9 / 12 / 15 / 18)"
+            Write-Host "  [0] 稳健档  (满10级共 120 颗 : 1 / 2 / 3 / 5 / 8 / 11 / 15 / 20 / 25 / 30)"
+            Write-Host "  [1] 耐玩档  (满10级共 200 颗 : 1 / 2 / 4 / 8 / 12 / 18 / 25 / 32 / 42 / 56)  [默认，直接按 Enter]"
+            Write-Host "  [2] 硬核档  (满10级共 320 颗 : 1 / 3 / 6 / 10 / 16 / 24 / 35 / 50 / 75 / 100)"
             Write-Host "  (说明: 安装后也可运行 Configure_Mod.bat 修改，调整绝不回退已扩容等级。)" -ForegroundColor Gray
             while ($true) {
                 $bAns = (Read-Host "请输入档位序号 [0/1/2，直接回车默认 1]").Trim()
@@ -400,14 +402,31 @@ foreach ($item in $patchItems) {
 
     # Build into $workDir (inside extracted installer folder so HIPS/Huorong never blocks unsigned .exe write to SteamLibrary!)
     $stageOut = Join-Path $workDir ((Split-Path $tFile -Leaf) + ".patched")
+    # Clear the stale staging file BEFORE building: a leftover 0-byte file from an
+    # earlier run would otherwise be copied over the live container and silently
+    # empty it (the classic "staging produced nothing but the exit code was 0").
+    if (Test-Path -LiteralPath $stageOut) {
+        [System.IO.File]::WriteAllBytes($stageOut, @())
+    }
     $res = Invoke-PatcherSafe @("build", $pFile, $baseSrc, $stageOut)
+    $stageOk = $false
     if ($res.Code -eq 0 -and (Test-Path -LiteralPath $stageOut)) {
+        # A valid staging artifact must be strictly larger than 0 bytes.
+        if ((Get-Item -LiteralPath $stageOut).Length -gt 0) {
+            $stageOk = $true
+        }
+    }
+    if ($stageOk) {
         [System.IO.File]::Copy($stageOut, $tFile, $true)
         [System.IO.File]::WriteAllBytes($stageOut, @())
         Write-Host (" " + $res.Text) -ForegroundColor Green
     } elseif ($item.Optional) {
         Write-Host (Msg " [跳过: 可选包构建异常]" " [SKIP: Optional build failed]") -ForegroundColor DarkYellow
     } else {
+        if ($res.Code -eq 0) {
+            Write-Host (Msg " [失败: 构建产物为空 (0 字节)，已中止以免覆盖目标容器]" " [FAILED: build produced an empty (0 byte) staging file - aborted to protect the target container]") -ForegroundColor Red
+            exit 21
+        }
         Write-Host ((Msg " [失败: 退出码 " " [FAILED: exit code ") + $res.Code + "] " + $res.Text) -ForegroundColor Red
         exit $res.Code
     }
@@ -464,9 +483,11 @@ Set-IniVal -Path $iniPath -Section "Progression" -Key "BlueOrbPreset" -Value "$B
 $bluePresetDesc = if ($isEn) { $bluePresetNamesEn[$BlueOrbPreset] } else { $bluePresetNamesCn[$BlueOrbPreset] }
 Write-Host (Msg "  [OK] 已写入蓝魔魂石扩容档位 -> dmc5_yamato.ini [Progression] BlueOrbPreset=$BlueOrbPreset ($bluePresetDesc)" "  [OK] Saved Blue Orb preset -> dmc5_yamato.ini [Progression] BlueOrbPreset=$BlueOrbPreset ($bluePresetDesc)") -ForegroundColor Green
 
-# 5. Dynamic Multi-Mod DLMM VFS Merger (Zero Python Required!)
+# 5. Pure script pak mount + Plan A+ in-place language-pak text injection
+#    (Zero Python Required! The mounted script pak NEVER carries a text table,
+#     so the English client can never show hollow squares (U+25A1) any more.)
 Write-Host ""
-Write-Host (Msg "[4/4] 正在配置脚本与本地化包加载器 (自动检测并融合已有模组)..." "[4/4] Configuring script & localization pak loader (with live multi-mod VFS merge)...") -ForegroundColor Cyan
+Write-Host (Msg "[4/4] 正在配置纯脚本包挂载与全语言包原地文本注入 (自动检测并融合已有模组)..." "[4/4] Configuring the pure script pak mount & in-place text injection for every language pack (with live multi-mod VFS merge)...") -ForegroundColor Cyan
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -495,46 +516,45 @@ function Read-VfsEntryBytes([string[]]$pakPaths, [string]$targetRel) {
     return $result
 }
 
-function Merge-TextsBin([byte[]]$baseBytes, [hashtable]$deltaMap) {
-    $latin1 = [System.Text.Encoding]::GetEncoding("ISO-8859-1")
-    $u16    = [System.Text.Encoding]::Unicode
-    $ver = [System.BitConverter]::ToUInt32($baseBytes, 0)
-    $cnt = [System.BitConverter]::ToUInt32($baseBytes, 4)
-    if ($ver -ne 1) { throw "Unexpected texts.bin version $ver" }
+function Test-YamatoOwnedPak([string]$pakPath) {
+    # 判断某个 pak 是否为“本模组自有包”（含阎魔刀脚本标记）：
+    # 只有自有包才允许剥离其中的文本表，避免误伤原版 DW\Data3.pak。
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($pakPath)
+        try {
+            $entry = $null
+            foreach ($e in $zip.Entries) {
+                $n = ($e.FullName -replace '\\', '/').ToLowerInvariant()
+                if ($n -eq "data/scripts/inventory/inventory_special.scr") { $entry = $e; break }
+            }
+            if ($null -eq $entry) { return $false }
+            $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+            try { $txt = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            return ($txt.IndexOf("DMC5_Yamato", [System.StringComparison]::Ordinal) -ge 0)
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
 
-    $keys = New-Object System.Collections.Generic.List[string]($cnt + 16)
-    $vals = @{}
-    $off = 8
-    for ($i = 0; $i -lt $cnt; $i++) {
-        $klen = [System.BitConverter]::ToUInt16($baseBytes, $off); $off += 2
-        $k = $latin1.GetString($baseBytes, $off, $klen); $off += $klen
-        $vlen = [System.BitConverter]::ToUInt16($baseBytes, $off); $off += 2
-        $v = $u16.GetString($baseBytes, $off, $vlen * 2); $off += ($vlen * 2)
-        if (-not $vals.ContainsKey($k)) { $keys.Add($k) }
-        $vals[$k] = $v
+function Test-PakHasTextTable([string]$pakPath) {
+    # 该 pak 是否含 data/maps/common_texts_all.bin
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($pakPath)
+        try {
+            foreach ($e in $zip.Entries) {
+                $n = ($e.FullName -replace '\\', '/').ToLowerInvariant()
+                if ($n -eq "data/maps/common_texts_all.bin") { return $true }
+            }
+            return $false
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        return $false
     }
-    foreach ($dk in $deltaMap.Keys) {
-        if (-not $vals.ContainsKey($dk)) { $keys.Add([string]$dk) }
-        $vals[[string]$dk] = [string]$deltaMap[$dk]
-    }
-
-    $ms = New-Object System.IO.MemoryStream($baseBytes.Length + 4096)
-    $bw = New-Object System.IO.BinaryWriter($ms)
-    $bw.Write([uint32]1)
-    $bw.Write([uint32]$keys.Count)
-    foreach ($k in $keys) {
-        $kb = $latin1.GetBytes($k)
-        $vb = $u16.GetBytes([string]$vals[$k])
-        $bw.Write([uint16]$kb.Length)
-        $bw.Write($kb)
-        $bw.Write([uint16]($vb.Length / 2))
-        $bw.Write($vb)
-    }
-    $bw.Flush()
-    $outBytes = $ms.ToArray()
-    $bw.Dispose()
-    $ms.Dispose()
-    return $outBytes
 }
 
 function Write-DeterministicPak([string]$outPakPath, [hashtable]$entryMap) {
@@ -563,14 +583,35 @@ function Write-DeterministicPak([string]$outPakPath, [hashtable]$entryMap) {
     }
 }
 
+# 5.1 旧版独立语言包退役：就地改名为 *.deprecated（不物理删除，避免被误挂载）
+$retiredList = New-Object System.Collections.Generic.List[string]
+foreach ($oldPak in @(Get-ChildItem -LiteralPath $modSubDir -Filter "DMC5_Yamato_text_*.pak" -File -ErrorAction SilentlyContinue)) {
+    if (Test-Path -LiteralPath ($oldPak.FullName + ".deprecated")) { continue }
+    try {
+        Rename-Item -LiteralPath $oldPak.FullName -NewName ($oldPak.Name + ".deprecated") -Force
+        $retiredList.Add($oldPak.Name + ".deprecated") | Out-Null
+    } catch {
+        Write-Host (Msg "  [警告] 旧版语言包改名失败: $($oldPak.FullName)" "  [WARN] Failed to rename legacy text pak: $($oldPak.FullName)") -ForegroundColor Yellow
+    }
+}
+foreach ($rp in @($retiredList)) {
+    Write-Host (Msg "  [OK] 旧版独立语言包已退役（改名保留）: $rp" "  [OK] Legacy standalone text pak retired (renamed, kept): $rp") -ForegroundColor Gray
+}
+
+# 纯脚本包（绝不含 common_texts_all.bin）：方案 A+ 的唯一挂载物
+$pureScriptPakSrc = Join-Path $filesDir "DMC5_Yamato.pak"
+if (-not (Test-Path -LiteralPath $pureScriptPakSrc)) {
+    Write-Host (Msg "[错误] 缺少纯脚本包: $pureScriptPakSrc" "[ERROR] Missing pure script pak: $pureScriptPakSrc") -ForegroundColor Red
+    exit 3
+}
+
 $dlmmIni = Join-Path $modsDir "mods.ini"
+$dlmmEnabled = Test-DlmmEnabled -GameRoot $GameRoot
 $mountMode = "Data3"
 
-if (Test-Path -LiteralPath $dlmmIni) {
+if ($dlmmEnabled) {
     $mountMode = "DLMM"
-    $textPakName = "DMC5_Yamato_text_$Lang.pak"
-    $dstMainPak  = Join-Path $modSubDir "DMC5_Yamato.pak"
-    $dstTextPak  = Join-Path $modSubDir $textPakName
+    $dstMainPak = Join-Path $modSubDir "DMC5_Yamato.pak"
 
     $iniBk = Join-Path $modSubDir "mods.ini.backup-pre-yamato"
     if (-not (Test-Path -LiteralPath $iniBk)) {
@@ -589,13 +630,11 @@ if (Test-Path -LiteralPath $dlmmIni) {
     }
 
     $data0Pak = Join-Path $GameRoot "DW\Data0.pak"
-    $langPak  = Join-Path $GameRoot ($(if ($Lang -eq "en") { "DW\DataEn.pak" } else { "DW\DataCn.pak" }))
     $snippetPath = Join-Path $filesDir "yamato_items_snippet.scr"
     $sndGrpPath  = Join-Path $filesDir "dmc5_snd_groups.scr"
-    $jsonTxtPath = Join-Path $filesDir "newtexts_$Lang.json"
 
     $mergedDynamically = $false
-    if ((Test-Path -LiteralPath $data0Pak) -and (Test-Path -LiteralPath $langPak) -and (Test-Path -LiteralPath $snippetPath)) {
+    if ((Test-Path -LiteralPath $data0Pak) -and (Test-Path -LiteralPath $snippetPath)) {
         try {
             $latin1 = [System.Text.Encoding]::GetEncoding("ISO-8859-1")
             $vfsChain = @($data0Pak) + $priorPaks.ToArray()
@@ -663,32 +702,17 @@ if (Test-Path -LiteralPath $dlmmIni) {
 
             # Note: tricky_weapons.scr intentionally omitted (no idle aura ForcePostHitFx spam; preserves MGRR/vanilla intact)
 
-            # Stage generated PAKs in $workDir first, then copy to $modSubDir via signed PowerShell
+            # Stage the generated PAK in $workDir first, then copy it to $modSubDir via signed PowerShell.
+            # NOTE (Plan A+): the script pak NEVER carries common_texts_all.bin any more.
             $stageMainPak = Join-Path $workDir "DMC5_Yamato.pak"
-            $stageTextPak = Join-Path $workDir $textPakName
             Write-DeterministicPak $stageMainPak $pakEntries
 
-            $langChain = New-Object System.Collections.Generic.List[string]
-            $langChain.Add($langPak)
-            foreach ($pp in $priorPaks) {
-                $lowName = (Split-Path $pp -Leaf).ToLowerInvariant()
-                if ((-not $lowName.Contains("_text_")) -or $lowName.Contains("_text_$Lang")) {
-                    $langChain.Add($pp)
-                }
+            if (Test-PakHasTextTable $stageMainPak) {
+                throw "Refusing to install a script pak that carries common_texts_all.bin (Plan A+ violation)."
             }
-            $rawTxtBin = Read-VfsEntryBytes $langChain.ToArray() "data/maps/common_texts_all.bin"
-            $jsonObj = ConvertFrom-Json ([System.IO.File]::ReadAllText($jsonTxtPath, [System.Text.Encoding]::UTF8))
-            $deltaHash = @{}
-            foreach ($prop in $jsonObj.PSObject.Properties) {
-                $deltaHash[$prop.Name] = [string]$prop.Value
-            }
-            $mergedTxtBin = Merge-TextsBin $rawTxtBin $deltaHash
-            Write-DeterministicPak $stageTextPak @{ "data/maps/common_texts_all.bin" = $mergedTxtBin }
 
             [System.IO.File]::Copy($stageMainPak, $dstMainPak, $true)
-            [System.IO.File]::Copy($stageTextPak, $dstTextPak, $true)
             [System.IO.File]::WriteAllBytes($stageMainPak, @())
-            [System.IO.File]::WriteAllBytes($stageTextPak, @())
             $mergedDynamically = $true
         } catch {
             Write-Host ("  [WARN] Dynamic VFS merge fallback: " + $_.Exception.Message) -ForegroundColor DarkYellow
@@ -696,12 +720,15 @@ if (Test-Path -LiteralPath $dlmmIni) {
     }
 
     if (-not $mergedDynamically) {
-        Copy-Item -LiteralPath (Join-Path $filesDir "DMC5_Yamato.pak") -Destination $dstMainPak -Force
-        Copy-Item -LiteralPath (Join-Path $filesDir $textPakName)     -Destination $dstTextPak -Force
+        Copy-Item -LiteralPath $pureScriptPakSrc -Destination $dstMainPak -Force
+    }
+    if (Test-PakHasTextTable $dstMainPak) {
+        Write-Host (Msg "  [错误] 纯脚本包意外含文本表，已中止安装！" "  [ERROR] The pure script pak unexpectedly carries a text table - aborting!") -ForegroundColor Red
+        exit 7
     }
 
+    # mods.ini keeps exactly ONE mount line (the script pak carries no text at all).
     $lineMain = "Data3.pak = mods\DMC5_Yamato\DMC5_Yamato.pak"
-    $lineText = "Data3.pak = mods\DMC5_Yamato\$textPakName"
 
     $rawLines = [System.IO.File]::ReadAllLines($dlmmIni, [System.Text.Encoding]::UTF8)
     $outLines = New-Object System.Collections.Generic.List[string]
@@ -717,28 +744,92 @@ if (Test-Path -LiteralPath $dlmmIni) {
     }
     if (-not $hasHeader) { $outLines.Add("[PakMounts]") }
     $outLines.Add($lineMain)
-    $outLines.Add($lineText)
     $outLines.Add("")
     [System.IO.File]::WriteAllLines($dlmmIni, $outLines, (New-Object System.Text.UTF8Encoding($false)))
 
-    Write-Host (Msg "  [OK] 已动态融合已有 DLMM 模组 (共 $($priorPaks.Count) 个前置包) 并挂载至 mods\mods.ini！" "  [OK] Dynamically merged $($priorPaks.Count) prior DLMM pak(s) and mounted in mods\mods.ini!") -ForegroundColor Green
+    Write-Host (Msg "  [OK] 已动态融合已有 DLMM 模组 (共 $($priorPaks.Count) 个前置包) 并挂载纯脚本包至 mods\mods.ini！" "  [OK] Dynamically merged $($priorPaks.Count) prior DLMM pak(s) and mounted the pure script pak in mods\mods.ini!") -ForegroundColor Green
     Write-Host "       -> $lineMain" -ForegroundColor Gray
-    Write-Host "       -> $lineText" -ForegroundColor Gray
+
+    # A legacy non-DLMM install may have left a text table inside DW\Data3.pak
+    # -> strip that single entry only (never roll the whole pak back).
+    $data3Legacy = Join-Path $GameRoot "DW\Data3.pak"
+    if (Test-Path -LiteralPath $data3Legacy) {
+        if ((Test-YamatoOwnedPak $data3Legacy) -and (Test-PakHasTextTable $data3Legacy)) {
+            try {
+                $stripRes = Remove-EntryFromPak -PakPath $data3Legacy -EntryName "data/maps/common_texts_all.bin"
+                if ($stripRes.Changed) {
+                    Write-Host (Msg "  [OK] 已从 DW\Data3.pak 剥离旧版残留文本表" "  [OK] Stripped the legacy text table from DW\Data3.pak") -ForegroundColor Green
+                }
+            } catch {
+                Write-Host (Msg "  [警告] 剥离 DW\Data3.pak 旧文本表失败: $($_.Exception.Message)" "  [WARN] Failed to strip the legacy text table from DW\Data3.pak: $($_.Exception.Message)") -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host (Msg "  [提示] DW\Data3.pak 非本模组自有包或不含文本表，已跳过文本表剥离以免误伤" "  [INFO] DW\Data3.pak is not owned by this mod or carries no text table - legacy text table strip skipped to avoid collateral damage") -ForegroundColor Gray
+        }
+    }
 } else {
     $mountMode = "Data3"
     $data3Dst = Join-Path $GameRoot "DW\Data3.pak"
     $data3Bk  = Join-Path $GameRoot "DW\Data3.pak.backup-pre-yamato"
-    $mergedSrc = Join-Path $filesDir "Data3_$Lang.pak"
     if ((-not (Test-Path -LiteralPath $data3Bk)) -and (Test-Path -LiteralPath $data3Dst)) {
         Copy-Item -LiteralPath $data3Dst -Destination $data3Bk -Force
     }
-    Copy-Item -LiteralPath $mergedSrc -Destination $data3Dst -Force
-    Write-Host (Msg "  [OK] 未检测到 DLMM，已采用纯净直装模式 -> DW\Data3.pak (已备份原文件)" "  [OK] Installed standalone package -> DW\Data3.pak (original backed up)") -ForegroundColor Green
+    # Pure script pak only: the legacy text-bearing Data3_cn.pak / Data3_en.pak
+    # are never mounted any more (they caused hollow squares on the EN client).
+    Copy-Item -LiteralPath $pureScriptPakSrc -Destination $data3Dst -Force
+    Write-Host (Msg "  [OK] 未检测到 DLMM，已采用纯净直装模式 -> DW\Data3.pak (纯脚本包，不含任何文本表，已备份原文件)" "  [OK] No DLMM found - installed the pure script package -> DW\Data3.pak (carries no text table, original backed up)") -ForegroundColor Green
 }
 
+# 5.2 统一语言包增量注入（DLMM 与非 DLMM 模式均执行）
+$cnJsonPath = Join-Path $filesDir "newtexts_cn.json"
+$enJsonPath = Join-Path $filesDir "newtexts_en.json"
+foreach ($jPath in @($cnJsonPath, $enJsonPath)) {
+    if (-not (Test-Path -LiteralPath $jPath)) {
+        Write-Host (Msg "[错误] 缺少本地化词条文件: $jPath" "[ERROR] Missing localization entries file: $jPath") -ForegroundColor Red
+        exit 4
+    }
+}
+
+$textResult = $null
+try {
+    $textResult = Invoke-YamatoTextPatch -GameRoot $GameRoot -CnJsonPath $cnJsonPath -EnJsonPath $enJsonPath
+} catch {
+    Write-Host (Msg "[错误] 本地化文本注入失败: $($_.Exception.Message)" "[ERROR] Localization text injection failed: $($_.Exception.Message)") -ForegroundColor Red
+    exit 5
+}
+
+$patchedPakList   = @($textResult.PatchedPaks)
+$patchedLooseList = @($textResult.PatchedLoose)
+$textErrList      = @($textResult.Errors)
+
+Write-Host (Msg "  [OK] 已向已安装语言包原地增量注入 6 条阎魔刀本地化词条：" "  [OK] Injected 6 Yamato localization entries in place into the installed language packs:") -ForegroundColor Green
+foreach ($tp in $patchedPakList)   { Write-Host ("       -> (pak)   " + $tp) -ForegroundColor Gray }
+foreach ($tl in $patchedLooseList) { Write-Host ("       -> (loose) " + $tl) -ForegroundColor Gray }
+if ($patchedPakList.Count -eq 0 -and $patchedLooseList.Count -eq 0) {
+    Write-Host (Msg "       (未发现可注入的语言包或散装文本表，请确认游戏已安装对应语言包)" "       (No injectable language pack or loose text table found - please check the installed language packs)") -ForegroundColor Yellow
+}
+if ($textErrList.Count -gt 0) {
+    Write-Host (Msg "  [错误] 本地化文本注入出现错误：" "  [ERROR] Localization text injection reported errors:") -ForegroundColor Red
+    foreach ($te in $textErrList) { Write-Host ("       " + $te) -ForegroundColor Red }
+    exit 6
+}
+
+# 5.3 manifest 账本（含文本注入账目，供卸载脚本精准回滚）
+$manifestObj = [ordered]@{
+    version            = $ModVersion
+    mode               = $mountMode
+    purple_orb_preset  = $PurpleOrbPreset
+    blue_orb_preset    = $BlueOrbPreset
+    installed_at       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+    text_patch_mode    = "inplace_6keys"
+    text_keys          = @($textResult.Keys)
+    text_patched_paks  = @($patchedPakList)
+    text_patched_loose = @($patchedLooseList)
+}
+$manifestJson = ($manifestObj | ConvertTo-Json -Depth 6)
 $manifestPath = Join-Path $modSubDir "install_manifest.json"
-$manifestJson = "{`n  `"version`": `"0.3.0`",`n  `"mode`": `"$mountMode`",`n  `"lang`": `"$Lang`",`n  `"purple_orb_preset`": $PurpleOrbPreset,`n  `"blue_orb_preset`": $BlueOrbPreset,`n  `"installed_at`": `"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`"`n}`n"
 [System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host (Msg "  [OK] 已写入安装账本 -> mods\DMC5_Yamato\install_manifest.json (v$ModVersion)" "  [OK] Wrote the install ledger -> mods\DMC5_Yamato\install_manifest.json (v$ModVersion)") -ForegroundColor Green
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Green
