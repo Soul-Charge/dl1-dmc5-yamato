@@ -1359,6 +1359,11 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     // jce.fieldRadius (40m).
     const float atkR = std::max(8.0f, jce.attackRadius);
 
+    // ---- M2 (连斩密度 / 刀光材质): Phase-3-only visual constants; combat timing is untouched. ----
+    constexpr float kM2CoreScale   = 0.55f;   // 主痕白芯宽度缩放
+    constexpr float kM2HaloScale   = 0.55f;   // 青紫泛光宽度缩放
+    constexpr float kM2MainLifeMul = 1.75f;   // 主痕寿命延长 -> 主痕重叠更久
+
     // High-sky 3D dimensional eclipse anchor (exact F132-F166!)
     RenderHighSkyEclipse3D(snap, r, 0.88f);
 
@@ -1386,8 +1391,8 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
         Push3DPlaneQuad(darkPlanes, c, VMul(d1, 4.5f), VMul(d2, 2.2f), 0, 0, 1, 1, 0.03f, 0.05f, 0.16f, 0.42f * env);
     }
 
-    // 2. 8 Giant 3D Curved Crescent Spatial Arcs (exact F144/F156 sweeping curved blades in 3D sky!)
-    for (int i = 0; i < 8; ++i) {
+    // 2. M2: 4 Giant 3D Curved Crescent Spatial Arcs (少量弧形起笔, exact F144/F156)
+    for (int i = 0; i < 4; ++i) {
         float spT = Hash01(seed + 131u, static_cast<uint32_t>(i)) * 0.52f;
         float life = 0.24f + 0.14f * Hash01(seed + 149u, static_cast<uint32_t>(i));
         float age = (t - spT) / life;
@@ -1418,10 +1423,10 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
                 float uPrev = static_cast<float>(s - 1) / static_cast<float>(kSegs);
                 bool violet = (i % 2 == 0);
                 Push3DRibbonSegment(wideHalos, prevPt, pt, snap.camPos,
-                                    0.32f * taper * env, 0.32f * taper * env, uPrev, u,
+                                    0.32f * kM2HaloScale * taper * env, 0.32f * kM2HaloScale * taper * env, uPrev, u,
                                     violet ? 0.68f : 0.25f, violet ? 0.42f : 0.85f, 1.0f, 0.78f * env);
                 Push3DRibbonSegment(razorCores, prevPt, pt, snap.camPos,
-                                    0.075f * taper * env, 0.075f * taper * env, uPrev, u,
+                                    0.075f * kM2CoreScale * taper * env, 0.075f * kM2CoreScale * taper * env, uPrev, u,
                                     0.98f, 0.99f, 1.0f, 0.98f * env);
             }
             prevPt = pt;
@@ -1431,7 +1436,7 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     // 3. 56 True-3D Long Perspective Spatial Laser Slashes (exact F156/F168 crossing the entire 3D arena!)
     for (int i = 0; i < 56; ++i) {
         float spT = Hash01(seed + 307u, static_cast<uint32_t>(i)) * 0.72f;
-        float life = 0.16f + 0.20f * Hash01(seed + 317u, static_cast<uint32_t>(i));
+        float life = (0.16f + 0.20f * Hash01(seed + 317u, static_cast<uint32_t>(i))) * kM2MainLifeMul;
         float age = (t - spT) / life;
         if (age < 0.0f || age > 1.0f) continue;
 
@@ -1475,10 +1480,10 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
                 }
                 float uPrev = static_cast<float>(s - 1) / static_cast<float>(kJags);
                 Push3DRibbonSegment(wideHalos, prev, pt, snap.camPos,
-                                    0.18f * env, 0.18f * env, uPrev, u,
+                                    0.18f * kM2HaloScale * env, 0.18f * kM2HaloScale * env, uPrev, u,
                                     0.26f, 0.72f, 1.0f, 0.72f * env);
                 Push3DRibbonSegment(razorCores, prev, pt, snap.camPos,
-                                    0.055f * env, 0.055f * env, uPrev, u,
+                                    0.055f * kM2CoreScale * env, 0.055f * kM2CoreScale * env, uPrev, u,
                                     0.98f, 0.99f, 1.0f, 1.0f * env);
                 prev = pt;
             }
@@ -1488,14 +1493,14 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
                                 (isWideBlueBand ? 0.62f : 0.28f) * env,
                                 0.0f, 1.0f, 0.03f, 0.06f, 0.22f, 0.65f * env);
             Push3DRibbonSegment(wideHalos, p0, p1, snap.camPos,
-                                (isWideBlueBand ? 0.48f : 0.20f) * env,
-                                (isWideBlueBand ? 0.48f : 0.20f) * env,
+                                (isWideBlueBand ? 0.48f : 0.20f) * kM2HaloScale * env,
+                                (isWideBlueBand ? 0.48f : 0.20f) * kM2HaloScale * env,
                                 0.0f, 1.0f,
                                 isWideBlueBand ? 0.28f : 0.36f,
                                 isWideBlueBand ? 0.44f : 0.80f,
                                 1.0f, (isWideBlueBand ? 0.84f : 0.72f) * env);
             Push3DRibbonSegment(razorCores, p0, p1, snap.camPos,
-                                0.055f * env, 0.055f * env,
+                                0.055f * kM2CoreScale * env, 0.055f * kM2CoreScale * env,
                                 0.0f, 1.0f, 0.98f, 0.99f, 1.0f, 1.0f * env);
         }
     }
@@ -1525,19 +1530,82 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
             Vec3 p1 = VAdd(p0, VMul(dir, segLen));
 
             Push3DRibbonSegment(wideHalos, p0, p1, snap.camPos,
-                                0.095f * env, 0.025f * env, 0.0f, 1.0f,
+                                0.095f * kM2HaloScale * env, 0.025f * kM2HaloScale * env, 0.0f, 1.0f,
                                 0.42f, 0.78f, 1.0f, 0.68f * env);
             Push3DRibbonSegment(razorCores, p0, p1, snap.camPos,
-                                0.032f * env, 0.010f * env, 0.0f, 1.0f,
+                                0.032f * kM2CoreScale * env, 0.010f * kM2CoreScale * env, 0.0f, 1.0f,
                                 0.98f, 0.99f, 1.0f, 0.96f * env);
         }
     }
 
-    // 5. Ground crackling 3D electric arcs during late landing skid (F200-F212)
+    // 4b. M2 确定性短次斩: seed 哈希锁定的短直刃线（与长主痕分层, 端点锐利）
+    for (int i = 0; i < 64; ++i) {
+        float spT = Hash01(seed + 1201u, static_cast<uint32_t>(i)) * 0.82f;
+        float life = 0.10f + 0.12f * Hash01(seed + 1213u, static_cast<uint32_t>(i));
+        float age = (t - spT) / life;
+        if (age < 0.0f || age > 1.0f) continue;
+        float env = std::sin(age * kPi);
+
+        float az   = Hash01(seed + 1223u, i) * 6.283185f;
+        float dist = 2.2f + std::sqrt(Hash01(seed + 1237u, i)) * (atkR * 0.78f);
+        float h    = 0.30f + Hash01(seed + 1249u, i) * 7.0f;
+        Vec3 c   = {orig.x + std::cos(az) * dist, orig.y + h, orig.z + std::sin(az) * dist};
+        Vec3 dir = VNorm({
+            Hash01(seed + 1259u, i) - 0.5f,
+            (Hash01(seed + 1277u, i) - 0.5f) * 0.35f,
+            Hash01(seed + 1279u, i) - 0.5f
+        }, {1.0f, 0.0f, 0.0f});
+        float halfLen = 0.80f + 1.65f * Hash01(seed + 1283u, i);
+        Vec3 p0 = VSub(c, VMul(dir, halfLen));
+        Vec3 p1 = VAdd(c, VMul(dir, halfLen));
+
+        Push3DRibbonSegment(wideHalos, p0, p1, snap.camPos,
+                            0.060f * env, 0.020f * env, 0.0f, 1.0f,
+                            0.50f, 0.74f, 1.0f, 0.60f * env);
+        Push3DRibbonSegment(razorCores, p0, p1, snap.camPos,
+                            0.020f * env, 0.006f * env, 0.0f, 1.0f,
+                            0.98f, 0.99f, 1.0f, 0.90f * env);
+    }
+
+    // 4c. M2 断裂余痕: 晚段沿主方向断开的 3..5 段短碎痕（确定性间隔, 逐段变淡）
+    for (int i = 0; i < 24; ++i) {
+        float spT = 0.36f + Hash01(seed + 1301u, static_cast<uint32_t>(i)) * 0.48f;
+        float life = 0.20f + 0.16f * Hash01(seed + 1319u, static_cast<uint32_t>(i));
+        float age = (t - spT) / life;
+        if (age < 0.0f || age > 1.0f) continue;
+        float env = std::sin(age * kPi);
+
+        float az   = Hash01(seed + 1321u, i) * 6.283185f;
+        float dist = 1.8f + std::sqrt(Hash01(seed + 1361u, i)) * (atkR * 0.80f);
+        float h    = 0.30f + Hash01(seed + 1373u, i) * 7.2f;
+        Vec3 c   = {orig.x + std::cos(az) * dist, orig.y + h, orig.z + std::sin(az) * dist};
+        Vec3 dir = VNorm({
+            Hash01(seed + 1381u, i) - 0.5f,
+            (Hash01(seed + 1399u, i) - 0.5f) * 0.45f,
+            Hash01(seed + 1409u, i) - 0.5f
+        }, {1.0f, 0.0f, 0.0f});
+        int   pieces = 3 + static_cast<int>(Hash01(seed + 1423u, i) * 3.0f);  // 3..5 段
+        float segLen = 0.28f + 0.42f * Hash01(seed + 1427u, i);
+        float gapLen = 0.18f + 0.22f * Hash01(seed + 1429u, i);
+        for (int s = 0; s < pieces; ++s) {
+            float off = (static_cast<float>(s) - 0.5f * static_cast<float>(pieces - 1)) * (segLen + gapLen);
+            Vec3 a = VAdd(c, VMul(dir, off - segLen * 0.5f));
+            Vec3 b = VAdd(c, VMul(dir, off + segLen * 0.5f));
+            float fade = 1.0f - 0.12f * static_cast<float>(s);
+            Push3DRibbonSegment(wideHalos, a, b, snap.camPos,
+                                0.050f * env * fade, 0.016f * env * fade, 0.0f, 1.0f,
+                                0.52f, 0.70f, 1.0f, 0.52f * env);
+            Push3DRibbonSegment(razorCores, a, b, snap.camPos,
+                                0.016f * env * fade, 0.005f * env * fade, 0.0f, 1.0f,
+                                0.98f, 0.99f, 1.0f, 0.85f * env);
+        }
+    }
+
+    // 5. M2: sparse 3D electric arcs — 4 arcs, each two bent quads (F200-F212)
     if (r.srvElec0001 && t > 0.65f) {
         float eEnv = std::sin(((t - 0.65f) / 0.35f) * kPi);
         int baseFrame = static_cast<int>(el * 28.0f);
-        for (int i = 0; i < 12; ++i) {
+        for (int i = 0; i < 4; ++i) {
             int f = (baseFrame + i * 5) & 63;
             float u0 = (f % 8) * 0.125f, v0 = (f / 8) * 0.125f;
             float ang = Hash01(seed + 971u, i) * 6.283185f;
@@ -1546,9 +1614,14 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
             Vec3 toCam = VNorm(VSub(snap.camPos, c), {0.0f, 0.0f, 1.0f});
             Vec3 right = VNorm(VCross({0.0f, 1.0f, 0.0f}, toCam), {1.0f, 0.0f, 0.0f});
             float sc = 1.1f + Hash01(seed + 997u, i) * 1.4f;
-            Push3DPlaneQuad(elecVerts, c, VMul(right, sc), {0.0f, sc * 0.75f, 0.0f},
-                            u0, v0, u0 + 0.125f, v0 + 0.125f,
-                            0.38f, 0.86f, 1.0f, 0.92f * eEnv);
+            for (int k = 0; k < 2; ++k) {
+                float kf = static_cast<float>(k);
+                Vec3 cc = VAdd(c, VMul(right, (kf - 0.5f) * sc * 0.9f));
+                cc = VAdd(cc, {0.0f, (Hash01(seed + 1013u, i + k * 17) - 0.5f) * sc * 0.65f, 0.0f});
+                Push3DPlaneQuad(elecVerts, cc, VMul(right, sc * 0.62f), {0.0f, sc * 0.75f, 0.0f},
+                                u0, v0, u0 + 0.125f, v0 + 0.125f,
+                                0.38f, 0.86f, 1.0f, 0.82f * eEnv);
+            }
         }
     }
 
