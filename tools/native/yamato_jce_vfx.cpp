@@ -11,7 +11,7 @@ namespace {
 
 constexpr float kPi = 3.1415926535f;
 // M1 (收刀折射 / 终爆遮挡): visual-only parameters; never changes combat or timing.
-constexpr float kP4RefrScale = 0.30f;   // Phase 4 world-space cut displacement kept at ~30% of the old value
+constexpr float kP4RefrScale = 0.20f;   // M1b: 收刀世界切面位移再降至 ~20% (M1 为 30%)
 
 template <typename T>
 inline void SafeRelease(T*& p) {
@@ -485,6 +485,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
     float fres  = pow(1.0f - ndv, 2.8f);
     float2 suv  = i.pos.xy * uScreenParams.xy;
     float curZ  = i.pos.z;
+    float  prot = JceMirrorProtect(suv);   // M1b: 刀镡星芒/屏心保护区（本次补修: P4/P5 的 alpha 也生效）
 
     float isBevel = step(1.05f, i.uv.x);
     float bx      = min(frac(i.uv.x), 1.0f - frac(i.uv.x));
@@ -512,7 +513,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
         col += MaybeLinM(float3(0.22f, 0.42f, 0.76f)) * (fres * 0.14f);
 
         float a = saturate(lerp(0.68f, 0.88f, saturate(0.35f + fres * 0.55f)) * uCamPosAlpha.w);
-        return float4(col, a);
+        return float4(col, a * (1.0f - 0.75f * prot));
     } else if (uFxParams.x < 1.5f) {
         // Mode 1: Phase 4 Mid / Near 3D Transparent Refractive Spatial Slabs (exact F244/F268/F278/F288/F296!)
         // High opacity clean world-space offset + crisp double-image ghost, ZERO 2D white border!
@@ -539,10 +540,10 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
         col += MaybeLinM(float3(0.42f, 0.62f, 0.88f)) * (fres * 0.12f);
 
         float a = saturate(lerp(0.86f, 0.96f, fres) * uCamPosAlpha.w);
-        return float4(col, a);
+        return float4(col, a * (1.0f - 0.85f * prot));
     } else {
         // Mode 2: Phase 5 Shattered Dark Obsidian Steel-Blue Mirror Shards (exact F313/F316/F320/F334!)
-        float2 shiftUv = uRefractVec.xy + float2(N.x, -N.y) * (uTintParams.w * 0.35f);
+        float2 shiftUv = (uRefractVec.xy + float2(N.x, -N.y) * (uTintParams.w * 0.35f)) * (1.0f - 0.90f * prot);
         float2 uvMain  = clamp(suv - shiftUv, float2(0.002f, 0.002f), float2(0.998f, 0.998f));
         float3 envRefr = g_sceneTex.SampleLevel(g_sampClamp, uvMain, 0.0f).rgb;
         float albMod   = 0.82f + 0.28f * g_albTex.Sample(g_sampWrap, frac(i.uv)).r;
@@ -550,8 +551,9 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
         // Narrow razor specular glints as wide dark mirror monoliths tumble across light directions
         float3 L1 = normalize(float3(0.45f, 0.80f, 0.38f));
         float3 L2 = normalize(float3(-0.62f, 0.42f, -0.66f));
-        float spec = pow(saturate(dot(N, normalize(L1 + V))), 48.0f) * 0.95f
-                   + pow(saturate(dot(N, normalize(L2 + V))), 64.0f) * 0.55f;
+        float spec = pow(saturate(dot(N, normalize(L1 + V))), 48.0f) * 2.20f
+                   + pow(saturate(dot(N, normalize(L2 + V))), 64.0f) * 1.30f
+                   + pow(1.0f - ndv, 1.5f) * 0.55f;   // M1b: 高反光碎片掠射亮边
 
         // Deep dark smoked obsidian-indigo mirror body (F313/F320/F334 dark reflective plates!)
         float3 darkBody = bodyTint * lerp(0.55f, 1.05f, fres) * albMod;
@@ -564,7 +566,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
         col += MaybeLinM(float3(0.84f, 0.92f, 1.00f)) * spec;
 
         float a = saturate(lerp(0.62f, 0.95f, saturate(fres * 0.7f + spec * 0.3f)) * uCamPosAlpha.w);
-        return float4(col, a);
+        return float4(col, a * (1.0f - 0.95f * prot));
     }
 }
 )";
@@ -907,7 +909,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         // Razor Noto sheath-click starburst + sleek horizontal ice-white lens flare (exact F308-F310!)
         float cf = uFxParams.y;
         if (cf > 0.01f) {
-            float2 hiltUv = float2(0.45f, 0.56f);
+            float2 hiltUv = uHiltUvFlag.xy;   // M1b: 星芒锚在真实刀镡/刀柄投影上(此前硬编码会错位)
             float2 dH = uv - hiltUv;
             float hBar = exp(-abs(dH.y) * 140.0f) * exp(-abs(dH.x) * 1.55f);
             float vBar = exp(-abs(dH.x * aspect) * 95.0f) * exp(-abs(dH.y) * 14.0f);
@@ -1371,10 +1373,13 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     std::vector<RibbonVertex3D> wideHalos;
     std::vector<RibbonVertex3D> razorCores;
     std::vector<RibbonVertex3D> elecVerts;
+    std::vector<RibbonVertex3D> camHalos, camCores;   // M2b: 相机基向量视野跟随斩层
     darkPlanes.reserve(4096);
     wideHalos.reserve(16384);
     razorCores.reserve(24576);
     elecVerts.reserve(2048);
+    camHalos.reserve(4096);
+    camCores.reserve(4096);
 
     // 1. 12 Giant 3D Indigo-Black Spatial Tear Shadow Planes slicing the midnight void
     for (int i = 0; i < 12; ++i) {
@@ -1601,6 +1606,82 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
         }
     }
 
+    // 4d. M2 返工: 视野跟随斩层 — 用相机基向量把 分批交叉长斩 / 密集短斩 / 断续余痕
+    //     锚在可视锥内(任意俯仰/转身都可见)，原世界斩保留；端点渐显渐隐，避开屏心。
+    {
+        const Vec3 cF = snap.camFwd, cR = snap.camRight;
+        const Vec3 cU = VNorm(VCross(cF, cR), {0.0f, 1.0f, 0.0f});
+        // ProjectWorldToUV: cy = m[1][0]*x + m[1][1]*y + m[1][2]*z + m[1][3]，垂直投影轴是第 1 行 xyz。
+        // 取整行长度倒数（仰视近 90° 不趋零）；长度非有限/近零时回退 0.55。
+        const float vpYLen2 = snap.viewProj.m[1][0] * snap.viewProj.m[1][0]
+                            + snap.viewProj.m[1][1] * snap.viewProj.m[1][1]
+                            + snap.viewProj.m[1][2] * snap.viewProj.m[1][2];
+        const float ty = (std::isfinite(vpYLen2) && vpYLen2 > 1e-8f) ? 1.0f / std::sqrt(vpYLen2) : 0.55f;
+        // 末段淡出：三类新增线统一乘，t→1 时 alpha 平滑归零，避免相位终点硬截断。
+        const float tailK = std::max(0.0f, std::min(1.0f, (t - 0.82f) / 0.18f));
+        const float tailFade = 1.0f - tailK * tailK * (3.0f - 2.0f * tailK);
+        auto camPt = [&](float sx, float sy) {
+            float ax = sx * ty, ay = sy * ty;
+            return Vec3{snap.camPos.x + (cF.x + cR.x * ax + cU.x * ay) * 4.0f,
+                        snap.camPos.y + (cF.y + cR.y * ax + cU.y * ay) * 4.0f,
+                        snap.camPos.z + (cF.z + cR.z * ax + cU.z * ay) * 4.0f};
+        };
+        auto camSlash = [&](float x0, float y0, float x1, float y1, float w, float a) {
+            a *= tailFade;
+            Vec3 p0 = camPt(x0, y0), p1 = camPt(x1, y1);
+            Push3DRibbonSegment(camHalos, p0, p1, snap.camPos, w, w, 0.0f, 1.0f, 0.50f, 0.76f, 1.0f, a);
+            Push3DRibbonSegment(camCores, p0, p1, snap.camPos, w * 0.20f, w * 0.20f, 0.0f, 1.0f, 0.98f, 0.99f, 1.0f, std::min(1.0f, a * 1.5f));
+        };
+        // (1) 分批交叉长斩: 3 批, 每批在偏屏心点 X 形交叉的长斩
+        for (int b = 0; b < 3; ++b) {
+            float age = (t - (0.05f + 0.31f * b)) / 0.30f;
+            if (age <= 0.0f || age >= 1.0f) continue;
+            float env = std::sin(age * kPi);
+            float ca = Hash01(seed + 1501u, b) * 6.283185f;
+            float cr = 0.34f + 0.22f * Hash01(seed + 1511u, b);
+            float ox = std::cos(ca) * cr, oy = std::sin(ca) * cr;
+            float g = std::min(1.0f, age * 3.2f);
+            for (int k = 0; k < 2; ++k) {
+                float th = ca + 1.570796f + ((k == 0) ? 1.0f : -1.0f) * (0.25f + 0.30f * Hash01(seed + 1521u, k * 7 + b));
+                float hL = (1.00f + 0.65f * Hash01(seed + 1541u, b * 2 + k)) * g;
+                camSlash(ox - std::cos(th) * hL, oy - std::sin(th) * hL,
+                         ox + std::cos(th) * hL, oy + std::sin(th) * hL, 0.045f, 0.80f * env);
+            }
+        }
+        // (2) 密集短斩: 72 条环带短刃, 方向近切向, 远离屏心
+        for (int i = 0; i < 72; ++i) {
+            float age = (t - Hash01(seed + 1601u, i) * 0.92f) / (0.10f + 0.10f * Hash01(seed + 1611u, i));
+            if (age <= 0.0f || age >= 1.0f) continue;
+            float env = std::sin(age * kPi);
+            float ang = Hash01(seed + 1621u, i) * 6.283185f;
+            float rad = 0.38f + 0.35f * Hash01(seed + 1631u, i);
+            float cx = std::cos(ang) * rad, cy = std::sin(ang) * rad;
+            float th = ang + 1.570796f + (Hash01(seed + 1641u, i) - 0.5f) * 1.4f;
+            float hl = 0.05f + 0.10f * Hash01(seed + 1651u, i);
+            camSlash(cx - std::cos(th) * hl, cy - std::sin(th) * hl,
+                     cx + std::cos(th) * hl, cy + std::sin(th) * hl, 0.024f, 0.70f * env);
+        }
+        // (3) 断续余痕: 16 串 × 4..6 段短碎痕, 逐段减淡
+        for (int i = 0; i < 16; ++i) {
+            float age = (t - (0.18f + 0.62f * Hash01(seed + 1701u, i))) / (0.22f + 0.16f * Hash01(seed + 1711u, i));
+            if (age <= 0.0f || age >= 1.0f) continue;
+            float env = std::sin(age * kPi);
+            float ang = Hash01(seed + 1721u, i) * 6.283185f;
+            float rad = 0.38f + 0.35f * Hash01(seed + 1731u, i);
+            float cx = std::cos(ang) * rad, cy = std::sin(ang) * rad;
+            float th = ang + 1.570796f + (Hash01(seed + 1741u, i) - 0.5f) * 1.4f;
+            int pc = 4 + static_cast<int>(Hash01(seed + 1751u, i) * 3.0f);
+            for (int s = 0; s < pc; ++s) {
+                float off = (static_cast<float>(s) - 0.5f * static_cast<float>(pc - 1)) * 0.115f;
+                float hl = 0.030f + 0.020f * Hash01(seed + 1761u, i + s * 7);
+                float px = cx + std::cos(th) * off, py = cy + std::sin(th) * off;
+                camSlash(px - std::cos(th) * hl, py - std::sin(th) * hl,
+                         px + std::cos(th) * hl, py + std::sin(th) * hl,
+                         0.020f, 0.52f * env * (1.0f - 0.10f * static_cast<float>(s)));
+            }
+        }
+    }
+
     // 5. M2: sparse 3D electric arcs — 4 arcs, each two bent quads (F200-F212)
     if (r.srvElec0001 && t > 0.65f) {
         float eEnv = std::sin(((t - 0.65f) / 0.35f) * kPi);
@@ -1630,6 +1711,10 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     FlushRibbons3D(r, snap.viewProj, razorCores, 0, 1.0f, true,  true, nullptr, jce.totalElSec);
     if (!elecVerts.empty() && r.srvElec0001) {
         FlushRibbons3D(r, snap.viewProj, elecVerts, 2, 1.0f, true, true, r.srvElec0001, jce.totalElSec);
+    }
+    if (!camHalos.empty()) {
+        FlushRibbons3D(r, snap.viewProj, camHalos, 0, 0.0f, true, false, nullptr, jce.totalElSec);
+        FlushRibbons3D(r, snap.viewProj, camCores, 0, 1.0f, true, false, nullptr, jce.totalElSec);
     }
 }
 
@@ -1785,22 +1870,22 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 basePos.y + outDir.y * (spd * blastT) - 3.8f * blastT * blastT,
                 basePos.z + outDir.z * (spd * blastT)
             };
-            // M1: smaller + thinner far plates (was 0.58) and lower core opacity (was 0.88)
-            it.scale = {baseW * 0.50f, baseH * 0.50f, 1.0f};
+            // M1b: 终爆改细长高反光半透明碎片 (原 0.50 大块)
+            it.scale = {baseW * 0.16f, baseH * 0.66f, 1.0f};
             it.rx = rx0 + blastT * (2.6f + 4.4f * Hash01(seed + 127u, i));
             it.ry = ry0 + blastT * (2.2f + 4.0f * Hash01(seed + 131u, i));
             it.rz = rz0 + blastT * (2.8f + 4.8f * Hash01(seed + 137u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha * 0.62f;
+            it.alpha   = flyAlpha * 0.42f;
             it.refrStr = 0.08f;
-            it.tr = 0.10f; it.tg = 0.12f; it.tb = 0.22f;
+            it.tr = 0.56f; it.tg = 0.70f; it.tb = 0.96f;
             it.shiftU  = 0.03f; it.shiftV = 0.015f;
         } else {
             it.pos   = {basePos.x + tremble, basePos.y, basePos.z};
-            it.scale = {baseW, baseH, 1.0f};
+            it.scale = {baseW * 0.68f, baseH * 0.68f, 1.0f};   // M1b: 收刀大块切面进一步缩小
             it.rx = rx0; it.ry = ry0; it.rz = rz0;
             it.mode    = 0;
-            it.alpha   = 0.86f * fadeInP4;
+            it.alpha   = 0.60f * fadeInP4;
             it.refrStr = 0.09f;
             bool cyanSlab = (i % 3 != 0);
             it.tr = cyanSlab ? 0.44f : 0.56f;
@@ -1863,16 +1948,16 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 float dsc = 0.55f + 0.70f * Hash01(seed + 317u, i);
                 it.scale = {dsc, dsc, dsc};
             } else {
-                // M1: lower the huge near plate share (was 0.76/0.72) and its inner opacity
-                it.scale = {baseW * 0.52f, baseH * 0.50f, 1.0f};
+                // M1b: 终爆改细长高反光半透明碎片
+                it.scale = {baseW * 0.17f, baseH * 0.62f, 1.0f};
             }
             it.rx = rx0 + blastT * (3.6f + 6.2f * Hash01(seed + 331u, i));
             it.ry = ry0 + blastT * (3.2f + 5.8f * Hash01(seed + 347u, i));
             it.rz = rz0 + blastT * (4.0f + 6.6f * Hash01(seed + 353u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha * 0.74f;
+            it.alpha   = flyAlpha * 0.46f;
             it.refrStr = 0.09f;
-            it.tr = 0.11f; it.tg = 0.13f; it.tb = 0.24f;
+            it.tr = 0.60f; it.tg = 0.74f; it.tb = 0.98f;
             it.shiftU  = 0.035f; it.shiftV = 0.018f;
         } else {
             // Skip mid/near slab if right on top of the camera lens (< 1.15m) so it doesn't clip near plane
@@ -1880,10 +1965,10 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
             if (cDist < 1.25f) continue;
 
             it.pos   = {basePos.x + tremble, basePos.y, basePos.z};
-            it.scale = {baseW, baseH, 1.0f};
+            it.scale = {baseW * 0.64f, baseH * 0.62f, 1.0f};   // M1b: 收刀大块切面进一步缩小
             it.rx = rx0; it.ry = ry0; it.rz = rz0;
             it.mode    = 1;
-            it.alpha   = 0.94f * fadeInP4;
+            it.alpha   = 0.62f * fadeInP4;
             it.refrStr = 0.10f;
             it.ghost   = isP5Pre ? 0.78f : ((i % 2 == 0) ? 0.56f : 0.28f);
             // Subtle cool-slate / pale-violet variation per 3D slab
@@ -1940,9 +2025,9 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
             it.ry = (Hash01(seed + 983u, i) - 0.5f) * 2.2f + bt * (2.5f + 5.5f * Hash01(seed + 991u, i));
             it.rz = (Hash01(seed + 997u, i) - 0.5f) * 3.0f + bt * (3.2f + 5.8f * Hash01(seed + 1009u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha * 0.85f;
+            it.alpha   = flyAlpha * 0.58f;
             it.refrStr = 0.12f;
-            it.tr = 0.30f; it.tg = 0.36f; it.tb = 0.55f;
+            it.tr = 0.68f; it.tg = 0.80f; it.tb = 1.00f;
             it.shiftU  = 0.02f * ((i % 2 == 0) ? 1.0f : -1.0f);
             it.shiftV  = 0.010f;
             it.ghostSign = 1.0f;
@@ -1991,8 +2076,8 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                                      VMul(camU, sy0 * radialPush + dropY))));
 
             // M1: smaller hero plates (was 0.72..1.50 x 1.15..2.40)
-            float wSc = 0.45f + 0.48f * Hash01(seed + 599u, i);
-            float hSc = 0.70f + 0.78f * Hash01(seed + 607u, i);
+            float wSc = 0.14f + 0.16f * Hash01(seed + 599u, i);   // M1b: 细长高反光碎片
+            float hSc = 0.60f + 0.60f * Hash01(seed + 607u, i);
 
             ShardDrawItem it{};
             it.vb = pm.vb; it.ib = pm.ib; it.idxCnt = pm.idxCnt;
@@ -2002,9 +2087,9 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
             it.ry    = (Hash01(seed + 619u, i) - 0.5f) * 2.0f + bt * (2.4f + 4.4f * Hash01(seed + 631u, i));
             it.rz    = (Hash01(seed + 641u, i) - 0.5f) * 3.14f + bt * (1.8f + 3.2f * Hash01(seed + 643u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha * 0.55f;
+            it.alpha   = flyAlpha * 0.36f;
             it.refrStr = 0.11f;
-            it.tr = 0.085f; it.tg = 0.095f; it.tb = 0.185f;
+            it.tr = 0.52f; it.tg = 0.64f; it.tb = 0.90f;
             it.shiftU  = 0.045f * ((i % 2 == 0) ? 1.0f : -1.0f);
             it.shiftV  = 0.020f;
             it.ghostSign = 1.0f;
