@@ -10,6 +10,8 @@ namespace YamatoJceVfx {
 namespace {
 
 constexpr float kPi = 3.1415926535f;
+// M1 (收刀折射 / 终爆遮挡): visual-only parameters; never changes combat or timing.
+constexpr float kP4RefrScale = 0.30f;   // Phase 4 world-space cut displacement kept at ~30% of the old value
 
 template <typename T>
 inline void SafeRelease(T*& p) {
@@ -53,6 +55,7 @@ struct alignas(16) JceMirrorCB {
     float screenParams[4];    // x = 1/W, y = 1/H, z = W/H, w = rtvIsSrgb
     float fxParams[4];        // x = mode (0=P4 sky/far slab, 1=P4 mid/near refractive slab, 2=P5 obsidian flying shard), y = ghostStr, z = hasDepth, w = hasNrm
     float refractVec[4];      // xy = projected 2D screen-space shift (in UV units), z = ghostSign (+1/-1), w = shardTimeOrSeed
+    float protectUv[4];       // xy = 3P player-centre screen uv, zw = 1P hilt/tsuba screen uv (M1)
 };
 
 struct alignas(16) JcePostCB {
@@ -64,6 +67,7 @@ struct alignas(16) JcePostCB {
     float camPosOriginU[4];   // xyz = camPos, w = originScreenU
     float originWorldV[4];    // xyz = originWorld, w = originScreenV
     float camFwdFlag[4];      // xyz = camFwd, w = originOnScreen (0..1)
+    float hiltUvFlag[4];      // xy = 1P hilt/tsuba screen uv, z = 1 when from world anchor, w = unused
 };
 
 // =========================================================================
@@ -407,6 +411,7 @@ cbuffer JceMirrorCB : register(b0) {
     float4 uScreenParams; // x = 1/W, y = 1/H, z = W/H, w = rtvIsSrgb
     float4 uFxParams;     // x = mode (0=P4 far sky slab, 1=P4 mid/near refractive slab, 2=P5 obsidian shard), y = ghostStr, z = hasDepth, w = hasNrm
     float4 uRefractVec;   // xy = projected 2D UV shift for this 3D slab, z = ghostSign, w = seedVal
+    float4 uProtectUv;    // xy = 3P player-centre screen uv, zw = 1P hilt/tsuba screen uv (M1)
 };
 Texture2D g_sceneTex      : register(t0);
 Texture2D g_nrmTex        : register(t1);
@@ -453,6 +458,19 @@ float2 SafeSampleUV(float2 baseUv, float2 shiftUv, float shardDepth) {
     return target;
 }
 
+float JceMirrorEdgeFade(float2 uv) {
+    float2 e = min(uv, 1.0f - uv);
+    return smoothstep(0.0f, 0.12f, min(e.x * uScreenParams.z, e.y));
+}
+
+float JceMirrorProtect(float2 uv) {
+    float2 dC = uv - uProtectUv.xy;
+    float pC = 1.0f - smoothstep(0.05f, 0.22f, length(float2(dC.x * uScreenParams.z, dC.y)));
+    float2 dH = uv - uProtectUv.zw;
+    float pH = 1.0f - smoothstep(0.03f, 0.13f, length(float2(dH.x * uScreenParams.z, dH.y)));
+    return saturate(max(pC, pH));
+}
+
 float4 PS_JceMirror(PS_IN i) : SV_TARGET {
     float3 N = normalize(i.wnrm);
     float3 V = normalize(uCamPosAlpha.xyz - i.wpos);
@@ -477,7 +495,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
 
     if (uFxParams.x < 0.5f) {
         // Mode 0: Phase 4 Far / High-Sky Giant Dimensional Rift Slabs (exact F268-F304 broken indigo-cyan sky geometry!)
-        float2 shiftUv = uRefractVec.xy;
+        float2 shiftUv = uRefractVec.xy * JceMirrorEdgeFade(suv) * (1.0f - 0.90f * JceMirrorProtect(suv));
         float2 uvMain  = SafeSampleUV(suv, shiftUv, curZ);
         float3 refr;
         refr.r = g_sceneTex.SampleLevel(g_sampClamp, clamp(uvMain + float2(0.0016f, 0.0f), 0.002f, 0.998f), 0.0f).r;
@@ -487,7 +505,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
         // Subtle cool-indigo nebula depth gradient across the giant 3D slab (ZERO white outline!)
         float grad = lerp(0.76f, 1.08f, saturate(frac(i.uv.y) * 0.85f + frac(i.uv.x) * 0.15f));
         float lum  = dot(refr, float3(0.299f, 0.587f, 0.114f));
-        float3 coolRefr = lerp(refr, float3(lum * 0.45f, lum * 0.72f, lum * 1.18f), 0.48f);
+        float3 coolRefr = lerp(refr, float3(lum * 0.45f, lum * 0.72f, lum * 1.18f), 0.24f);
         float3 col = coolRefr * bodyTint * grad;
         // Very subtle dark bevel / dim cool optical rim (NO bright white lines!)
         col = lerp(col, col * 0.72f, edgeLip * 0.45f + isBevel * 0.55f);
@@ -498,7 +516,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
     } else if (uFxParams.x < 1.5f) {
         // Mode 1: Phase 4 Mid / Near 3D Transparent Refractive Spatial Slabs (exact F244/F268/F278/F288/F296!)
         // High opacity clean world-space offset + crisp double-image ghost, ZERO 2D white border!
-        float2 shiftUv = uRefractVec.xy;
+        float2 shiftUv = uRefractVec.xy * JceMirrorEdgeFade(suv) * (1.0f - 0.90f * JceMirrorProtect(suv));
         float2 uvMain  = SafeSampleUV(suv, shiftUv, curZ);
         float2 uvGhost = SafeSampleUV(suv, shiftUv * (-0.52f * uRefractVec.z), curZ);
 
@@ -513,7 +531,7 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
 
         // Mild cool steel tint so the displaced slab reads as an unmistakable physical cut in 3D space without glowing white
         float lum = dot(refr, float3(0.299f, 0.587f, 0.114f));
-        float3 coldRefr = lerp(refr, float3(lum * 0.78f, lum * 0.88f, lum * 1.08f), 0.28f);
+        float3 coldRefr = lerp(refr, float3(lum * 0.78f, lum * 0.88f, lum * 1.08f), 0.14f);
         float3 col = coldRefr * bodyTint;
 
         // Subtle dark prism edge refraction shadow + whisper-thin grazing optical sheen (NEVER bright white!)
@@ -541,11 +559,11 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
         float3 col = lerp(darkBody, darkRefl, lerp(0.42f, 0.18f, fres));
 
         // Restrained dark steel-blue cut edge (eliminates white aluminum window-frame artifact!)
-        col += MaybeLinM(float3(0.26f, 0.34f, 0.52f)) * (isBevel * (0.24f + 0.22f * fres));
-        col += MaybeLinM(float3(0.36f, 0.46f, 0.66f)) * (edgeLip * 0.18f);
+        col += MaybeLinM(float3(0.26f, 0.34f, 0.52f)) * (isBevel * (0.34f + 0.30f * fres));
+        col += MaybeLinM(float3(0.36f, 0.46f, 0.66f)) * (edgeLip * 0.30f);
         col += MaybeLinM(float3(0.84f, 0.92f, 1.00f)) * spec;
 
-        float a = saturate(lerp(0.82f, 0.95f, saturate(fres * 0.7f + spec * 0.3f)) * uCamPosAlpha.w);
+        float a = saturate(lerp(0.62f, 0.95f, saturate(fres * 0.7f + spec * 0.3f)) * uCamPosAlpha.w);
         return float4(col, a);
     }
 }
@@ -570,6 +588,7 @@ cbuffer JcePostCB : register(b0) {
     float4 uCamPosOriginU; // xyz = camPos, w = originScreenU
     float4 uOriginWorldV;  // xyz = originWorld, w = originScreenV
     float4 uCamFwdFlag;    // xyz = camFwd, w = originOnScreen
+    float4 uHiltUvFlag;   // xy = 1P hilt/tsuba screen uv, z = valid, w = unused
 };
 Texture2D g_sceneTex      : register(t0);
 Texture2D g_fractalTex    : register(t1);
@@ -607,6 +626,20 @@ float Hash11(float p) {
     p *= p + 33.33f;
     p *= p + p;
     return frac(p);
+}
+
+// M1: screen-edge displacement fade + 3P player-centre / 1P hilt protect-zone weight
+float JceScreenEdgeFade(float2 uv, float aspect) {
+    float2 e = min(uv, 1.0f - uv);
+    return smoothstep(0.0f, 0.16f, min(e.x * aspect, e.y));
+}
+
+float JceProtectWeight(float2 uv, float2 centerUv, float2 hiltUv, float aspect) {
+    float2 dC = uv - centerUv;
+    float pC = 1.0f - smoothstep(0.05f, 0.22f, length(float2(dC.x * aspect, dC.y)));
+    float2 dH = uv - hiltUv;
+    float pH = 1.0f - smoothstep(0.03f, 0.13f, length(float2(dH.x * aspect, dH.y)));
+    return saturate(max(pC, pH));
 }
 
 // Reconstruct world position & world ray from screen UV and normalized depth [0=near, 1=far]
@@ -775,9 +808,14 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         float distWeight = isSky ? 1.0f : smoothstep(0.95f, 1.45f, camDist);
         if (uFxParams.w > 0.5f && rawDepth < 0.014f) distWeight = 0.0f;
 
+        // ---- M1: 收刀折射位移约 30% + 屏幕边缘渐隐 + 中心/刀镡保护区 ----
+        float edgeFade = JceScreenEdgeFade(uv, aspect);
+        float protect  = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
+        float refrW    = distWeight * edgeFade * (1.0f - 0.90f * protect);
+
         // Project 3D displaced world coordinate back to screen UV -> genuine 3D perspective displacement!
         float2 refrUv = uv;
-        float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * distWeight, 1.0f));
+        float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * (0.30f * refrW), 1.0f));
         if (shiftedClip.w > 0.05f) {
             float2 projUv = float2(shiftedClip.x / shiftedClip.w * 0.5f + 0.5f,
                                    0.5f - shiftedClip.y / shiftedClip.w * 0.5f);
@@ -785,31 +823,34 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             // Clamp max shift to +/- 72px to avoid extreme UV stretching near silhouette boundaries
             float2 maxShift = float2(72.0f, 54.0f) * uScreenParams.xy;
             deltaUv = clamp(deltaUv, -maxShift, maxShift);
-            refrUv = uv + deltaUv * distWeight;
+            refrUv = uv + deltaUv * refrW;
             // Guard against dragging close 1P hands into displaced background pixels
-            if (uFxParams.w > 0.5f && distWeight > 0.2f) {
+            if (uFxParams.w > 0.5f && refrW > 0.2f) {
                 float dRef = g_sceneDepthTex.SampleLevel(g_sampClamp, clamp(refrUv, 0.002f, 0.998f), 0.0f).r;
-                if (dRef < 0.014f) refrUv = uv - deltaUv * (distWeight * 0.5f);
+                if (dRef < 0.014f) refrUv = uv - deltaUv * (refrW * 0.5f);
             }
         }
 
         float3 refrCol;
-        refrCol.r = SampleScene(refrUv + float2(0.0014f, 0.0f) * distWeight).r;
+        refrCol.r = SampleScene(refrUv + float2(0.0014f, 0.0f) * refrW).r;
         refrCol.g = SampleScene(refrUv).g;
-        refrCol.b = SampleScene(refrUv - float2(0.0014f, 0.0f) * distWeight).b;
+        refrCol.b = SampleScene(refrUv - float2(0.0014f, 0.0f) * refrW).b;
 
         // Subtle cool steel-blue vs slate-indigo tone shift per 3D world cell (NO white lines!)
         float h1 = Hash11(cellId * 0.419f + seed * 0.019f);
         float h2 = Hash11(cellId * 0.787f + seed * 0.031f);
         float lum = dot(refrCol, float3(0.299f, 0.587f, 0.114f));
-        float3 stasisBase = lerp(refrCol, float3(lum * 0.80f, lum * 0.86f, lum * 1.02f), 0.42f);
+        // M1: halve the blue-violet stasis tint; the centre/hilt zone keeps more true scene colour
+        float3 stasisBase = lerp(refrCol, float3(lum * 0.80f, lum * 0.86f, lum * 1.02f), 0.21f);
         float3 cellTint = lerp(MaybeLinP(float3(0.84f, 0.90f, 1.04f)),
                                MaybeLinP(float3(0.92f, 0.86f, 1.06f)), h1);
-        col = stasisBase * lerp(float3(1.0f, 1.0f, 1.0f), cellTint * lerp(0.86f, 1.04f, h2), distWeight);
+        cellTint = lerp(float3(1.0f, 1.0f, 1.0f), cellTint, 0.50f);
+        float tintW = distWeight * (1.0f - 0.50f * protect);
+        col = stasisBase * lerp(float3(1.0f, 1.0f, 1.0f), cellTint * lerp(0.86f, 1.04f, h2), tintW);
 
         // Extremely subtle 3D-world-anchored dark refraction crease (defined in 3D meters, NOT 2D screen lines!)
         float crease3D = (1.0f - smoothstep(0.005f, 0.045f, minPlaneDistM)) * distWeight * (isSky ? 0.25f : 0.65f);
-        col *= (1.0f - crease3D * 0.22f);
+        col *= (1.0f - crease3D * 0.22f * (1.0f - 0.8f * protect));
 
         // Signature DMC5 F244-F309 atmosphere driven by TRUE 3D world ray elevation (rayDir.y) & world distance!
         float distFog = isSky ? 1.0f : smoothstep(7.0f, 34.0f, camDist);
@@ -837,18 +878,21 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             if (uFxParams.w > 0.5f && rawDepth < 0.014f) distWeight = 0.0f;
 
             float jitter = sin(pEl * 360.0f) * 0.25f;
+            float edgeFade = JceScreenEdgeFade(uv, aspect);
+            float protect  = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
+            float refrW    = distWeight * edgeFade * (1.0f - 0.90f * protect);
             float2 refrUv = uv;
-            float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * (1.25f + jitter) * distWeight, 1.0f));
+            float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * (0.30f * (1.25f + jitter) * refrW), 1.0f));
             if (shiftedClip.w > 0.05f) {
                 float2 projUv = float2(shiftedClip.x / shiftedClip.w * 0.5f + 0.5f,
                                        0.5f - shiftedClip.y / shiftedClip.w * 0.5f);
                 float2 deltaUv = clamp(projUv - uv, float2(-90.0f, -65.0f) * uScreenParams.xy, float2(90.0f, 65.0f) * uScreenParams.xy);
-                refrUv = uv + deltaUv * distWeight;
+                refrUv = uv + deltaUv * refrW;
             }
             // Crisp horizontal triple-image split at the exact Noto click frame (F310!)
             float3 c0 = SampleScene(refrUv);
-            float3 c1 = SampleScene(refrUv + float2(24.0f, 0.0f) * uScreenParams.xy * distWeight);
-            float3 c2 = SampleScene(refrUv - float2(24.0f, 0.0f) * uScreenParams.xy * distWeight);
+            float3 c1 = SampleScene(refrUv + float2(24.0f, 0.0f) * uScreenParams.xy * refrW);
+            float3 c2 = SampleScene(refrUv - float2(24.0f, 0.0f) * uScreenParams.xy * refrW);
             col = (c0 * 0.58f + c1 * 0.23f + c2 * 0.23f) * MaybeLinP(float3(0.86f, 0.93f, 1.05f));
         } else {
             // Instant shatter release shockwave fading rapidly to crisp natural DL1 world!
@@ -1014,6 +1058,25 @@ void ComputeProjectedShiftUV(const Mtx44& vp, const Vec3& wp, const Vec3& worldO
     } else {
         outDu = maxShiftU * 0.45f;
         outDv = maxShiftV * 0.20f;
+    }
+}
+
+// M1: shared screen-space protect anchors — 3P player torso centre + 1P hilt/tsuba.
+void ComputeJceProtectUv(const RenderFrameSnapshot& snap, float& outCU, float& outCV,
+                         float& outHU, float& outHV) {
+    outCU = 0.5f; outCV = 0.52f;
+    if (snap.hasCamera) {
+        Vec3 pcW = {snap.jce.originWorld.x, snap.jce.originWorld.y + 1.10f, snap.jce.originWorld.z};
+        if (VLenSq(VSub(pcW, snap.camPos)) > 1.96f) {
+            float ou = 0.5f, ov = 0.52f;
+            if (ProjectWorldToUV(snap.viewProj, pcW, ou, ov)) { outCU = ou; outCV = ov; }
+        }
+    }
+    outHU = 0.45f; outHV = 0.56f;   // 1P click-starburst anchor fallback
+    if (snap.hiltPosValid) {
+        float hu = 0.45f, hv = 0.56f;
+        if (ProjectWorldToUV(snap.viewProj, snap.hiltWorldPos, hu, hv) &&
+            hu > 0.0f && hu < 1.0f && hv > 0.0f && hv < 1.0f) { outHU = hu; outHV = hv; }
     }
 }
 
@@ -1557,6 +1620,10 @@ void DrawSingleMirrorShard(const SharedResources& r, const RenderFrameSnapshot& 
     cb.refractVec[1]   = it.shiftV;
     cb.refractVec[2]   = it.ghostSign;
     cb.refractVec[3]   = it.seedVal;
+    float pcU = 0.5f, pcV = 0.52f, phU = 0.45f, phV = 0.56f;
+    ComputeJceProtectUv(snap, pcU, pcV, phU, phV);
+    cb.protectUv[0] = pcU; cb.protectUv[1] = pcV;
+    cb.protectUv[2] = phU; cb.protectUv[3] = phV;
 
     D3D11_MAPPED_SUBRESOURCE mp{};
     if (FAILED(r.ctx->Map(g_cbMirror, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) return;
@@ -1613,7 +1680,7 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     const float flyAlpha = (1.0f - blastT * blastT * blastT) * 0.96f;
 
     std::vector<ShardDrawItem> worldItems;
-    worldItems.reserve(80);
+    worldItems.reserve(128);
 
     // -------------------------------------------------------------------------
     // Layer A: 24 Giant Far / High-Sky 3D Spatial Rift Slabs (11m..24m, H=2m..14m, size 4.5m..10.5m)
@@ -1645,13 +1712,13 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 basePos.y + outDir.y * (spd * blastT) - 3.8f * blastT * blastT,
                 basePos.z + outDir.z * (spd * blastT)
             };
-            // Slightly fragment/shrink slightly as it blasts outward so silhouette reads crisp
-            it.scale = {baseW * 0.58f, baseH * 0.58f, 1.0f};
+            // M1: smaller + thinner far plates (was 0.58) and lower core opacity (was 0.88)
+            it.scale = {baseW * 0.50f, baseH * 0.50f, 1.0f};
             it.rx = rx0 + blastT * (2.6f + 4.4f * Hash01(seed + 127u, i));
             it.ry = ry0 + blastT * (2.2f + 4.0f * Hash01(seed + 131u, i));
             it.rz = rz0 + blastT * (2.8f + 4.8f * Hash01(seed + 137u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha * 0.88f;
+            it.alpha   = flyAlpha * 0.62f;
             it.refrStr = 0.08f;
             it.tr = 0.10f; it.tg = 0.12f; it.tb = 0.22f;
             it.shiftU  = 0.03f; it.shiftV = 0.015f;
@@ -1672,6 +1739,8 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 (Hash01(seed + 163u, i) - 0.5f) * 3.8f
             };
             ComputeProjectedShiftUV(snap.viewProj, it.pos, shift3D, 0.075f, 0.055f, it.shiftU, it.shiftV);
+            it.shiftU *= kP4RefrScale;   // M1: 收刀折射位移约 30%
+            it.shiftV *= kP4RefrScale;
         }
         it.ghostSign = (i % 2 == 0) ? 1.0f : -1.0f;
         it.seedVal   = static_cast<float>(i);
@@ -1721,14 +1790,14 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 float dsc = 0.55f + 0.70f * Hash01(seed + 317u, i);
                 it.scale = {dsc, dsc, dsc};
             } else {
-                // Wide obsidian mirror shard plates (exact F316/F320/F334!)
-                it.scale = {baseW * 0.76f, baseH * 0.72f, 1.0f};
+                // M1: lower the huge near plate share (was 0.76/0.72) and its inner opacity
+                it.scale = {baseW * 0.52f, baseH * 0.50f, 1.0f};
             }
             it.rx = rx0 + blastT * (3.6f + 6.2f * Hash01(seed + 331u, i));
             it.ry = ry0 + blastT * (3.2f + 5.8f * Hash01(seed + 347u, i));
             it.rz = rz0 + blastT * (4.0f + 6.6f * Hash01(seed + 353u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha;
+            it.alpha   = flyAlpha * 0.74f;
             it.refrStr = 0.09f;
             it.tr = 0.11f; it.tg = 0.13f; it.tb = 0.24f;
             it.shiftU  = 0.035f; it.shiftV = 0.018f;
@@ -1760,11 +1829,54 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
             if (std::fabs(it.shiftU) < 0.024f) {
                 it.shiftU = ((i % 2 == 0) ? 1.0f : -1.0f) * (0.032f + 0.028f * Hash01(seed + 409u, i));
             }
+            it.shiftU *= kP4RefrScale;   // M1: 收刀折射位移约 30%
+            it.shiftV *= kP4RefrScale;
         }
         it.ghostSign = (i % 2 == 0) ? 1.0f : -1.0f;
         it.seedVal   = static_cast<float>(i + 30);
         it.distSq    = VLenSq(VSub(it.pos, snap.camPos));
         worldItems.push_back(it);
+    }
+
+    // -------------------------------------------------------------------------
+    // Layer B2 (M1, Phase 5 only): 36 slender small splinters add a near/mid
+    // depth layer of facets + brighter rims (no big centre cover).
+    // -------------------------------------------------------------------------
+    if (isP5Fly) {
+        for (int i = 0; i < 36; ++i) {
+            const auto& pm = g_prismMeshes[(i + 1) % kNumPrismShapes];
+            float az   = (static_cast<float>(i) / 36.0f) * 6.283185f + (Hash01(seed + 907u, i) - 0.5f) * 0.55f;
+            float dist = 1.3f + Hash01(seed + 911u, i) * 5.4f;
+            float hy   = 0.40f + Hash01(seed + 919u, i) * 3.3f;
+            Vec3 basePos = {orig.x + std::cos(az) * dist, orig.y + hy, orig.z + std::sin(az) * dist};
+            float delay = Hash01(seed + 929u, i) * 0.16f;
+            float bt = std::max(0.0f, std::min(1.0f, (blastT - delay) / (1.0f - delay)));
+            Vec3 outDir = VNorm({std::cos(az), (Hash01(seed + 941u, i) - 0.3f) * 0.8f, std::sin(az)});
+            float spd   = 9.0f + Hash01(seed + 947u, i) * 13.0f;
+
+            ShardDrawItem it{};
+            it.vb = pm.vb; it.ib = pm.ib; it.idxCnt = pm.idxCnt;
+            it.pos = {
+                basePos.x + outDir.x * (spd * bt),
+                basePos.y + outDir.y * (spd * bt) - 4.0f * bt * bt,
+                basePos.z + outDir.z * (spd * bt)
+            };
+            it.scale = {0.10f + 0.20f * Hash01(seed + 953u, i),
+                        0.50f + 0.70f * Hash01(seed + 961u, i), 1.0f};
+            it.rx = (Hash01(seed + 971u, i) - 0.5f) * 2.2f + bt * (3.0f + 5.0f * Hash01(seed + 977u, i));
+            it.ry = (Hash01(seed + 983u, i) - 0.5f) * 2.2f + bt * (2.5f + 5.5f * Hash01(seed + 991u, i));
+            it.rz = (Hash01(seed + 997u, i) - 0.5f) * 3.0f + bt * (3.2f + 5.8f * Hash01(seed + 1009u, i));
+            it.mode    = 2;
+            it.alpha   = flyAlpha * 0.85f;
+            it.refrStr = 0.12f;
+            it.tr = 0.30f; it.tg = 0.36f; it.tb = 0.55f;
+            it.shiftU  = 0.02f * ((i % 2 == 0) ? 1.0f : -1.0f);
+            it.shiftV  = 0.010f;
+            it.ghostSign = 1.0f;
+            it.seedVal = static_cast<float>(i + 150);
+            it.distSq  = VLenSq(VSub(it.pos, snap.camPos));
+            worldItems.push_back(it);
+        }
     }
 
     // Back-to-front depth sort for physically accurate 3D translucent/refractive overlap!
@@ -1779,43 +1891,45 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     }
 
     // -------------------------------------------------------------------------
-    // Layer C (Phase 5 only): 12 Hero Wide Dark Obsidian Foreground Mirror Plates sweeping past lens!
+    // Layer C (Phase 5 only): 6 Hero Wide Dark Obsidian Foreground Mirror Plates sweeping past lens (M1: was 12)!
     //   Exact F313 / F316 / F320 / F334: massive wide dark obsidian polygons, ZERO white metal sticks!
     // -------------------------------------------------------------------------
     if (isP5Fly) {
         std::vector<ShardDrawItem> fgItems;
-        fgItems.reserve(12);
-        for (int i = 0; i < 12; ++i) {
+        fgItems.reserve(6);
+        for (int i = 0; i < 6; ++i) {
             const auto& pm = g_prismMeshes[i % kNumPrismShapes];
-            float sideAng = (static_cast<float>(i) / 12.0f) * 6.283185f + Hash01(seed + 509u, i) * 0.30f;
-            // Start slightly off-center around screen periphery so player center stays readable while huge plates sweep past!
-            float sx0 = std::cos(sideAng) * (0.72f + 0.95f * Hash01(seed + 521u, i));
-            float sy0 = std::sin(sideAng) * (0.50f + 0.65f * Hash01(seed + 541u, i));
+            float sideAng = (static_cast<float>(i) / 6.0f) * 6.283185f + Hash01(seed + 509u, i) * 0.30f;
+            // M1: start farther out around the periphery; the centre stays readable
+            float sx0 = std::cos(sideAng) * (0.95f + 1.10f * Hash01(seed + 521u, i));
+            float sy0 = std::sin(sideAng) * (0.62f + 0.75f * Hash01(seed + 541u, i));
             float sz0 = 2.05f + Hash01(seed + 557u, i) * 2.65f;
+            float delay = Hash01(seed + 647u, i) * 0.14f;   // M1: stagger the pass through centre
+            float bt = std::max(0.0f, std::min(1.0f, (blastT - delay) / (1.0f - delay)));
 
-            float radialPush = 1.0f + blastT * (2.4f + 2.6f * Hash01(seed + 563u, i));
-            float fwdZ = sz0 - blastT * (1.55f + 1.75f * Hash01(seed + 577u, i));
+            float radialPush = 1.0f + bt * (2.4f + 2.6f * Hash01(seed + 563u, i));
+            float fwdZ = sz0 - bt * (1.55f + 1.75f * Hash01(seed + 577u, i));
             if (fwdZ < 0.42f) continue;
-            float dropY = -blastT * blastT * (0.95f + 1.25f * Hash01(seed + 587u, i));
+            float dropY = -bt * bt * (0.95f + 1.25f * Hash01(seed + 587u, i));
 
             Vec3 wp = VAdd(snap.camPos,
                            VAdd(VMul(camF, fwdZ),
                                 VAdd(VMul(camR, sx0 * radialPush),
                                      VMul(camU, sy0 * radialPush + dropY))));
 
-            // Wide imposing obsidian mirror plates (aspect ~1.5:1 .. 2.3:1, exact F320/F334!)
-            float wSc = 0.72f + 0.78f * Hash01(seed + 599u, i);
-            float hSc = 1.15f + 1.25f * Hash01(seed + 607u, i);
+            // M1: smaller hero plates (was 0.72..1.50 x 1.15..2.40)
+            float wSc = 0.45f + 0.48f * Hash01(seed + 599u, i);
+            float hSc = 0.70f + 0.78f * Hash01(seed + 607u, i);
 
             ShardDrawItem it{};
             it.vb = pm.vb; it.ib = pm.ib; it.idxCnt = pm.idxCnt;
             it.pos   = wp;
             it.scale = {wSc, hSc, 1.0f};
-            it.rx    = (Hash01(seed + 613u, i) - 0.5f) * 2.0f + blastT * (2.8f + 4.2f * Hash01(seed + 617u, i));
-            it.ry    = (Hash01(seed + 619u, i) - 0.5f) * 2.0f + blastT * (2.4f + 4.4f * Hash01(seed + 631u, i));
-            it.rz    = (Hash01(seed + 641u, i) - 0.5f) * 3.14f + blastT * (1.8f + 3.2f * Hash01(seed + 643u, i));
+            it.rx    = (Hash01(seed + 613u, i) - 0.5f) * 2.0f + bt * (2.8f + 4.2f * Hash01(seed + 617u, i));
+            it.ry    = (Hash01(seed + 619u, i) - 0.5f) * 2.0f + bt * (2.4f + 4.4f * Hash01(seed + 631u, i));
+            it.rz    = (Hash01(seed + 641u, i) - 0.5f) * 3.14f + bt * (1.8f + 3.2f * Hash01(seed + 643u, i));
             it.mode    = 2;
-            it.alpha   = flyAlpha;
+            it.alpha   = flyAlpha * 0.55f;
             it.refrStr = 0.11f;
             it.tr = 0.085f; it.tg = 0.095f; it.tb = 0.185f;
             it.shiftU  = 0.045f * ((i % 2 == 0) ? 1.0f : -1.0f);
@@ -2266,6 +2380,10 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
         cb.camFwdFlag[1]    = snap.camFwd.y;
         cb.camFwdFlag[2]    = snap.camFwd.z;
         cb.camFwdFlag[3]    = origOnScr ? 1.0f : 0.0f;
+        float pcU = 0.5f, pcV = 0.52f, hU = 0.45f, hV = 0.56f;
+        ComputeJceProtectUv(snap, pcU, pcV, hU, hV);
+        cb.hiltUvFlag[0] = hU; cb.hiltUvFlag[1] = hV;
+        cb.hiltUvFlag[2] = snap.hiltPosValid ? 1.0f : 0.0f; cb.hiltUvFlag[3] = 0.0f;
 
         D3D11_MAPPED_SUBRESOURCE mp{};
         if (SUCCEEDED(r.ctx->Map(g_cbPost, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
