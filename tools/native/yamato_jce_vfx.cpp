@@ -492,55 +492,15 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
     float by      = min(frac(i.uv.y), 1.0f - frac(i.uv.y));
     float edgeLip = (1.0f - smoothstep(0.004f, 0.020f, min(bx, by))) * (1.0f - isBevel);
 
-    float3 bodyTint = MaybeLinM(uTintParams.rgb);
-
-    if (uFxParams.x < 0.5f) {
-        // Mode 0: Phase 4 Far / High-Sky Giant Dimensional Rift Slabs (exact F268-F304 broken indigo-cyan sky geometry!)
-        float2 shiftUv = uRefractVec.xy * JceMirrorEdgeFade(suv) * (1.0f - 0.90f * JceMirrorProtect(suv));
-        float2 uvMain  = SafeSampleUV(suv, shiftUv, curZ);
-        float3 refr;
-        refr.r = g_sceneTex.SampleLevel(g_sampClamp, clamp(uvMain + float2(0.0016f, 0.0f), 0.002f, 0.998f), 0.0f).r;
-        refr.g = g_sceneTex.SampleLevel(g_sampClamp, uvMain, 0.0f).g;
-        refr.b = g_sceneTex.SampleLevel(g_sampClamp, clamp(uvMain - float2(0.0016f, 0.0f), 0.002f, 0.998f), 0.0f).b;
-
-        // Subtle cool-indigo nebula depth gradient across the giant 3D slab (ZERO white outline!)
-        float grad = lerp(0.76f, 1.08f, saturate(frac(i.uv.y) * 0.85f + frac(i.uv.x) * 0.15f));
-        float lum  = dot(refr, float3(0.299f, 0.587f, 0.114f));
-        float3 coolRefr = lerp(refr, float3(lum * 0.45f, lum * 0.72f, lum * 1.18f), 0.24f);
-        float3 col = coolRefr * bodyTint * grad;
-        // Very subtle dark bevel / dim cool optical rim (NO bright white lines!)
-        col = lerp(col, col * 0.72f, edgeLip * 0.45f + isBevel * 0.55f);
-        col += MaybeLinM(float3(0.22f, 0.42f, 0.76f)) * (fres * 0.14f);
-
-        float a = saturate(lerp(0.68f, 0.88f, saturate(0.35f + fres * 0.55f)) * uCamPosAlpha.w);
-        return float4(col, a * (1.0f - 0.75f * prot));
-    } else if (uFxParams.x < 1.5f) {
-        // Mode 1: Phase 4 Mid / Near 3D Transparent Refractive Spatial Slabs (exact F244/F268/F278/F288/F296!)
-        // High opacity clean world-space offset + crisp double-image ghost, ZERO 2D white border!
-        float2 shiftUv = uRefractVec.xy * JceMirrorEdgeFade(suv) * (1.0f - 0.90f * JceMirrorProtect(suv));
-        float2 uvMain  = SafeSampleUV(suv, shiftUv, curZ);
-        float2 uvGhost = SafeSampleUV(suv, shiftUv * (-0.52f * uRefractVec.z), curZ);
-
-        float3 refrMain;
-        refrMain.r = g_sceneTex.SampleLevel(g_sampClamp, clamp(uvMain + float2(0.0015f, 0.0f), 0.002f, 0.998f), 0.0f).r;
-        refrMain.g = g_sceneTex.SampleLevel(g_sampClamp, uvMain, 0.0f).g;
-        refrMain.b = g_sceneTex.SampleLevel(g_sampClamp, clamp(uvMain - float2(0.0015f, 0.0f), 0.002f, 0.998f), 0.0f).b;
-        float3 refrGhost = g_sceneTex.SampleLevel(g_sampClamp, uvGhost, 0.0f).rgb;
-
-        // Crisp double-image offset (F278 side-by-side ghost silhouette!)
-        float3 refr = lerp(refrMain, refrMain * 0.64f + refrGhost * 0.40f, uFxParams.y);
-
-        // Mild cool steel tint so the displaced slab reads as an unmistakable physical cut in 3D space without glowing white
-        float lum = dot(refr, float3(0.299f, 0.587f, 0.114f));
-        float3 coldRefr = lerp(refr, float3(lum * 0.78f, lum * 0.88f, lum * 1.08f), 0.14f);
-        float3 col = coldRefr * bodyTint;
-
-        // Subtle dark prism edge refraction shadow + whisper-thin grazing optical sheen (NEVER bright white!)
-        col *= (1.0f - edgeLip * 0.14f - isBevel * 0.24f);
-        col += MaybeLinM(float3(0.42f, 0.62f, 0.88f)) * (fres * 0.12f);
-
-        float a = saturate(lerp(0.86f, 0.96f, fres) * uCamPosAlpha.w);
-        return float4(col, a * (1.0f - 0.85f * prot));
+    if (uFxParams.x < 1.5f) {
+        // A suspended cut displaces the scene without repainting the sky.
+        float2 shift = uRefractVec.xy * JceMirrorEdgeFade(suv) * (1.0f - prot);
+        float2 uv = SafeSampleUV(suv, shift, curZ);
+        float3 scene = g_sceneTex.SampleLevel(g_sampClamp, uv, 0.0f).rgb;
+        float lip = saturate(edgeLip + isBevel);
+        float weight = (uFxParams.x < 0.5f ? 0.32f : 0.60f);
+        return float4(scene * (1.0f - lip * 0.08f),
+                      weight * uCamPosAlpha.w * (1.0f - prot));
     } else {
         // Mode 2: Phase 5 Shattered Dark Obsidian Steel-Blue Mirror Shards (exact F313/F316/F320/F334!)
         float2 shiftUv = (uRefractVec.xy + float2(N.x, -N.y) * (uTintParams.w * 0.35f)) * (1.0f - 0.90f * prot);
@@ -555,17 +515,11 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
                    + pow(saturate(dot(N, normalize(L2 + V))), 64.0f) * 1.30f
                    + pow(1.0f - ndv, 1.5f) * 0.55f;   // M1b: 高反光碎片掠射亮边
 
-        // Deep dark smoked obsidian-indigo mirror body (F313/F320/F334 dark reflective plates!)
-        float3 darkBody = bodyTint * lerp(0.55f, 1.05f, fres) * albMod;
-        float3 darkRefl = envRefr * MaybeLinM(float3(0.28f, 0.32f, 0.46f));
-        float3 col = lerp(darkBody, darkRefl, lerp(0.42f, 0.18f, fres));
-
-        // Restrained dark steel-blue cut edge (eliminates white aluminum window-frame artifact!)
-        col += MaybeLinM(float3(0.26f, 0.34f, 0.52f)) * (isBevel * (0.34f + 0.30f * fres));
-        col += MaybeLinM(float3(0.36f, 0.46f, 0.66f)) * (edgeLip * 0.30f);
-        col += MaybeLinM(float3(0.84f, 0.92f, 1.00f)) * spec;
-
-        float a = saturate(lerp(0.62f, 0.95f, saturate(fres * 0.7f + spec * 0.3f)) * uCamPosAlpha.w);
+        // Smoked glass picks up local colour. Only the bevel catches bright light.
+        float rim = saturate(isBevel + edgeLip);
+        float3 col = envRefr * lerp(0.78f, 0.34f, fres) * albMod;
+        col += MaybeLinM(float3(0.78f,0.86f,1.0f)) * (spec * (0.09f + 0.55f*rim));
+        float a = saturate((0.60f + 0.24f*fres + 0.16f*rim) * uCamPosAlpha.w);
         return float4(col, a * (1.0f - 0.95f * prot));
     }
 }
@@ -1364,7 +1318,6 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     // ---- M2 (连斩密度 / 刀光材质): Phase-3-only visual constants; combat timing is untouched. ----
     constexpr float kM2CoreScale   = 0.55f;   // 主痕白芯宽度缩放
     constexpr float kM2HaloScale   = 0.55f;   // 青紫泛光宽度缩放
-    constexpr float kM2MainLifeMul = 1.75f;   // 主痕寿命延长 -> 主痕重叠更久
 
     // High-sky 3D dimensional eclipse anchor (exact F132-F166!)
     RenderHighSkyEclipse3D(snap, r, 0.88f);
@@ -1373,13 +1326,10 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     std::vector<RibbonVertex3D> wideHalos;
     std::vector<RibbonVertex3D> razorCores;
     std::vector<RibbonVertex3D> elecVerts;
-    std::vector<RibbonVertex3D> camHalos, camCores;   // M2b: 相机基向量视野跟随斩层
     darkPlanes.reserve(4096);
     wideHalos.reserve(16384);
     razorCores.reserve(24576);
     elecVerts.reserve(2048);
-    camHalos.reserve(4096);
-    camCores.reserve(4096);
 
     // 1. 12 Giant 3D Indigo-Black Spatial Tear Shadow Planes slicing the midnight void
     for (int i = 0; i < 12; ++i) {
@@ -1438,247 +1388,63 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
         }
     }
 
-    // 3. 56 True-3D Long Perspective Spatial Laser Slashes (exact F156/F168 crossing the entire 3D arena!)
-    for (int i = 0; i < 56; ++i) {
-        float spT = Hash01(seed + 307u, static_cast<uint32_t>(i)) * 0.72f;
-        float life = (0.16f + 0.20f * Hash01(seed + 317u, static_cast<uint32_t>(i))) * kM2MainLifeMul;
-        float age = (t - spT) / life;
-        if (age < 0.0f || age > 1.0f) continue;
+    // A cut opens once, holds, then splits along its own axis. All anchors
+    // belong to the cast, including the high cuts seen when looking up.
+    auto ease = [](float x) {
+        x = std::max(0.0f, std::min(1.0f, x));
+        return x*x*(3.0f-2.0f*x);
+    };
+    const float spin = Hash01(seed + 307u, 0) * 6.283185f;
+    for (int i = 0; i < 60; ++i) {
+        auto rnd = [&](uint32_t salt) { return Hash01(seed + salt, i); };
+        const float birth = (i % 5) * 0.088f + rnd(317u) * 0.065f;
+        const float age = t - birth;
+        if (age <= 0.0f) continue;
+        const float split = ease((t - 0.52f - 0.16f*rnd(331u)) / 0.19f);
+        const float fade = 1.0f - ease((t - 0.69f - 0.14f*rnd(347u)) / 0.17f);
+        if (fade <= 0.0f) continue;
 
-        float env = std::sin(age * kPi);
-        float headU = std::min(1.0f, age * 4.2f);
-        float tailU = std::max(0.0f, (age - 0.45f) * 1.82f);
-        if (headU <= tailU + 0.01f) continue;
-
-        float az   = Hash01(seed + 331u, i) * 6.283185f;
-        float dist = 1.6f + std::sqrt(Hash01(seed + 347u, i)) * (atkR * 0.88f);
-        float midY = 0.35f + Hash01(seed + 359u, i) * 7.8f;
-        Vec3 mid   = {orig.x + std::cos(az) * dist, orig.y + midY, orig.z + std::sin(az) * dist};
-
-        Vec3 dir = VNorm({
-            Hash01(seed + 373u, i) - 0.5f,
-            (Hash01(seed + 389u, i) - 0.5f) * 0.65f,
-            Hash01(seed + 401u, i) - 0.5f
-        }, {1.0f, 0.0f, 0.0f});
-        float halfLen = 7.0f + Hash01(seed + 419u, i) * 11.0f;
-
-        Vec3 full0 = VSub(mid, VMul(dir, halfLen));
-        Vec3 full1 = VAdd(mid, VMul(dir, halfLen));
-        Vec3 p0 = VAdd(full0, VMul(VSub(full1, full0), tailU));
-        Vec3 p1 = VAdd(full0, VMul(VSub(full1, full0), headU));
-
-        bool isWideBlueBand = (i % 3 == 0);
-        bool isJaggedCrack  = (i % 3 == 1);
-
-        if (isJaggedCrack) {
-            Vec3 perpA = VNorm(VCross(dir, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
-            Vec3 perpB = VNorm(VCross(dir, perpA), {0.0f, 1.0f, 0.0f});
-            constexpr int kJags = 14;
-            Vec3 prev = p0;
-            for (int s = 1; s <= kJags; ++s) {
-                float u = static_cast<float>(s) / static_cast<float>(kJags);
-                Vec3 pt = VAdd(p0, VMul(VSub(p1, p0), u));
-                if (s < kJags) {
-                    float jA = (Hash01(seed + 503u + s * 19u, i) - 0.5f) * 0.42f;
-                    float jB = (Hash01(seed + 607u + s * 29u, i) - 0.5f) * 0.42f;
-                    pt = VAdd(pt, VAdd(VMul(perpA, jA), VMul(perpB, jB)));
-                }
-                float uPrev = static_cast<float>(s - 1) / static_cast<float>(kJags);
-                Push3DRibbonSegment(wideHalos, prev, pt, snap.camPos,
-                                    0.18f * kM2HaloScale * env, 0.18f * kM2HaloScale * env, uPrev, u,
-                                    0.26f, 0.72f, 1.0f, 0.72f * env);
-                Push3DRibbonSegment(razorCores, prev, pt, snap.camPos,
-                                    0.055f * kM2CoreScale * env, 0.055f * kM2CoreScale * env, uPrev, u,
-                                    0.98f, 0.99f, 1.0f, 1.0f * env);
-                prev = pt;
-            }
-        } else {
-            Push3DRibbonSegment(darkPlanes, p0, p1, snap.camPos,
-                                (isWideBlueBand ? 0.62f : 0.28f) * env,
-                                (isWideBlueBand ? 0.62f : 0.28f) * env,
-                                0.0f, 1.0f, 0.03f, 0.06f, 0.22f, 0.65f * env);
-            Push3DRibbonSegment(wideHalos, p0, p1, snap.camPos,
-                                (isWideBlueBand ? 0.48f : 0.20f) * kM2HaloScale * env,
-                                (isWideBlueBand ? 0.48f : 0.20f) * kM2HaloScale * env,
-                                0.0f, 1.0f,
-                                isWideBlueBand ? 0.28f : 0.36f,
-                                isWideBlueBand ? 0.44f : 0.80f,
-                                1.0f, (isWideBlueBand ? 0.84f : 0.72f) * env);
-            Push3DRibbonSegment(razorCores, p0, p1, snap.camPos,
-                                0.055f * kM2CoreScale * env, 0.055f * kM2CoreScale * env,
-                                0.0f, 1.0f, 0.98f, 0.99f, 1.0f, 1.0f * env);
+        // Stagger azimuth and elevation independently of the birth waves.
+        const float az = spin + 2.3999632f*i + 0.24f*rnd(359u);
+        // Stride 31 avoids correlating height with the golden-angle turn.
+        const float y = -0.16f + 1.14f*((i*31)%60 + rnd(373u))/60.0f;
+        const float h = std::sqrt(1.0f-y*y);
+        const Vec3 radial{std::cos(az)*h, y, std::sin(az)*h};
+        const Vec3 side{-std::sin(az), 0.0f, std::cos(az)};
+        const Vec3 up = VCross(side, radial);
+        const float radius = std::min(atkR*0.53f, 4.2f + 7.4f*rnd(389u));
+        const Vec3 mid = VAdd(VAdd(orig, {0,1.45f,0}), VMul(radial, radius));
+        const float tilt = (i%3 == 0 ? 1.08f : -0.24f) + (rnd(401u)-0.5f)*0.93f;
+        const Vec3 axis = VAdd(VMul(side,std::cos(tilt)), VMul(up,std::sin(tilt)));
+        const Vec3 across = VCross(radial, axis);
+        const float half = radius*(0.55f + 0.58f*rnd(419u));
+        const float head = ease(age/0.093f);
+        const float flash = 1.0f-ease(age/0.17f);
+        const float energy = fade*ease(age/0.028f)*(0.56f+0.44f*rnd(431u));
+        const float width = radius*(0.0016f+0.0009f*rnd(443u));
+        const Vec3 start = VSub(mid, VMul(axis,half));
+        const Vec3 end = VAdd(start, VMul(axis,2.0f*half*head));
+        if (split < 1.0f) {
+            const float a = energy*(1.0f-split);
+            Push3DRibbonSegment(darkPlanes,start,end,snap.camPos,
+                width*4, width*9, 0,1, 0.025f,0.035f,0.09f,0.60f*a);
+            Push3DRibbonSegment(wideHalos,start,end,snap.camPos,
+                width*2, width*6, 0,1, 0.20f,0.36f,0.91f,0.24f*a*flash);
+            Push3DRibbonSegment(razorCores,start,end,snap.camPos,
+                width*0.58f,width*(1.0f+flash),0,1, 0.71f,0.87f,1.0f,a*(0.62f+0.34f*flash));
         }
-    }
-
-    // 4. Late-Storm (t > 0.42) 120 True-3D Streaking Short Silver Slash Needles (exact F182/F184/F200!)
-    if (t > 0.42f) {
-        float lateT = std::min(1.0f, (t - 0.42f) / 0.58f);
-        for (int i = 0; i < 120; ++i) {
-            float sp = Hash01(seed + 809u, static_cast<uint32_t>(i)) * 0.58f;
-            float age = (lateT - sp) / 0.42f;
-            if (age < 0.0f || age > 1.0f) continue;
-            float env = std::sin(age * kPi);
-
-            float az   = Hash01(seed + 823u, i) * 6.283185f;
-            float dist = 1.4f + std::sqrt(Hash01(seed + 839u, i)) * (atkR * 0.95f);
-            float h    = 0.25f + Hash01(seed + 857u, i) * 7.2f;
-            Vec3 baseP = {orig.x + std::cos(az) * dist, orig.y + h, orig.z + std::sin(az) * dist};
-            Vec3 dir   = VNorm({
-                Hash01(seed + 877u, i) - 0.5f,
-                (Hash01(seed + 887u, i) - 0.5f) * 0.5f,
-                Hash01(seed + 907u, i) - 0.5f
-            }, {1.0f, 0.0f, 0.0f});
-
-            float travel = age * (3.5f + 5.0f * Hash01(seed + 919u, i));
-            float segLen = 0.85f + 2.25f * Hash01(seed + 937u, i);
-            Vec3 p0 = VAdd(baseP, VMul(dir, travel));
-            Vec3 p1 = VAdd(p0, VMul(dir, segLen));
-
-            Push3DRibbonSegment(wideHalos, p0, p1, snap.camPos,
-                                0.095f * kM2HaloScale * env, 0.025f * kM2HaloScale * env, 0.0f, 1.0f,
-                                0.42f, 0.78f, 1.0f, 0.68f * env);
-            Push3DRibbonSegment(razorCores, p0, p1, snap.camPos,
-                                0.032f * kM2CoreScale * env, 0.010f * kM2CoreScale * env, 0.0f, 1.0f,
-                                0.98f, 0.99f, 1.0f, 0.96f * env);
-        }
-    }
-
-    // 4b. M2 确定性短次斩: seed 哈希锁定的短直刃线（与长主痕分层, 端点锐利）
-    for (int i = 0; i < 64; ++i) {
-        float spT = Hash01(seed + 1201u, static_cast<uint32_t>(i)) * 0.82f;
-        float life = 0.10f + 0.12f * Hash01(seed + 1213u, static_cast<uint32_t>(i));
-        float age = (t - spT) / life;
-        if (age < 0.0f || age > 1.0f) continue;
-        float env = std::sin(age * kPi);
-
-        float az   = Hash01(seed + 1223u, i) * 6.283185f;
-        float dist = 2.2f + std::sqrt(Hash01(seed + 1237u, i)) * (atkR * 0.78f);
-        float h    = 0.30f + Hash01(seed + 1249u, i) * 7.0f;
-        Vec3 c   = {orig.x + std::cos(az) * dist, orig.y + h, orig.z + std::sin(az) * dist};
-        Vec3 dir = VNorm({
-            Hash01(seed + 1259u, i) - 0.5f,
-            (Hash01(seed + 1277u, i) - 0.5f) * 0.35f,
-            Hash01(seed + 1279u, i) - 0.5f
-        }, {1.0f, 0.0f, 0.0f});
-        float halfLen = 0.80f + 1.65f * Hash01(seed + 1283u, i);
-        Vec3 p0 = VSub(c, VMul(dir, halfLen));
-        Vec3 p1 = VAdd(c, VMul(dir, halfLen));
-
-        Push3DRibbonSegment(wideHalos, p0, p1, snap.camPos,
-                            0.060f * env, 0.020f * env, 0.0f, 1.0f,
-                            0.50f, 0.74f, 1.0f, 0.60f * env);
-        Push3DRibbonSegment(razorCores, p0, p1, snap.camPos,
-                            0.020f * env, 0.006f * env, 0.0f, 1.0f,
-                            0.98f, 0.99f, 1.0f, 0.90f * env);
-    }
-
-    // 4c. M2 断裂余痕: 晚段沿主方向断开的 3..5 段短碎痕（确定性间隔, 逐段变淡）
-    for (int i = 0; i < 24; ++i) {
-        float spT = 0.36f + Hash01(seed + 1301u, static_cast<uint32_t>(i)) * 0.48f;
-        float life = 0.20f + 0.16f * Hash01(seed + 1319u, static_cast<uint32_t>(i));
-        float age = (t - spT) / life;
-        if (age < 0.0f || age > 1.0f) continue;
-        float env = std::sin(age * kPi);
-
-        float az   = Hash01(seed + 1321u, i) * 6.283185f;
-        float dist = 1.8f + std::sqrt(Hash01(seed + 1361u, i)) * (atkR * 0.80f);
-        float h    = 0.30f + Hash01(seed + 1373u, i) * 7.2f;
-        Vec3 c   = {orig.x + std::cos(az) * dist, orig.y + h, orig.z + std::sin(az) * dist};
-        Vec3 dir = VNorm({
-            Hash01(seed + 1381u, i) - 0.5f,
-            (Hash01(seed + 1399u, i) - 0.5f) * 0.45f,
-            Hash01(seed + 1409u, i) - 0.5f
-        }, {1.0f, 0.0f, 0.0f});
-        int   pieces = 3 + static_cast<int>(Hash01(seed + 1423u, i) * 3.0f);  // 3..5 段
-        float segLen = 0.28f + 0.42f * Hash01(seed + 1427u, i);
-        float gapLen = 0.18f + 0.22f * Hash01(seed + 1429u, i);
-        for (int s = 0; s < pieces; ++s) {
-            float off = (static_cast<float>(s) - 0.5f * static_cast<float>(pieces - 1)) * (segLen + gapLen);
-            Vec3 a = VAdd(c, VMul(dir, off - segLen * 0.5f));
-            Vec3 b = VAdd(c, VMul(dir, off + segLen * 0.5f));
-            float fade = 1.0f - 0.12f * static_cast<float>(s);
-            Push3DRibbonSegment(wideHalos, a, b, snap.camPos,
-                                0.050f * env * fade, 0.016f * env * fade, 0.0f, 1.0f,
-                                0.52f, 0.70f, 1.0f, 0.52f * env);
-            Push3DRibbonSegment(razorCores, a, b, snap.camPos,
-                                0.016f * env * fade, 0.005f * env * fade, 0.0f, 1.0f,
-                                0.98f, 0.99f, 1.0f, 0.85f * env);
-        }
-    }
-
-    // 4d. M2 返工: 视野跟随斩层 — 用相机基向量把 分批交叉长斩 / 密集短斩 / 断续余痕
-    //     锚在可视锥内(任意俯仰/转身都可见)，原世界斩保留；端点渐显渐隐，避开屏心。
-    {
-        const Vec3 cF = snap.camFwd, cR = snap.camRight;
-        const Vec3 cU = VNorm(VCross(cF, cR), {0.0f, 1.0f, 0.0f});
-        // ProjectWorldToUV: cy = m[1][0]*x + m[1][1]*y + m[1][2]*z + m[1][3]，垂直投影轴是第 1 行 xyz。
-        // 取整行长度倒数（仰视近 90° 不趋零）；长度非有限/近零时回退 0.55。
-        const float vpYLen2 = snap.viewProj.m[1][0] * snap.viewProj.m[1][0]
-                            + snap.viewProj.m[1][1] * snap.viewProj.m[1][1]
-                            + snap.viewProj.m[1][2] * snap.viewProj.m[1][2];
-        const float ty = (std::isfinite(vpYLen2) && vpYLen2 > 1e-8f) ? 1.0f / std::sqrt(vpYLen2) : 0.55f;
-        // 末段淡出：三类新增线统一乘，t→1 时 alpha 平滑归零，避免相位终点硬截断。
-        const float tailK = std::max(0.0f, std::min(1.0f, (t - 0.82f) / 0.18f));
-        const float tailFade = 1.0f - tailK * tailK * (3.0f - 2.0f * tailK);
-        auto camPt = [&](float sx, float sy) {
-            float ax = sx * ty, ay = sy * ty;
-            return Vec3{snap.camPos.x + (cF.x + cR.x * ax + cU.x * ay) * 4.0f,
-                        snap.camPos.y + (cF.y + cR.y * ax + cU.y * ay) * 4.0f,
-                        snap.camPos.z + (cF.z + cR.z * ax + cU.z * ay) * 4.0f};
-        };
-        auto camSlash = [&](float x0, float y0, float x1, float y1, float w, float a) {
-            a *= tailFade;
-            Vec3 p0 = camPt(x0, y0), p1 = camPt(x1, y1);
-            Push3DRibbonSegment(camHalos, p0, p1, snap.camPos, w, w, 0.0f, 1.0f, 0.50f, 0.76f, 1.0f, a);
-            Push3DRibbonSegment(camCores, p0, p1, snap.camPos, w * 0.20f, w * 0.20f, 0.0f, 1.0f, 0.98f, 0.99f, 1.0f, std::min(1.0f, a * 1.5f));
-        };
-        // (1) 分批交叉长斩: 3 批, 每批在偏屏心点 X 形交叉的长斩
-        for (int b = 0; b < 3; ++b) {
-            float age = (t - (0.05f + 0.31f * b)) / 0.30f;
-            if (age <= 0.0f || age >= 1.0f) continue;
-            float env = std::sin(age * kPi);
-            float ca = Hash01(seed + 1501u, b) * 6.283185f;
-            float cr = 0.34f + 0.22f * Hash01(seed + 1511u, b);
-            float ox = std::cos(ca) * cr, oy = std::sin(ca) * cr;
-            float g = std::min(1.0f, age * 3.2f);
-            for (int k = 0; k < 2; ++k) {
-                float th = ca + 1.570796f + ((k == 0) ? 1.0f : -1.0f) * (0.25f + 0.30f * Hash01(seed + 1521u, k * 7 + b));
-                float hL = (1.00f + 0.65f * Hash01(seed + 1541u, b * 2 + k)) * g;
-                camSlash(ox - std::cos(th) * hL, oy - std::sin(th) * hL,
-                         ox + std::cos(th) * hL, oy + std::sin(th) * hL, 0.045f, 0.80f * env);
-            }
-        }
-        // (2) 密集短斩: 72 条环带短刃, 方向近切向, 远离屏心
-        for (int i = 0; i < 72; ++i) {
-            float age = (t - Hash01(seed + 1601u, i) * 0.92f) / (0.10f + 0.10f * Hash01(seed + 1611u, i));
-            if (age <= 0.0f || age >= 1.0f) continue;
-            float env = std::sin(age * kPi);
-            float ang = Hash01(seed + 1621u, i) * 6.283185f;
-            float rad = 0.38f + 0.35f * Hash01(seed + 1631u, i);
-            float cx = std::cos(ang) * rad, cy = std::sin(ang) * rad;
-            float th = ang + 1.570796f + (Hash01(seed + 1641u, i) - 0.5f) * 1.4f;
-            float hl = 0.05f + 0.10f * Hash01(seed + 1651u, i);
-            camSlash(cx - std::cos(th) * hl, cy - std::sin(th) * hl,
-                     cx + std::cos(th) * hl, cy + std::sin(th) * hl, 0.024f, 0.70f * env);
-        }
-        // (3) 断续余痕: 16 串 × 4..6 段短碎痕, 逐段减淡
-        for (int i = 0; i < 16; ++i) {
-            float age = (t - (0.18f + 0.62f * Hash01(seed + 1701u, i))) / (0.22f + 0.16f * Hash01(seed + 1711u, i));
-            if (age <= 0.0f || age >= 1.0f) continue;
-            float env = std::sin(age * kPi);
-            float ang = Hash01(seed + 1721u, i) * 6.283185f;
-            float rad = 0.38f + 0.35f * Hash01(seed + 1731u, i);
-            float cx = std::cos(ang) * rad, cy = std::sin(ang) * rad;
-            float th = ang + 1.570796f + (Hash01(seed + 1741u, i) - 0.5f) * 1.4f;
-            int pc = 4 + static_cast<int>(Hash01(seed + 1751u, i) * 3.0f);
-            for (int s = 0; s < pc; ++s) {
-                float off = (static_cast<float>(s) - 0.5f * static_cast<float>(pc - 1)) * 0.115f;
-                float hl = 0.030f + 0.020f * Hash01(seed + 1761u, i + s * 7);
-                float px = cx + std::cos(th) * off, py = cy + std::sin(th) * off;
-                camSlash(px - std::cos(th) * hl, py - std::sin(th) * hl,
-                         px + std::cos(th) * hl, py + std::sin(th) * hl,
-                         0.020f, 0.52f * env * (1.0f - 0.10f * static_cast<float>(s)));
-            }
+        if (split <= 0.0f) continue;
+        // Unequal gaps widen in place. A few cold slivers peel off the seam.
+        for (int j = 0; j < 9; ++j) {
+            const uint32_t key = 1201u + j*31u;
+            const float u = (j+0.36f*rnd(key))/9.0f;
+            const float len = (0.22f+0.40f*rnd(key+3))/9.0f;
+            const float drift = (rnd(key+7)-0.5f)*radius*0.085f*split*split;
+            const Vec3 a = VAdd(VAdd(start,VMul(axis,2*half*u)),VMul(across,drift));
+            const Vec3 b = VAdd(a,VMul(axis,2*half*len));
+            Push3DRibbonSegment(razorCores,a,b,snap.camPos,
+                width,width*0.48f,0,1, 0.72f,0.84f,1.0f,
+                energy*split*(0.32f+0.56f*rnd(key+11)));
         }
     }
 
@@ -1712,15 +1478,11 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     if (!elecVerts.empty() && r.srvElec0001) {
         FlushRibbons3D(r, snap.viewProj, elecVerts, 2, 1.0f, true, true, r.srvElec0001, jce.totalElSec);
     }
-    if (!camHalos.empty()) {
-        FlushRibbons3D(r, snap.viewProj, camHalos, 0, 0.0f, true, false, nullptr, jce.totalElSec);
-        FlushRibbons3D(r, snap.viewProj, camCores, 0, 1.0f, true, false, nullptr, jce.totalElSec);
-    }
 }
 
 // =========================================================================
 // Phase 4 (68 True-3D World-Locked Refractive Spatial Slabs: Far Sky Rift Dome + Mid/Near Prisms)
-//   & Phase 5 (Same Slabs Shattering In-Place into Wide Dark Obsidian Mirror Shards + Hero Flybys!)
+//   & Phase 5 (depth-tested smoked glass and debris)
 // =========================================================================
 struct ShardDrawItem {
     ID3D11Buffer* vb      = nullptr;
@@ -1835,7 +1597,7 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     const float blastT = isP5Fly ? std::max(0.0f, std::min(1.0f, (jce.phaseElSec - 0.060f) / 0.72f)) : 0.0f;
     const float fadeInP4 = isP5Pre ? 1.0f : std::min(1.0f, jce.phaseElSec / 0.22f);
     const float tremble = isP5Pre ? std::sin(jce.phaseElSec * 360.0f) * 0.055f : 0.0f;
-    const float flyAlpha = (1.0f - blastT * blastT * blastT) * 0.96f;
+    const float flyAlpha = (1.0f - blastT * blastT) * std::min(1.0f, blastT * 14.0f);
 
     std::vector<ShardDrawItem> worldItems;
     worldItems.reserve(128);
@@ -1870,8 +1632,7 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 basePos.y + outDir.y * (spd * blastT) - 3.8f * blastT * blastT,
                 basePos.z + outDir.z * (spd * blastT)
             };
-            // M1b: 终爆改细长高反光半透明碎片 (原 0.50 大块)
-            it.scale = {baseW * 0.16f, baseH * 0.66f, 1.0f};
+            it.scale = {baseW * 0.19f, baseH * 0.39f, 1.0f};
             it.rx = rx0 + blastT * (2.6f + 4.4f * Hash01(seed + 127u, i));
             it.ry = ry0 + blastT * (2.2f + 4.0f * Hash01(seed + 131u, i));
             it.rz = rz0 + blastT * (2.8f + 4.8f * Hash01(seed + 137u, i));
@@ -1948,8 +1709,7 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
                 float dsc = 0.55f + 0.70f * Hash01(seed + 317u, i);
                 it.scale = {dsc, dsc, dsc};
             } else {
-                // M1b: 终爆改细长高反光半透明碎片
-                it.scale = {baseW * 0.17f, baseH * 0.62f, 1.0f};
+                it.scale = {baseW * 0.20f, baseH * 0.34f, 1.0f};
             }
             it.rx = rx0 + blastT * (3.6f + 6.2f * Hash01(seed + 331u, i));
             it.ry = ry0 + blastT * (3.2f + 5.8f * Hash01(seed + 347u, i));
@@ -2046,66 +1806,6 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     r.ctx->OMSetDepthStencilState(r.dss3DReadOnly, 0);
     for (const auto& it : worldItems) {
         DrawSingleMirrorShard(r, snap, it);
-    }
-
-    // -------------------------------------------------------------------------
-    // Layer C (Phase 5 only): 6 Hero Wide Dark Obsidian Foreground Mirror Plates sweeping past lens (M1: was 12)!
-    //   Exact F313 / F316 / F320 / F334: massive wide dark obsidian polygons, ZERO white metal sticks!
-    // -------------------------------------------------------------------------
-    if (isP5Fly) {
-        std::vector<ShardDrawItem> fgItems;
-        fgItems.reserve(6);
-        for (int i = 0; i < 6; ++i) {
-            const auto& pm = g_prismMeshes[i % kNumPrismShapes];
-            float sideAng = (static_cast<float>(i) / 6.0f) * 6.283185f + Hash01(seed + 509u, i) * 0.30f;
-            // M1: start farther out around the periphery; the centre stays readable
-            float sx0 = std::cos(sideAng) * (0.95f + 1.10f * Hash01(seed + 521u, i));
-            float sy0 = std::sin(sideAng) * (0.62f + 0.75f * Hash01(seed + 541u, i));
-            float sz0 = 2.05f + Hash01(seed + 557u, i) * 2.65f;
-            float delay = Hash01(seed + 647u, i) * 0.14f;   // M1: stagger the pass through centre
-            float bt = std::max(0.0f, std::min(1.0f, (blastT - delay) / (1.0f - delay)));
-
-            float radialPush = 1.0f + bt * (2.4f + 2.6f * Hash01(seed + 563u, i));
-            float fwdZ = sz0 - bt * (1.55f + 1.75f * Hash01(seed + 577u, i));
-            if (fwdZ < 0.42f) continue;
-            float dropY = -bt * bt * (0.95f + 1.25f * Hash01(seed + 587u, i));
-
-            Vec3 wp = VAdd(snap.camPos,
-                           VAdd(VMul(camF, fwdZ),
-                                VAdd(VMul(camR, sx0 * radialPush),
-                                     VMul(camU, sy0 * radialPush + dropY))));
-
-            // M1: smaller hero plates (was 0.72..1.50 x 1.15..2.40)
-            float wSc = 0.14f + 0.16f * Hash01(seed + 599u, i);   // M1b: 细长高反光碎片
-            float hSc = 0.60f + 0.60f * Hash01(seed + 607u, i);
-
-            ShardDrawItem it{};
-            it.vb = pm.vb; it.ib = pm.ib; it.idxCnt = pm.idxCnt;
-            it.pos   = wp;
-            it.scale = {wSc, hSc, 1.0f};
-            it.rx    = (Hash01(seed + 613u, i) - 0.5f) * 2.0f + bt * (2.8f + 4.2f * Hash01(seed + 617u, i));
-            it.ry    = (Hash01(seed + 619u, i) - 0.5f) * 2.0f + bt * (2.4f + 4.4f * Hash01(seed + 631u, i));
-            it.rz    = (Hash01(seed + 641u, i) - 0.5f) * 3.14f + bt * (1.8f + 3.2f * Hash01(seed + 643u, i));
-            it.mode    = 2;
-            it.alpha   = flyAlpha * 0.36f;
-            it.refrStr = 0.11f;
-            it.tr = 0.52f; it.tg = 0.64f; it.tb = 0.90f;
-            it.shiftU  = 0.045f * ((i % 2 == 0) ? 1.0f : -1.0f);
-            it.shiftV  = 0.020f;
-            it.ghostSign = 1.0f;
-            it.seedVal = static_cast<float>(i + 90);
-            it.distSq  = VLenSq(VSub(wp, snap.camPos));
-            fgItems.push_back(it);
-        }
-        std::sort(fgItems.begin(), fgItems.end(), [](const ShardDrawItem& a, const ShardDrawItem& b) {
-            return a.distSq > b.distSq;
-        });
-
-        r.ctx->OMSetRenderTargets(1, &r.rtv, nullptr);
-        r.ctx->OMSetDepthStencilState(r.dssNoDepth, 0);
-        for (const auto& it : fgItems) {
-            DrawSingleMirrorShard(r, snap, it);
-        }
     }
 
     ID3D11ShaderResourceView* nullSrvs[4] = {nullptr, nullptr, nullptr, nullptr};
