@@ -209,7 +209,8 @@ float4 PS_JceDomain(PS_IN i) : SV_TARGET {
         col = lerp(col, hotIce, saturate(baseBelt * 0.85f + groundRim * 0.65f + pow(max(caus, 0.0f), 1.8f) * 0.35f));
         col *= MaybeLin(uTintColor.rgb) * uTintColor.w;
 
-        float a = saturate((baseBelt * 0.92f + wisps * 0.72f) * uParams0.y);
+        float breaks = smoothstep(0.14f, 0.65f, turb);
+        float a = saturate((baseBelt * 0.32f + wisps * 0.68f) * (0.26f + 0.74f*breaks) * uParams0.y);
         return float4(col * a, a);
     } else if (mode < 1.5f) {
         // Mode 1: True Radial Aurora Fluid Stream Wave (F011-F028! High-freq angular fractal stretched radially!)
@@ -279,7 +280,7 @@ float4 PS_JceDomain(PS_IN i) : SV_TARGET {
 
         float3 col = lerp(MaybeLin(float3(0.12f, 0.52f, 1.00f)), MaybeLin(float3(0.75f, 0.95f, 1.00f)), saturate(veins * 0.7f + rimRing));
         col *= uTintColor.w;
-        float a = saturate((veins * 0.32f * edgeFade + rimRing * 0.82f) * uParams0.y);
+        float a = saturate((veins * 0.32f * edgeFade + rimRing * 0.23f) * uParams0.y);
         return float4(col * a, a);
     }
 }
@@ -366,13 +367,22 @@ float4 PS_JceRibbon(PS_IN i) : SV_TARGET {
         float2 p = i.uv * 2.0f - 1.0f;
         float r  = length(p);
         clip(1.0f - r);
-        float coreMask = 1.0f - smoothstep(0.36f, 0.44f, r);
-        float rimRing  = exp(-pow((r - 0.43f) * 15.0f, 2.0f));
-        float corona   = exp(-pow(max(0.0f, r - 0.42f) * 4.2f, 1.6f)) * (1.0f - smoothstep(0.70f, 1.0f, r));
-        float3 rimCol  = lerp(cLin, MaybeLinR(float3(0.95f, 0.97f, 1.00f)), rimRing * 0.72f);
-        float3 darkOrb = MaybeLinR(float3(0.012f, 0.015f, 0.035f));
-        float3 rgb     = lerp(rimCol * (rimRing * 1.65f + corona * 0.55f), darkOrb, coreMask);
-        float a        = saturate(max(coreMask * 0.94f, rimRing * 0.92f + corona * 0.52f) * i.col.a);
+        // Leave the umbra round. Wind shears the outer filaments, not the disc.
+        float theta = atan2(p.y, p.x + 1e-6f);
+        float time = uModeParams.w;
+        float eddy = sin(3*theta + 1.3f*time) + 0.52f*sin(7*theta - 2.1f*time);
+        float strand = 0.5f + 0.5f*sin(17*theta + 2.8f*eddy - 9*r + time);
+        float flare = saturate(0.43f + 0.34f*eddy + 0.23f*strand);
+        float d = r - 0.403f;
+        float coreMask = 1.0f - smoothstep(-0.021f, 0.008f, d);
+        float rim = exp(-abs(d-0.013f)*38.0f);
+        float veil = exp(-max(d,0.0f)/(0.065f + 0.22f*flare*flare))
+                   * (1.0f - smoothstep(0.77f,1.0f,r));
+        float3 plasma = lerp(MaybeLinR(float3(0.34f,0.27f,0.90f)),
+                             MaybeLinR(float3(0.55f,0.86f,1.0f)),flare);
+        float3 rgb = lerp(plasma*(0.48f + 0.36f*strand + 0.48f*flare)
+                        + float3(1.0f,0.92f,1.0f)*rim, MaybeLinR(float3(0.012f,0.008f,0.034f)),coreMask);
+        float a = saturate(max(coreMask, rim + veil*(0.45f + 0.52f*flare)) * i.col.a);
         return float4(rgb, a);
     } else {
         // Mode 5: 3D Volumetric Radial Aurora Stream Ray (F011-F026! Uses pl0300_fractal top half!)
@@ -623,6 +633,29 @@ void EvalWorldSpaceCuts3D(float3 wp, float seed, out float cellId, out float min
     minPlaneDistM = minD;
 }
 
+// Grade both sides of each phase boundary with the same exposure and palette.
+float3 JceHold(float3 scene, float protect) {
+    float l = dot(scene, float3(0.299f,0.587f,0.114f));
+    float3 steel = lerp(scene, l*float3(0.76f,0.88f,1.08f),0.52f);
+    return lerp(scene, steel*0.81f, 1.0f-0.72f*protect);
+}
+
+float3 JceMidnight(float3 scene, float2 uv, float radius) {
+    float l = dot(scene, float3(0.299f,0.587f,0.114f));
+    float4 farH = mul(uInvViewProj,float4(uv*float2(2,-2)+float2(-1,1),0.995f,1));
+    float3 dir = farH.xyz - farH.w*uCamPosOriginU.xyz;
+    dir *= rsqrt(max(dot(dir,dir),1e-8f)) * (farH.w < 0 ? -1.0f : 1.0f);
+    float bank = dir.y + 0.09f*dir.x - 0.05f*dir.z;
+    float ember = saturate(1.0f-abs(bank-0.035f)*4.2f);
+    ember *= ember * saturate(0.52f+0.38f*dir.x-0.23f*dir.z);
+    float3 dusk = lerp(float3(0.29f,0.32f,0.87f),float3(0.12f,0.38f,0.86f),
+                       smoothstep(0.03f,0.55f,dir.y));
+    dusk = lerp(dusk,float3(1.02f,0.25f,0.28f),ember);
+    float3 shade = (0.25f*scene + 0.75f*l*dusk)*0.32f;
+    shade += MaybeLinP(float3(0.040f,0.026f,0.086f)) * 0.60f;
+    return shade * lerp(1.10f,0.74f,smoothstep(0.28f,0.96f,radius));
+}
+
 float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float phase  = uPhaseParams.x;
     float phaseT = uPhaseParams.y;
@@ -699,9 +732,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
 
         // Smooth transition into deep midnight indigo void (F122 -> F144)
         float darkAmt = smoothstep(0.18f, 0.90f, phaseT);
-        float lum = dot(col, float3(0.299f, 0.587f, 0.114f));
-        float3 voidCol = lerp(col, float3(lum * 0.28f, lum * 0.46f, lum * 1.06f), 0.74f) * (1.0f - 0.72f * darkAmt);
-        col = lerp(col, voidCol, darkAmt);
+        col = lerp(col, JceMidnight(col,uv,rDist), darkAmt);
 
         // Single sharp horizontal + radial ice-white center draw-flash (exact F112!)
         float2 dB = uv - burstCenter;
@@ -711,10 +742,8 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         col += MaybeLinP(float3(0.84f, 0.97f, 1.00f)) * (uFxParams.x * 0.22f);
     } else if (phase < 3.5f) {
         // Phase 3: Deep midnight void backdrop (true-3D spatial slashes render right on top!)
-        float lum = dot(col, float3(0.299f, 0.587f, 0.114f));
-        float lift = smoothstep(0.82f, 1.0f, phaseT) * 0.42f;
-        float3 voidCol = lerp(col, float3(lum * 0.28f, lum * 0.46f, lum * 1.02f), 0.74f) * (0.28f + lift);
-        col = voidCol * lerp(1.06f, 0.74f, smoothstep(0.30f, 0.95f, rDist));
+        float protect = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
+        col = lerp(JceMidnight(col,uv,rDist), JceHold(col,protect), smoothstep(0.83f,1.0f,phaseT));
     } else if (phase < 4.5f) {
         // Hold the world still. Only a narrow neighbourhood of a cut refracts.
         float3 wp, rayDir, shift3D;
@@ -738,6 +767,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             float edge = 1.0f - smoothstep(0.0f, span * 0.12f, gap);
             col *= 1.0f - 0.14f * weight * edge;
         }
+        col = JceHold(col,protect);
     } else if (phase < 5.5f) {
         // Phase 5: 0..0.060s 3D world fracture critical tremble + triple-ghost (F310!) -> 0.060s+ instant release to natural world!
         if (pEl < 0.060f) {
@@ -784,10 +814,22 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         if (cf > 0.01f) {
             float2 hiltUv = uHiltUvFlag.xy;   // M1b: 星芒锚在真实刀镡/刀柄投影上(此前硬编码会错位)
             float2 dH = uv - hiltUv;
-            float hBar = exp(-abs(dH.y) * 140.0f) * exp(-abs(dH.x) * 1.55f);
+            float hBar = exp(-abs(dH.y) * 154.0f) * exp(-abs(dH.x*aspect) * 5.2f);
             float vBar = exp(-abs(dH.x * aspect) * 95.0f) * exp(-abs(dH.y) * 14.0f);
             float core = exp(-length(float2(dH.x * aspect, dH.y)) * 28.0f);
             col += MaybeLinP(float3(0.76f, 0.96f, 1.00f)) * ((hBar * 1.55f + vBar * 0.85f + core * 1.95f) * cf);
+            float2 local = dH * float2(aspect,1);
+            if (dot(local,local) < 0.012f && pEl < 0.16f) {
+                float age = saturate(pEl / 0.16f);
+                [unroll] for (int k=0; k<6; ++k) {
+                    float angle = 6.283185f*Hash11(seed*0.016f + k*7.13f);
+                    float2 dir = float2(cos(angle),sin(angle));
+                    float travel = (0.012f+0.083f*age)*(0.42f+0.56f*Hash11(k+seed*0.031f));
+                    float2 q = local - dir*travel;
+                    float2 st = float2(dot(q,dir)*185.0f,dot(q,float2(-dir.y,dir.x))*890.0f);
+                    col += MaybeLinP(float3(0.86f,0.95f,1.0f)) * (exp(-dot(st,st))*cf*(1.0f-age));
+                }
+            }
         }
         col += MaybeLinP(float3(0.80f, 0.95f, 1.00f)) * (uFxParams.x * 0.16f);
     } else {
@@ -1957,9 +1999,19 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
         DrawDomainPass(r, snap, 4, orig, curR, 0.25f, 1.0f, 0.78f,
                        0.58f, 0.90f, 1.0f, 1.25f, true);
 
-        // Layer 4 (0.26..1.80s): Low, intense boiling Boss pl0300 blue flame ring barrier (H = 2.9m / 4.6m, exact F048-F095!)
+        // A low return wave draws the eye back to the feet as the outer wall recedes.
+        if (el > 0.30f) {
+            const float pull = std::clamp((el-0.30f)/1.38f, 0.0f, 1.0f);
+            const float envelope = std::sin(kPi*pull);
+            if (envelope > 0.001f) {
+                float outer = 2.25f + 6.8f*(1.0f-pull)*(1.0f-pull);
+                DrawDomainPass(r,snap,2,orig,outer,outer*0.45f,0.26f+0.23f*envelope,
+                               0.46f*envelope,0.42f,0.68f,1.0f,0.92f,true);
+            }
+        }
         if (el >= 0.26f) {
-            float wallIn = std::min(1.0f, (el - 0.26f) / 0.28f);
+            float wallIn = std::min(1.0f, (el - 0.26f) / 0.28f)
+                         * (1.0f - 0.57f*std::clamp((el-0.54f)/0.90f,0.0f,1.0f));
 
             // Layer 4a: Occluded silhouette pass (DepthFunc = GREATER, no depth write).
             // Only the fragments hidden behind cars / walls are drawn, so a faint translucent blue
@@ -2001,14 +2053,16 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
             motes.reserve(512);
             for (int i = 0; i < 42; ++i) {
                 float cycle = std::fmod(el * (0.60f + 0.50f * Hash01(jce.seed + 131u, i)) + Hash01(jce.seed + 149u, i), 1.0f);
-                float rad = curR * (1.0f - cycle) + 0.7f;
-                float ang = Hash01(jce.seed + 163u, i) * 6.283185f + cycle * 1.3f;
+                float reach = std::min(curR, 4.0f+6.0f*Hash01(jce.seed+157u,i));
+                float rad = reach * (1.0f - cycle) + 0.85f;
+                float ang = Hash01(jce.seed + 163u, i) * 6.283185f + cycle * 1.65f;
                 float hy  = 0.18f + Hash01(jce.seed + 179u, i) * 2.4f * (0.25f + 0.75f * cycle);
                 Vec3 p0 = {orig.x + std::cos(ang) * rad, orig.y + hy, orig.z + std::sin(ang) * rad};
-                Vec3 inward = VNorm({orig.x - p0.x, 0.15f, orig.z - p0.z});
-                Vec3 p1 = VAdd(p0, VMul(inward, 0.65f + 0.75f * cycle));
-                float a = std::sin(cycle * kPi) * 0.65f;
-                Push3DRibbonSegment(motes, p0, p1, snap.camPos, 0.028f, 0.008f, 0.0f, 1.0f, 0.52f, 0.90f, 1.0f, a);
+                Vec3 inward = VNorm({-reach*std::cos(ang)-1.65f*rad*std::sin(ang), 0.85f,
+                                     -reach*std::sin(ang)+1.65f*rad*std::cos(ang)});
+                Vec3 p1 = VAdd(p0, VMul(inward, 0.08f + 0.26f * cycle));
+                float a = std::sin(cycle * kPi) * std::min(1.0f,el*3.0f) * 0.44f;
+                Push3DRibbonSegment(motes, p0, p1, snap.camPos, 0.004f, 0.013f, 0.0f, 1.0f, 0.52f, 0.90f, 1.0f, a);
             }
             FlushRibbons3D(r, snap.viewProj, motes, 0, 0.0f, true, true, nullptr, jce.totalElSec);
         }
