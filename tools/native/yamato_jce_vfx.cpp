@@ -331,7 +331,7 @@ float4 PS_JceRibbon(PS_IN i) : SV_TARGET {
         // Mode 0: True-3D Spatial Slash Beam Ribbon
         float dCross = abs(i.uv.y - 0.5f) * 2.0f;
         float lenFade = smoothstep(0.0f, 0.08f, i.uv.x) * smoothstep(1.0f, 0.88f, i.uv.x);
-        float core    = exp(-dCross * dCross * (uModeParams.z > 0.5f ? 32.0f : 18.0f));
+        float core    = exp(-dCross * dCross * (uModeParams.z > 0.5f ? 19.0f : 18.0f));
         float halo    = exp(-dCross * dCross * 3.2f) * (1.0f - smoothstep(0.72f, 1.0f, dCross));
         float3 rgb    = cLin * (halo * 1.45f) + float3(1.0f, 1.0f, 1.0f) * (core * 2.45f);
         float a       = saturate(max(core, halo * 0.82f) * lenFade * i.col.a);
@@ -607,16 +607,18 @@ void ReconstructWorldPos(float2 uv, out float3 wp, out float3 rayDir, out float 
 }
 
 // Same signed half-spaces and displacements as the CPU ribbon pass.
-float3 CutShift(float3 wp, out float gap) {
-    float3 rel = wp - uOriginWorldV.xyz;
-    float3 shift = 0;
-    gap = 100.0f;
-    [unroll] for (int k=0;k<8;++k) {
-        float d = dot(rel,uCutPlane[k].xyz)-uCutPlane[k].w;
-        shift += (d < -0.00001f ? -1.0f : 1.0f)*uCutSlip[k].xyz;
-        if (uCutSlip[k].w > 0) gap = min(gap,abs(d));
+// Inverse of the rigid motion used by TraceCut. Sample the whole cell.
+float3 InverseCell(float3 wp) {
+    float3 rel=wp-uOriginWorldV.xyz, shift=0, w=0;
+    [unroll] for(int k=0;k<8;++k) {
+        float3 n=uCutPlane[k].xyz;
+        float d=dot(rel,n)-uCutPlane[k].w;
+        float3 slip=(d < -0.00001f ? -1.0f:1.0f)*uCutSlip[k].xyz;
+        shift+=slip;
+        w-=cross(n,slip)*0.072f;
     }
-    return shift;
+    float3 p=rel-shift;
+    return wp-shift+cross(w,p+cross(w,p))*(2.0f/(1.0f+dot(w,w)));
 }
 
 // Grade both sides of each phase boundary with the same exposure and palette.
@@ -663,23 +665,22 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float2 rDir   = (rDist > 1e-4f) ? normalize(fromC) : float2(1.0f, 0.0f);
 
     float3 col = SampleScene(uv);
-    // Inverse sampling moves background detail in the same direction as the
-    // translated geometry. Restrict it to seams to preserve the hold silhouette.
-    if (phase > 2.5f && phase < 4.5f && uHiltUvFlag.w > 0.5f) {
+    // Keep a single sample per pixel. Fade the displacement at the lens and
+    // frame boundaries rather than blending two copies of a shifted object.
+    if (phase>2.5f && phase<4.5f && uHiltUvFlag.w>0.5f) {
         float3 wp, ray;
-        float dist, raw, gap;
+        float dist, raw;
         bool sky;
         ReconstructWorldPos(uv,wp,ray,dist,sky,raw);
-        float3 slip = CutShift(wp,gap);
-        float span = clamp(dist*0.038f,0.10f,0.85f);
-        float w = (1.0f-smoothstep(0.01f,span,gap))*JceScreenEdgeFade(uv,aspect);
-        w *= (1.0f-JceProtectWeight(uv,burstCenter,uHiltUvFlag.xy,aspect))
-           * smoothstep(1.15f,2.3f,dist)*(sky ? 0.48f : 1.0f);
-        float4 pos = mul(uViewProj,float4(wp-slip,1));
-        if (pos.w>0.05f && w>0.001f) {
-            float2 delta = pos.xy/pos.w*float2(0.5f,-0.5f)+0.5f-uv;
-            float2 limit = float2(16,10)*uScreenParams.xy;
-            col = lerp(col,SampleScene(uv+clamp(delta,-limit,limit)),w);
+        float protect=JceProtectWeight(uv,burstCenter,uHiltUvFlag.xy,aspect);
+        float w=JceScreenEdgeFade(uv,aspect)*smoothstep(1.10f,2.15f,dist)*(1.0f-0.85f*protect);
+        float4 pos=mul(uViewProj,float4(InverseCell(wp),1));
+        if(pos.w>0.05f && w>0.001f) {
+            float2 delta=pos.xy/pos.w*float2(0.5f,-0.5f)+0.5f-uv;
+            float magnitude=length(delta*float2(aspect,1));
+            float limit=sky ? 0.040f : 0.065f;
+            delta*=min(1.0f,limit/max(magnitude,1e-6f))*w;
+            col=SampleScene(uv+delta);
         }
     }
 
@@ -760,8 +761,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             bool isSky;
             ReconstructWorldPos(uv, wp, rayDir, camDist, isSky, rawDepth);
 
-            float minPlaneDistM;
-            float3 shift3D = -CutShift(wp,minPlaneDistM);
+            float3 shift3D = uHiltUvFlag.w>0.5f ? InverseCell(wp)-wp : float3(0,0,0);
             float distWeight = isSky ? 1.0f : smoothstep(0.95f, 1.45f, camDist);
             if (uFxParams.w > 0.5f && rawDepth < 0.014f) distWeight = 0.0f;
 
@@ -770,7 +770,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             float protect  = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
             float refrW    = distWeight * edgeFade * (1.0f - 0.90f * protect);
             float2 refrUv = uv;
-            float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * (0.30f * (1.25f + jitter) * refrW), 1.0f));
+            float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * (1.0f + jitter), 1.0f));
             if (shiftedClip.w > 0.05f) {
                 float2 projUv = float2(shiftedClip.x / shiftedClip.w * 0.5f + 0.5f,
                                        0.5f - shiftedClip.y / shiftedClip.w * 0.5f);
@@ -1276,18 +1276,30 @@ Fracture MakeFracture(uint32_t seed, float atkR, float t) {
         const auto& blade = field.strikes[drivers[k]];
         const float lean = Hash01(seed+701u,k)<0.5f ? -0.88f : 0.88f;
         const Vec3 n = VNorm(VAdd(VMul(VCross(blade.radial,blade.axis),0.48f),VMul(blade.radial,lean)));
-        const float open = Ramp((t-blade.birth-0.145f)/0.082f);
-        const float step = (0.065f+0.085f*Hash01(seed+719u,k))*open;
+        // Stagger the cleaves within a short impact window after the final wave.
+        const float open = Ramp((t-0.506f-0.36f*(blade.birth-0.264f))/0.048f);
+        const float step = (0.080f+0.085f*Hash01(seed+719u,k))*open;
         field.planes[k] = {n,VMul(VAdd(blade.axis,VMul(n,0.32f)),step),VDot(n,blade.mid)};
     }
     return field;
 }
 float SignedGap(const Cut& c, Vec3 p) { return VDot(c.n,p)-c.offset; }
-Vec3 CellShift(const Fracture& field, Vec3 p) {
-    Vec3 shift{};
-    for (const Cut& c : field.planes)
-        shift = VAdd(shift,VMul(c.slip,SignedGap(c,p)<-0.00001f ? -1.0f : 1.0f));
-    return shift;
+// Cayley rotation. Negating the rotation vector gives its exact inverse.
+Vec3 Turn(Vec3 p,Vec3 w) {
+    return VAdd(p,VMul(VCross(w,VAdd(p,VCross(w,p))),2.0f/(1.0f+VLenSq(w))));
+}
+struct Motion {
+    Vec3 shift{},turn{};
+    Vec3 apply(Vec3 p) const { return VAdd(Turn(p,turn),shift); }
+};
+Motion CellMotion(const Fracture& field,Vec3 sample) {
+    Motion m{};
+    for(const Cut& c:field.planes) {
+        float side=SignedGap(c,sample)<-0.00001f ? -1.0f:1.0f;
+        m.shift=VAdd(m.shift,VMul(c.slip,side));
+        m.turn=VAdd(m.turn,VMul(VCross(c.n,c.slip),side*0.072f));
+    }
+    return m;
 }
 // Emit every interval, including both endpoints. UVs stay on the parent
 // stroke so neither a gap nor an artificial taper appears at a cut.
@@ -1306,8 +1318,8 @@ void TraceCut(const Fracture& field, Vec3 a, Vec3 b, Emit emit) {
     for (int j=1;j<count;++j) {
         float u = edges[j-1], v = edges[j];
         if (v<=u) continue;
-        Vec3 shift = CellShift(field,VAdd(a,VMul(span,(u+v)*0.5f)));
-        emit(u,v,VAdd(VAdd(a,VMul(span,u)),shift),VAdd(VAdd(a,VMul(span,v)),shift));
+        auto cell=CellMotion(field,VAdd(a,VMul(span,(u+v)*0.5f)));
+        emit(u,v,cell.apply(VAdd(a,VMul(span,u))),cell.apply(VAdd(a,VMul(span,v))));
     }
 }
 // Attach the centre of each existing shard to its nearest frozen seam.
@@ -1318,8 +1330,51 @@ Vec3 SeamAnchor(const Fracture& field, Vec3 local) {
         if (std::fabs(SignedGap(c,local)) < std::fabs(SignedGap(*nearest,local))) nearest=&c;
     const float gap = SignedGap(*nearest,local);
     Vec3 anchor = VSub(local,VMul(nearest->n,gap));
-    return VAdd(anchor,CellShift(field,VAdd(anchor,VMul(nearest->n,gap<0 ? -0.001f : 0.001f))));
+    return CellMotion(field,VAdd(anchor,VMul(nearest->n,gap<0 ? -0.001f : 0.001f))).apply(anchor);
 }
+// Slice each strike plane by the other seven. A convex footprint bounds
+// the visible part of the plane; every internal edge is an actual cut.
+using Face = std::vector<Vec3>;
+template<class Emit>
+void FractureFaces(const Fracture& field, Emit emit) {
+    for (const Cut& owner:field.planes) {
+        const Vec3 n=owner.n;
+        const Vec3 x=VNorm(VCross(n,std::fabs(n.y)<0.85f ? Vec3{0,1,0}:Vec3{1,0,0}));
+        const Vec3 y=VCross(n,x);
+        const Vec3 centre=VMul(n,owner.offset);
+        std::vector<Face> cells(1);
+        for(int j=0;j<12;++j) {
+            float a=j*(kPi/6);
+            cells[0].push_back(VAdd(centre,VAdd(VMul(x,13*std::cos(a)),VMul(y,13*std::sin(a)))));
+        }
+        for(const Cut& plane:field.planes) {
+            if(&plane==&owner) continue;
+            const size_t count=cells.size();
+            for(size_t i=0;i<count;++i) {
+                const Face& src=cells[i];
+                Face plus,minus;
+                Vec3 a=src.back();
+                float da=SignedGap(plane,a);
+                for(Vec3 b:src) {
+                    const float db=SignedGap(plane,b);
+                    if((da<0 && db>0)||(da>0 && db<0)) {
+                        Vec3 hit=VAdd(a,VMul(VSub(b,a),da/(da-db)));
+                        plus.push_back(hit); minus.push_back(hit);
+                    }
+                    if(db>=0) plus.push_back(b);
+                    if(db<=0) minus.push_back(b);
+                    a=b; da=db;
+                }
+                if(plus.size()<3 || minus.size()<3) continue;
+                cells[i]=std::move(plus);
+                cells.push_back(std::move(minus));
+            }
+        }
+        for(const Face& polygon:cells) emit(owner,polygon);
+    }
+}
+
+
 
 void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedResources& r, const Fracture& field) {
     const auto& jce = snap.jce;
@@ -1333,8 +1388,8 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     const float atkR = std::max(8.0f, jce.attackRadius);
 
     // ---- M2 (连斩密度 / 刀光材质): Phase-3-only visual constants; combat timing is untouched. ----
-    constexpr float kM2CoreScale   = 0.55f;   // 主痕白芯宽度缩放
-    constexpr float kM2HaloScale   = 0.55f;   // 青紫泛光宽度缩放
+    constexpr float kM2CoreScale = 0.34f;
+    constexpr float kM2HaloScale = 0.27f;
 
     // High-sky 3D dimensional eclipse anchor (exact F132-F166!)
     RenderHighSkyEclipse3D(snap, r, 0.88f);
@@ -1413,20 +1468,21 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
         if (fade<=0) continue;
         const float head = Ramp(age/0.093f);
         const float flash = 1.0f-Ramp(age/0.17f);
-        const float energy = fade*Ramp(age/0.028f)*(0.56f+0.44f*Hash01(seed+431u,i));
-        const float width = blade.radius*(0.0019f+0.0010f*Hash01(seed+443u,i));
+        const float impact=Ramp((t-0.48f)/0.044f)*(1-Ramp((t-0.56f)/0.10f));
+        const float energy = fade*Ramp(age/0.018f)*(0.60f+0.40f*Hash01(seed+431u,i));
+        const float width = blade.radius*(0.0021f+0.0010f*Hash01(seed+443u,i));
         const Vec3 start = VSub(blade.mid,VMul(blade.axis,blade.half));
         const Vec3 end = VAdd(start,VMul(blade.axis,2*blade.half*head));
         TraceCut(field,start,end,[&](float u,float v,Vec3 p,Vec3 q) {
             const Vec3 a=VAdd(orig,p), b=VAdd(orig,q);
             Push3DRibbonSegment(darkPlanes,a,b,snap.camPos,
                 width*(4+5*u),width*(4+5*v),u,v,0.025f,0.035f,0.09f,0.60f*energy);
-            if (flash>0)
+            if (flash>0 || impact>0)
                 Push3DRibbonSegment(wideHalos,a,b,snap.camPos,
-                    width*(2+3*u),width*(2+3*v),u,v,0.20f,0.36f,0.91f,0.19f*energy*flash);
+                    width*(2+3*u),width*(2+3*v),u,v,0.20f,0.36f,0.91f,energy*(0.23f*flash+0.12f*impact));
             Push3DRibbonSegment(razorCores,a,b,snap.camPos,
                 width*(0.55f+(0.41f+flash)*u),width*(0.55f+(0.41f+flash)*v),u,v,
-                0.71f,0.87f,1.0f,energy*(0.72f+0.25f*flash));
+                0.71f,0.87f,1.0f,energy*(0.72f+0.27f*flash+0.24f*impact));
         });
         if (age<0.093f) {
             const Vec3 trail=VSub(end,VMul(blade.axis,blade.half*std::min(0.44f,2*head)));
@@ -1474,6 +1530,8 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
 // Phase 4 suspended motes and Phase 5 depth-tested glass.
 // =========================================================================
 struct ShardDrawItem {
+    UINT first=0;
+    float bound=0;
     ID3D11Buffer* vb      = nullptr;
     ID3D11Buffer* ib      = nullptr;
     UINT          idxCnt  = 0;
@@ -1492,7 +1550,7 @@ struct ShardDrawItem {
 };
 
 void DrawSingleMirrorShard(const SharedResources& r, const RenderFrameSnapshot& snap, const ShardDrawItem& it) {
-    if (!it.vb || !it.ib || it.idxCnt == 0 || it.alpha <= 0.01f) return;
+    if (!it.vb || it.idxCnt == 0 || it.alpha <= 0.01f) return;
 
     float cx = std::cos(it.rx), sx = std::sin(it.rx);
     float cy = std::cos(it.ry), sy = std::sin(it.ry);
@@ -1541,8 +1599,12 @@ void DrawSingleMirrorShard(const SharedResources& r, const RenderFrameSnapshot& 
 
     UINT st = sizeof(MeshVertex3D), of = 0;
     r.ctx->IASetVertexBuffers(0, 1, &it.vb, &st, &of);
-    r.ctx->IASetIndexBuffer(it.ib, DXGI_FORMAT_R16_UINT, 0);
-    r.ctx->DrawIndexed(it.idxCnt, 0, 0);
+    if (it.ib) {
+        r.ctx->IASetIndexBuffer(it.ib, DXGI_FORMAT_R16_UINT, 0);
+        r.ctx->DrawIndexed(it.idxCnt, 0, 0);
+    } else {
+        r.ctx->Draw(it.idxCnt,it.first);
+    }
 }
 
 void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const SharedResources& r, const Fracture& field) {
@@ -1588,96 +1650,72 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     std::vector<ShardDrawItem> worldItems;
     // Hold all geometry until the hilt flash has passed.
     if (isP5Fly) worldItems.reserve(98);
-    for (int i = 0; isP5Fly && i < 24; ++i) {
-        const auto& pm = g_prismMeshes[i % kNumPrismShapes];
-        float az   = (static_cast<float>(i) / 24.0f) * 6.283185f + Hash01(seed + 11u, i) * 0.22f;
-        float dist = 11.5f + Hash01(seed + 23u, i) * 12.5f;
-        float hy   = 2.2f + Hash01(seed + 37u, i) * 11.5f;
-        Vec3 basePos = VAdd(orig,SeamAnchor(field,{std::cos(az)*dist,hy,std::sin(az)*dist}));
-
-        float baseW = 3.2f + Hash01(seed + 53u, i) * 3.8f;
-        float baseH = 4.2f + Hash01(seed + 67u, i) * 5.2f;
-        float faceYaw = std::atan2(-std::cos(az), -std::sin(az));
-        float rx0   = (Hash01(seed + 79u, i) - 0.5f) * 0.95f;
-        float ry0   = faceYaw + (Hash01(seed + 89u, i) - 0.5f) * 0.82f;
-        float rz0   = (Hash01(seed + 101u, i) - 0.5f) * 1.75f;
-
-        Vec3 outDir = VNorm({std::cos(az), 0.15f + (Hash01(seed + 109u, i) - 0.4f) * 0.6f, std::sin(az)});
-        float spd   = 7.5f + Hash01(seed + 113u, i) * 11.0f;
-
-        ShardDrawItem it{};
-        it.vb = pm.vb; it.ib = pm.ib; it.idxCnt = pm.idxCnt;
-        it.pos = {
-            basePos.x + outDir.x * (spd * blastT),
-            basePos.y + outDir.y * (spd * blastT) - 3.8f * blastT * blastT,
-            basePos.z + outDir.z * (spd * blastT)
-        };
-        it.scale = {baseW * 0.19f, baseH * 0.39f, 1.0f};
-        it.rx = rx0 + blastT * (2.6f + 4.4f * Hash01(seed + 127u, i));
-        it.ry = ry0 + blastT * (2.2f + 4.0f * Hash01(seed + 131u, i));
-        it.rz = rz0 + blastT * (2.8f + 4.8f * Hash01(seed + 137u, i));
-        it.mode    = 2;
-        it.alpha   = flyAlpha * 0.64f;
-        it.refrStr = 0.08f;
-        it.tr = 0.56f; it.tg = 0.70f; it.tb = 0.96f;
-        it.shiftU  = 0.03f; it.shiftV = 0.015f;
-        it.ghostSign = (i % 2 == 0) ? 1.0f : -1.0f;
-        it.seedVal   = static_cast<float>(i);
-        it.distSq    = VLenSq(VSub(it.pos, snap.camPos));
-        worldItems.push_back(it);
-    }
-
-    // Mid-distance plates fan out sideways instead of receding along the sightline.
-    for (int i = 0; isP5Fly && i < 38; ++i) {
-        bool useCapcomDebris = r.debrisReady && (i >= 24);
-        const auto& pm = g_prismMeshes[i % kNumPrismShapes];
-        float az   = (static_cast<float>(i) / 38.0f) * 6.283185f + (Hash01(seed + 211u, i) - 0.5f) * 0.24f;
-        float dist = 2.4f + Hash01(seed + 227u, i) * 8.2f;
-        float hy   = 0.65f + Hash01(seed + 241u, i) * 4.4f;
-        Vec3 basePos = VAdd(orig,SeamAnchor(field,{std::cos(az)*dist,hy,std::sin(az)*dist}));
-
-        // Keep wide, bold geometric area (effective aspect 1.5:1 .. 2.4:1 — NEVER thin strips!)
-        float baseW = 1.15f + Hash01(seed + 251u, i) * 1.55f;
-        float baseH = 1.65f + Hash01(seed + 263u, i) * 2.15f;
-        float faceYaw = std::atan2(-std::cos(az), -std::sin(az));
-        float rx0   = (Hash01(seed + 271u, i) - 0.5f) * 0.85f;
-        float ry0   = faceYaw + (Hash01(seed + 281u, i) - 0.5f) * 0.88f;
-        float rz0   = (Hash01(seed + 293u, i) - 0.5f) * 1.80f;
-
-        Vec3 outDir = VNorm({std::cos(az), (Hash01(seed + 307u, i) - 0.30f) * 0.85f, std::sin(az)});
-        const float spd = 2.6f + Hash01(seed + 311u, i) * 4.8f;
-        const float travel = blastT * (1.65f - 0.65f * blastT);
-        const float fan = (i % 2 ? 1.0f : -1.0f) * (1.6f + 2.6f*Hash01(seed+313u,i));
-        const Vec3 lateral{-std::sin(az), 0.0f, std::cos(az)};
-
-        ShardDrawItem it{};
-        if (useCapcomDebris) {
-            int di = (i - 24) % 8;
-            it.vb = r.vbDebris[di]; it.ib = r.ibDebris[di]; it.idxCnt = r.debrisIdxCnt[di];
+    // Upload one triangle list per cast frame. Subsequent ribbon passes
+    // use WRITE_DISCARD after these draws have been submitted.
+    if (isP5Fly && g_vbRibbon) {
+        std::vector<MeshVertex3D> verts;
+        verts.reserve(10000);
+        int id=0;
+        FractureFaces(field,[&](const Cut& owner,const Face& poly) {
+            ++id;
+            Vec3 centre{};
+            for(Vec3 p:poly) centre=VAdd(centre,p);
+            centre=VMul(centre,1.0f/poly.size());
+            if(centre.y < -1.0f) return;
+            const auto cell=CellMotion(field,centre);
+            float radius=0;
+            for(Vec3 p:poly) radius=std::max(radius,VLenSq(VSub(p,centre)));
+            radius=std::sqrt(radius);
+            if(radius<0.14f) return;
+            const float span=std::min(radius*0.55f,0.62f+Hash01(seed+311u,id)*1.16f);
+            const float scale=span/radius;
+            Vec3 n=Turn(owner.n,cell.turn);
+            Vec3 x=VNorm(VCross(n,std::fabs(n.y)<0.85f ? Vec3{0,1,0}:Vec3{1,0,0}));
+            Vec3 y=VCross(n,x);
+            ShardDrawItem it{};
+            it.first=static_cast<UINT>(verts.size());
+            it.vb=g_vbRibbon;
+            auto vertex=[&](Vec3 p,float sign,Vec3 normal,bool side) {
+                Vec3 offset=VMul(Turn(VSub(p,centre),cell.turn),scale);
+                Vec3 q=VAdd(offset,VMul(n,sign*0.014f));
+                verts.push_back({q.x,q.y,q.z,normal.x,normal.y,normal.z,
+                    side?1.35f:0.5f+0.48f*VDot(offset,x)/span,0.5f+0.48f*VDot(offset,y)/span});
+            };
+            for(size_t j=0;j<poly.size();++j) {
+                const Vec3 a=poly[j],b=poly[(j+1)%poly.size()];
+                if(VLenSq(VSub(a,b))<1e-8f) continue;
+                Vec3 back=VMul(n,-1);
+                Vec3 edge=VNorm(VCross(Turn(VSub(b,a),cell.turn),n));
+                vertex(centre,1,n,false); vertex(a,1,n,false); vertex(b,1,n,false);
+                vertex(centre,-1,back,false); vertex(b,-1,back,false); vertex(a,-1,back,false);
+                vertex(a,1,edge,true); vertex(a,-1,edge,true); vertex(b,1,edge,true);
+                vertex(b,1,edge,true); vertex(a,-1,edge,true); vertex(b,-1,edge,true);
+            }
+            it.idxCnt=static_cast<UINT>(verts.size())-it.first;
+            const Vec3 radial=VNorm(centre);
+            const float time=blastT*(1.65f-0.65f*blastT);
+            const Vec3 velocity=VAdd(VMul(radial,3+6*Hash01(seed+331u,id)),
+                                     VMul(x,(Hash01(seed+349u,id)-0.5f)*7));
+            it.pos=VAdd(VAdd(orig,cell.apply(centre)),VMul(velocity,time));
+            it.pos.y+=1.4f*blastT-4.6f*blastT*blastT;
+            it.scale={1,1,1}; it.bound=span;
+            it.rx=blastT*(Hash01(seed+359u,id)-0.5f)*12;
+            it.ry=blastT*(Hash01(seed+367u,id)-0.5f)*14;
+            it.rz=blastT*(Hash01(seed+379u,id)-0.5f)*9;
+            it.mode=2; it.alpha=flyAlpha*0.76f;
+            it.shiftU=0.025f*n.x; it.shiftV=0.025f*n.y;
+            it.distSq=VLenSq(VSub(it.pos,snap.camPos));
+            worldItems.push_back(it);
+        });
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const size_t bytes=verts.size()*sizeof(MeshVertex3D);
+        if(!bytes || bytes>kMaxRibbonVerts*sizeof(RibbonVertex3D) ||
+           FAILED(r.ctx->Map(g_vbRibbon,0,D3D11_MAP_WRITE_DISCARD,0,&mapped))) {
+            worldItems.clear();
         } else {
-            it.vb = pm.vb; it.ib = pm.ib; it.idxCnt = pm.idxCnt;
+            std::memcpy(mapped.pData,verts.data(),bytes);
+            r.ctx->Unmap(g_vbRibbon,0);
         }
-
-        it.pos = VAdd(basePos, VMul(VAdd(VMul(outDir,spd), VMul(lateral,fan)), travel));
-        it.pos.y += 1.2f*blastT - 4.6f*blastT*blastT;
-        if (useCapcomDebris) {
-            float dsc = 0.55f + 0.70f * Hash01(seed + 317u, i);
-            it.scale = {dsc, dsc, dsc};
-        } else {
-            it.scale = {baseW * 0.27f, baseH * 0.46f, 1.0f};
-        }
-        it.rx = rx0 + blastT * (3.6f + 6.2f * Hash01(seed + 331u, i));
-        it.ry = ry0 + blastT * (3.2f + 5.8f * Hash01(seed + 347u, i));
-        it.rz = rz0 + blastT * (4.0f + 6.6f * Hash01(seed + 353u, i));
-        it.mode    = 2;
-        it.alpha   = flyAlpha * 0.82f;
-        it.refrStr = 0.09f;
-        it.tr = 0.60f; it.tg = 0.74f; it.tb = 0.98f;
-        it.shiftU  = 0.035f; it.shiftV = 0.018f;
-        it.ghostSign = (i % 2 == 0) ? 1.0f : -1.0f;
-        it.seedVal   = static_cast<float>(i + 30);
-        it.distSq    = VLenSq(VSub(it.pos, snap.camPos));
-        worldItems.push_back(it);
     }
 
     // -------------------------------------------------------------------------
@@ -1730,7 +1768,7 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     r.ctx->OMSetDepthStencilState(r.dss3DReadOnly, 0);
     for (auto& it : worldItems) {
         // Avoid a full-screen polygon when orbiting through a flying plate.
-        const float size = std::max(it.scale.x, it.scale.y);
+        const float size = it.bound>0 ? it.bound : std::max(it.scale.x,it.scale.y);
         const float distance = std::sqrt(it.distSq);
         it.alpha *= std::clamp((distance - size - 0.45f) / 1.25f, 0.0f, 1.0f);
         DrawSingleMirrorShard(r, snap, it);
