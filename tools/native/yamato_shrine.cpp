@@ -765,8 +765,8 @@ void Tick(void* player,
                         SetStatusToast("YAMATO OBTAINED", 3200);
                         LogMsg("[Shrine] Pickup SUCCESS: GiveItem('DMC5_Yamato', 1) -> item=%p", given);
                     } else {
-                        SetStatusToast("INVENTORY FULL - CANNOT TAKE YAMATO", 2600);
-                        LogMsg("[Shrine] Pickup FAILED: GiveItem('DMC5_Yamato', 1) returned null");
+                        SetStatusToast("YAMATO PICKUP FAILED - CHECK MODS AND FREE SLOTS", 2600);
+                        LogMsg("[Shrine] Pickup FAILED: GiveItem('DMC5_Yamato', 1) returned no valid item; check inventory definitions, mount order and capacity");
                     }
                 }
             }

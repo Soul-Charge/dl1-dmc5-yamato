@@ -513,7 +513,7 @@ function Read-VfsEntryBytes([string[]]$pakPaths, [string]$targetRel) {
             $za.Dispose()
         }
     }
-    return $result
+    return ,$result
 }
 
 function Test-YamatoOwnedPak([string]$pakPath) {
@@ -618,14 +618,19 @@ if ($dlmmEnabled) {
         Copy-Item -LiteralPath $dlmmIni -Destination $iniBk -Force
     }
 
+    $hfEnabled = $false
     $priorPaks = New-Object System.Collections.Generic.List[string]
     foreach ($rawLn in [System.IO.File]::ReadAllLines($dlmmIni, [System.Text.Encoding]::UTF8)) {
         $ln = $rawLn.Trim()
         if ($ln -eq "" -or $ln.StartsWith("#") -or $ln.StartsWith(";")) { continue }
-        if ($ln.Contains("=") -and ($ln -notmatch 'DMC5_Yamato')) {
+        if ($ln -match '^Data3\.pak\s*=' -and $ln -notmatch 'DMC5_Yamato' -and $ln -notmatch '_text_') {
             $rhs = ($ln -split '=', 2)[1].Trim().Trim('"').Replace('/', '\')
             $cand = Join-Path $GameRoot $rhs
-            if (Test-Path -LiteralPath $cand) { $priorPaks.Add($cand) }
+            if ((Split-Path -Leaf $cand) -eq 'MGRR_HF_Blades.pak') {
+                if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { throw "Missing active HF pak: $cand" }
+                $hfEnabled = $true
+            }
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $priorPaks.Add($cand) }
         }
     }
 
@@ -700,6 +705,25 @@ if ($dlmmEnabled) {
             }
             $pakEntries["data/scripts/inventory/validitemids.scr"] = $latin1.GetBytes($t)
 
+            # A later full inventory replacement can drop HF even when the merge succeeds.
+            $expected = @{ DMC5_Yamato = 3210 }
+            if ($hfEnabled) {
+                $expected.MGR_HF_Blade = 3180
+                $expected.MGR_HF_Murasama = 3190
+            }
+            $defs = $latin1.GetString($pakEntries["data/scripts/inventory/inventory_special.scr"])
+            foreach ($name in $expected.Keys) {
+                $id = $expected[$name]
+                $definition = '(?m)^\s*Item\s*\(\s*"' + $name + '"\s*,'
+                $mapping = '(?m)^\s*Item\s*\(\s*' + $id + '\s*,\s*"' + $name + '"\s*\)'
+                $slot = '(?m)^\s*Item\s*\(\s*' + $id + '\s*,'
+                if ([regex]::Matches($defs, $definition).Count -ne 1 -or
+                    [regex]::Matches($t, $mapping).Count -ne 1 -or
+                    [regex]::Matches($t, $slot).Count -ne 1) {
+                    throw "Missing or conflicting weapon definition: $name ($id)"
+                }
+            }
+
             # Note: tricky_weapons.scr intentionally omitted (no idle aura ForcePostHitFx spam; preserves MGRR/vanilla intact)
 
             # Stage the generated PAK in $workDir first, then copy it to $modSubDir via signed PowerShell.
@@ -715,11 +739,13 @@ if ($dlmmEnabled) {
             [System.IO.File]::WriteAllBytes($stageMainPak, @())
             $mergedDynamically = $true
         } catch {
+            if ($priorPaks.Count -gt 0) { throw }
             Write-Host ("  [WARN] Dynamic VFS merge fallback: " + $_.Exception.Message) -ForegroundColor DarkYellow
         }
     }
 
     if (-not $mergedDynamically) {
+        if ($priorPaks.Count -gt 0) { throw "Missing dynamic merge inputs; refusing to overwrite active mods." }
         Copy-Item -LiteralPath $pureScriptPakSrc -Destination $dstMainPak -Force
     }
     if (Test-PakHasTextTable $dstMainPak) {
@@ -735,7 +761,7 @@ if ($dlmmEnabled) {
     $hasHeader = $false
     foreach ($l in $rawLines) {
         if ($l.Trim() -eq "[PakMounts]") { $hasHeader = $true }
-        if ($l -notmatch 'DMC5_Yamato\.pak' -and $l -notmatch 'DMC5_Yamato_text_') {
+        if ($l -notmatch 'DMC5_Yamato\.pak' -and $l -notmatch '_text_[^\\/]*\.pak') {
             $outLines.Add($l)
         }
     }
