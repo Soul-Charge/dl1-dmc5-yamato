@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
+#include <zlib.h>
 
 #include "chain_detour.h"
 #include "config.h"
@@ -457,6 +460,123 @@ bool WriteFileAtomicA(const std::string& path, const std::string& data) {
     return true;
 }
 
+bool WriteDeflateZipAtomicA(const std::string& outPath,
+                            const std::vector<std::pair<std::string, std::string>>& entries) {
+    auto appendU16 = [](std::string& dst, uint16_t v) {
+        dst.push_back(static_cast<char>(v & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 8) & 0xFFu));
+    };
+    auto appendU32 = [](std::string& dst, uint32_t v) {
+        dst.push_back(static_cast<char>(v & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 8) & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 16) & 0xFFu));
+        dst.push_back(static_cast<char>((v >> 24) & 0xFFu));
+    };
+
+    struct CentralRec {
+        std::string name;
+        uint32_t    localOffset;
+        uint32_t    crc;
+        uint32_t    compSize;
+        uint32_t    rawSize;
+    };
+
+    std::string zipBuf;
+    zipBuf.reserve(256 * 1024);
+    std::vector<CentralRec> recs;
+    recs.reserve(entries.size());
+
+    constexpr uint16_t kDosTime = 0x0000u;
+    constexpr uint16_t kDosDate = 0x5421u; // 2022-01-01
+
+    for (const auto& kv : entries) {
+        const std::string& name = kv.first;
+        const std::string& raw  = kv.second;
+
+        uLong crc = crc32(0L, Z_NULL, 0);
+        if (!raw.empty()) {
+            crc = crc32(crc, reinterpret_cast<const Bytef*>(raw.data()), static_cast<uInt>(raw.size()));
+        }
+
+        z_stream zs = {};
+        if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            return false;
+        }
+        const uLong bound = deflateBound(&zs, static_cast<uLong>(raw.size())) + 64u;
+        std::string comp(bound, '\0');
+        zs.next_in   = raw.empty() ? Z_NULL : reinterpret_cast<Bytef*>(const_cast<char*>(raw.data()));
+        zs.avail_in  = static_cast<uInt>(raw.size());
+        zs.next_out  = reinterpret_cast<Bytef*>(&comp[0]);
+        zs.avail_out = static_cast<uInt>(comp.size());
+
+        const int rc = deflate(&zs, Z_FINISH);
+        const uint32_t compSize = static_cast<uint32_t>(zs.total_out);
+        deflateEnd(&zs);
+        if (rc != Z_STREAM_END) {
+            return false;
+        }
+        comp.resize(compSize);
+
+        const uint32_t rawSize     = static_cast<uint32_t>(raw.size());
+        const uint32_t localOffset = static_cast<uint32_t>(zipBuf.size());
+        const uint16_t nameLen     = static_cast<uint16_t>(name.size());
+
+        // Local File Header (30 bytes)
+        appendU32(zipBuf, 0x04034B50u);
+        appendU16(zipBuf, 20u);       // version needed
+        appendU16(zipBuf, 0x0000u);   // general purpose flags
+        appendU16(zipBuf, 8u);        // DEFLATE
+        appendU16(zipBuf, kDosTime);
+        appendU16(zipBuf, kDosDate);
+        appendU32(zipBuf, static_cast<uint32_t>(crc));
+        appendU32(zipBuf, compSize);
+        appendU32(zipBuf, rawSize);
+        appendU16(zipBuf, nameLen);
+        appendU16(zipBuf, 0u);        // extra length
+        zipBuf.append(name);
+        zipBuf.append(comp);
+
+        recs.push_back(CentralRec{name, localOffset, static_cast<uint32_t>(crc), compSize, rawSize});
+    }
+
+    const uint32_t cdOffset = static_cast<uint32_t>(zipBuf.size());
+    for (const auto& r : recs) {
+        // Central Directory Header (46 bytes)
+        appendU32(zipBuf, 0x02014B50u);
+        appendU16(zipBuf, 20u);       // version made by
+        appendU16(zipBuf, 20u);       // version needed
+        appendU16(zipBuf, 0x0000u);   // flags
+        appendU16(zipBuf, 8u);        // DEFLATE
+        appendU16(zipBuf, kDosTime);
+        appendU16(zipBuf, kDosDate);
+        appendU32(zipBuf, r.crc);
+        appendU32(zipBuf, r.compSize);
+        appendU32(zipBuf, r.rawSize);
+        appendU16(zipBuf, static_cast<uint16_t>(r.name.size()));
+        appendU16(zipBuf, 0u);        // extra length
+        appendU16(zipBuf, 0u);        // comment length
+        appendU16(zipBuf, 0u);        // disk start
+        appendU16(zipBuf, 0u);        // internal attr
+        appendU32(zipBuf, 0u);        // external attr
+        appendU32(zipBuf, r.localOffset);
+        zipBuf.append(r.name);
+    }
+    const uint32_t cdSize = static_cast<uint32_t>(zipBuf.size()) - cdOffset;
+
+    // End of Central Directory (22 bytes)
+    const uint16_t entryCount = static_cast<uint16_t>(recs.size());
+    appendU32(zipBuf, 0x06054B50u);
+    appendU16(zipBuf, 0u);            // disk number
+    appendU16(zipBuf, 0u);            // cd start disk
+    appendU16(zipBuf, entryCount);    // entries on disk
+    appendU16(zipBuf, entryCount);    // total entries
+    appendU32(zipBuf, cdSize);
+    appendU32(zipBuf, cdOffset);
+    appendU16(zipBuf, 0u);            // comment length
+
+    return WriteFileAtomicA(outPath, zipBuf);
+}
+
 bool IsAddrReadable(const void* addr, size_t len) {
     if (!addr || len == 0) return false;
     MEMORY_BASIC_INFORMATION mbi = {};
@@ -546,24 +666,26 @@ void EnsureRuntimeCoexistOnVfs() {
         return;
     }
 
-    // Pure script overlay directory (NO .pak, NO common_texts_all.bin — Plan A+ compliant!)
-    const std::string runtimeVfsDir = g_storedGameDir + "\\mods\\DMC5_Yamato\\runtime_vfs";
+    // Pure script .mpak archive (ZippedDataArchive priority, invisible to DLMM *.pak scan,
+    // NO common_texts_all.bin — Plan A+ compliant!)
+    const std::string mpakPath = g_storedGameDir + "\\mods\\DMC5_Yamato\\runtime_coexist.mpak";
     const std::string dmcSndPayload(kDmc5SndGroupsScr);
 
-    const bool wOk =
-        WriteFileAtomicA(runtimeVfsDir + "\\data\\scripts\\inventory\\inventory_special.scr", inv) &&
-        WriteFileAtomicA(runtimeVfsDir + "\\data\\scripts\\inventory\\validitemids.scr", ids) &&
-        WriteFileAtomicA(runtimeVfsDir + "\\data\\characters\\animations\\animscripts\\playerblendparams.scr", blend) &&
-        WriteFileAtomicA(runtimeVfsDir + "\\data\\scripts\\audio\\audiodata.scr", audio) &&
-        WriteFileAtomicA(runtimeVfsDir + "\\data\\scripts\\audio\\snd_groups.scr", sndGrp) &&
-        WriteFileAtomicA(runtimeVfsDir + "\\data\\scripts\\audio\\dmc5_snd_groups.scr", dmcSndPayload);
+    const std::vector<std::pair<std::string, std::string>> mpakEntries = {
+        { "data/characters/animations/animscripts/playerblendparams.scr", blend },
+        { "data/scripts/audio/audiodata.scr",                             audio },
+        { "data/scripts/audio/dmc5_snd_groups.scr",                       dmcSndPayload },
+        { "data/scripts/audio/snd_groups.scr",                            sndGrp },
+        { "data/scripts/inventory/inventory_special.scr",                 inv },
+        { "data/scripts/inventory/validitemids.scr",                      ids },
+    };
 
-    if (!wOk) {
-        LogMsg("[VfsCoexist] Failed writing runtime_vfs files under '%s'", runtimeVfsDir.c_str());
+    if (!WriteDeflateZipAtomicA(mpakPath, mpakEntries)) {
+        LogMsg("[VfsCoexist] Failed writing runtime coexist archive '%s'", mpakPath.c_str());
         return;
     }
 
-    const bool addOk = api.addSource(runtimeVfsDir.c_str(), kFsAddSourceFlagsTop);
+    const bool addOk = api.addSource(mpakPath.c_str(), kFsAddSourceFlagsTop);
 
     std::string postInv, postIds;
     const bool postGotInv = ReadVfsFile(api, kRelInv, postInv);
@@ -583,7 +705,7 @@ void EnsureRuntimeCoexistOnVfs() {
 
     LogMsg("[VfsCoexist] Shadowed(inv=%d ids=%d blend=%d audio=%d sndGrp=%d dmcSnd=%d) -> overlay='%s' addOk=%d postYamato=%d postHf=%d (hadHf=%d hadMura=%d)",
            missInv ? 1 : 0, missIds ? 1 : 0, missBlend ? 1 : 0, missAudio ? 1 : 0, missSndGrp ? 1 : 0, missSndFile ? 1 : 0,
-           runtimeVfsDir.c_str(), addOk ? 1 : 0, postYamatoOk ? 1 : 0, postHfOk ? 1 : 0,
+           mpakPath.c_str(), addOk ? 1 : 0, postYamatoOk ? 1 : 0, postHfOk ? 1 : 0,
            hadHfBefore ? 1 : 0, hadMuraBefore ? 1 : 0);
 }
 

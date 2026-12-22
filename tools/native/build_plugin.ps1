@@ -29,7 +29,7 @@ Write-Host "[BUILD] Compiling dist\msacm32.dll (x64 static MinGW-w64)..." -Foreg
     -fpermissive -Wno-attributes `
     -static `
     @srcs `
-    -lwinmm -lole32 -luser32 -lgdi32 `
+    -lz -lwinmm -lole32 -luser32 -lgdi32 `
     -s -o $outDll
 
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outDll)) {
