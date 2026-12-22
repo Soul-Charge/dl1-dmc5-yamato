@@ -190,6 +190,7 @@ void WriteOrbHudAndUiSections() {
     WriteIniFloat("OrbHud", "Scale", g_cfg.orbHudScale);
     WriteIniInt("UpgradeUI", "AllowWithoutYamato", g_cfg.upgradeUiAllowWithoutYamato ? 1 : 0);
     WriteIniInt("UpgradeUI", "EscPauseMainScreenId", g_cfg.escPauseMainScreenIdOverride);
+    WriteIniInt("Progression", "RedOrbPreset", g_cfg.redOrbPreset);
     WriteIniInt("Progression", "PurpleOrbPreset", g_cfg.purpleOrbPreset);
     WriteIniInt("Progression", "BlueOrbPreset", g_cfg.blueOrbPreset);
     WriteIniInt("Progression", "BalanceRevision", g_cfg.balanceRevision);
@@ -625,6 +626,7 @@ void LoadConfig() {
     g_cfg.orbHudScale              = std::max(0.4f, std::min(2.5f, ReadIniFloat("OrbHud", "Scale", 1.0f)));
     g_cfg.upgradeUiAllowWithoutYamato  = ReadIniInt("UpgradeUI", "AllowWithoutYamato", 0) != 0;
     g_cfg.escPauseMainScreenIdOverride = ReadIniInt("UpgradeUI", "EscPauseMainScreenId", -1);
+    g_cfg.redOrbPreset                 = std::max(0, std::min(2, ReadIniInt("Progression", "RedOrbPreset", 1)));
     g_cfg.purpleOrbPreset              = std::max(0, std::min(2, ReadIniInt("Progression", "PurpleOrbPreset", 1)));
     g_cfg.blueOrbPreset                = std::max(0, std::min(2, ReadIniInt("Progression", "BlueOrbPreset", 1)));
     const int fileBalanceRev           = ReadIniInt("Progression", "BalanceRevision", 1);
@@ -661,6 +663,9 @@ void LoadConfig() {
             WriteIniFloat("DevilTrigger", "AutoHealMinReserveDt", g_cfg.dtAutoHealMinReserveDt);
             WriteIniFloat("DevilTrigger", "AutoHealDtPerSec", g_cfg.dtAutoHealDtPerSec);
             WriteIniFloat("DevilTrigger", "AutoHealHpFracPerSec", g_cfg.dtAutoHealHpFracPerSec);
+        }
+        if (!IniKeyExists("Progression", "RedOrbPreset")) {
+            WriteIniInt("Progression", "RedOrbPreset", g_cfg.redOrbPreset);
         }
         if (!IniKeyExists("Progression", "BlueOrbPreset")) {
             WriteIniInt("Progression", "BlueOrbPreset", g_cfg.blueOrbPreset);

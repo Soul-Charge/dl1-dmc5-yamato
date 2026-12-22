@@ -98,9 +98,9 @@ function Set-IniVal([string]$path, [string]$sec, [string]$key, [string]$val) {
 
 function Format-PurplePreset([string]$val) {
     switch ($val) {
-        "0" { return (Msg "0 - 稳健档 (满10格共 18 颗)" "0 - Steady (18 Purple Orbs)") }
+        "0" { return (Msg "0 - 稳健档 (满10格共 14 颗)" "0 - Steady (14 Purple Orbs)") }
         "2" { return (Msg "2 - 硬核档 (满10格共 45 颗)" "2 - Hardcore (45 Purple Orbs)") }
-        default { return (Msg "1 - 耐玩档 (满10格共 26 颗 · 默认)" "1 - Standard (26 Purple Orbs, default)") }
+        default { return (Msg "1 - 耐玩档 (满10格共 18 颗 · 默认)" "1 - Standard (18 Purple Orbs, default)") }
     }
 }
 
@@ -149,6 +149,7 @@ $iniPath = Join-Path $GameRoot "dmc5_yamato.ini"
 
 while ($true) {
     Clear-Host
+    $redPreset = Get-IniVal $iniPath "Progression" "RedOrbPreset" "1"
     $preset   = Get-IniVal $iniPath "Progression" "PurpleOrbPreset" "1"
     $bpreset  = Get-IniVal $iniPath "Progression" "BlueOrbPreset" "1"
     $theme    = Get-IniVal $iniPath "UI" "ReticleBlueTheme" "0"
@@ -173,6 +174,7 @@ while ($true) {
     Write-Host ("  [5] " + (Msg "初始紫色 DT 魔力格数" "Initial Purple DT Runes") + " : $dtInit / 10")
     Write-Host ("  [6] " + (Msg "游戏内 F9 实时调参面板" "In-Game F9 Tuning Menu") + " : " + $(if ($f9Menu -eq "1") { "ON" } else { "OFF" }))
     Write-Host ("  [7] " + (Msg "蓝魔魂石最大生命扩容档位" "Blue Orb Max-HP Expansion Preset") + " : " + (Format-BluePreset $bpreset))
+    Write-Host ("  [8] " + (Msg "红魂价格（0 稳健 / 1 主线默认 / 2 硬核原价）" "Red Orb prices (0 Steady / 1 Story default / 2 Hardcore original)") + " : $redPreset")
     Write-Host ("  [0] " + (Msg "保存并退出" "Save & Exit"))
     Write-Host ""
     Write-Host (Msg "  提示: 阎魔刀本体与幻影剑伤害请在游戏内 ESC 菜单「阎魔刀强化」用红魂升级；" "  Note: Upgrade Body/Mirage damage & skills with Red Orbs in the ESC pause menu;") -ForegroundColor Gray
@@ -180,18 +182,22 @@ while ($true) {
     Write-Host (Msg "        蓝魔魂石扩容档位仅影响尚未解锁的生命上限阶梯，绝不回退已扩容等级。" "        Blue Orb preset only affects future max-HP tiers and never shrinks unlocked levels.") -ForegroundColor Gray
     Write-Host ""
 
-    $choice = (Read-Host (Msg "请输入选项序号 [0-7]" "Select option [0-7]")).Trim()
+    $choice = (Read-Host (Msg "请输入选项序号 [0-8]" "Select option [0-8]")).Trim()
     switch ($choice) {
+        "8" {
+            $nr = (Read-Host (Msg "红魂价格 [0/1/2，回车保持当前，下次启动生效]" "Red Orb prices [0/1/2, Enter to keep, applies on restart]")).Trim()
+            if ($nr -match '^[012]$') { Set-IniVal $iniPath "Progression" "RedOrbPreset" $nr }
+        }
         "1" {
             Write-Host ""
             if ($isEn) {
-                Write-Host "  [0] Steady   ( 18 Purple Orbs total : 1 / 1 / 2 / 2 / 3 / 4 /  5)"
-                Write-Host "  [1] Standard ( 26 Purple Orbs total : 1 / 2 / 2 / 3 / 4 / 6 /  8)  [Default]"
+                Write-Host "  [0] Steady   ( 14 Purple Orbs total : 1 / 1 / 1 / 2 / 2 / 3 /  4)"
+                Write-Host "  [1] Standard ( 18 Purple Orbs total : 1 / 1 / 2 / 2 / 3 / 4 /  5)  [Default]"
                 Write-Host "  [2] Hardcore ( 45 Purple Orbs total : 2 / 3 / 4 / 5 / 7 / 10 / 14)"
                 $np = (Read-Host "Select Purple Orb preset [0/1/2, Enter to keep current]").Trim()
             } else {
-                Write-Host "  [0] 稳健档  (满10格共 18 颗 : 1 / 1 / 2 / 2 / 3 / 4 /  5)"
-                Write-Host "  [1] 耐玩档  (满10格共 26 颗 : 1 / 2 / 2 / 3 / 4 / 6 /  8)  [默认]"
+                Write-Host "  [0] 稳健档  (满10格共 14 颗 : 1 / 1 / 1 / 2 / 2 / 3 /  4)"
+                Write-Host "  [1] 耐玩档  (满10格共 18 颗 : 1 / 1 / 2 / 2 / 3 / 4 /  5)  [默认]"
                 Write-Host "  [2] 硬核档  (满10格共 45 颗 : 2 / 3 / 4 / 5 / 7 / 10 / 14)"
                 $np = (Read-Host "请输入紫魔魂石档位序号 [0/1/2，回车保持当前]").Trim()
             }

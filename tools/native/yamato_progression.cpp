@@ -17,6 +17,7 @@ SRWLOCK g_progLock     = SRWLOCK_INIT;
 SRWLOCK g_saveFileLock = SRWLOCK_INIT;
 
 struct ProgInternalState {
+    RedPurchases redPaid;
     int64_t  redOrbs                        = 0;
     int32_t  purpleOrbs                     = 0;
     int32_t  blueOrbs                       = 0;
@@ -151,17 +152,17 @@ void EnsureProgressionPathLocked() {
 int64_t ComputeTotalSpentRedLocked() {
     int64_t total = 0;
     for (int lv = 2; lv <= g_prog.yamatoDamageLevel && lv <= kMaxDamageLevel; ++lv) {
-        total += kBodyCost[lv - 1];
+        total += g_prog.redPaid.bodyCost(lv - 1);
     }
     for (int lv = 2; lv <= g_prog.mirageDamageLevel && lv <= kMaxDamageLevel; ++lv) {
-        total += kMirageCost[lv - 1];
+        total += g_prog.redPaid.mirageCost(lv - 1);
     }
     for (int i = 0; i < kMirageSkillCount; ++i) {
         if ((g_prog.unlockedSkillsMask & (1u << i)) != 0u) {
-            total += kSkillUnlockCost[i];
+            total += g_prog.redPaid.skillCost(i);
         }
     }
-    // Spatial Portal ("其他" category) — 500,000 Red Orbs, refunded exactly like any other purchase
+    // Spatial Portal ("其他" category) — 400,000 Red Orbs, refunded exactly like any other purchase
     if ((g_prog.unlockedSkillsMask & kSkillBitPortal) != 0u) {
         total += kPortalUnlockCost;
     }
@@ -188,6 +189,7 @@ int32_t ComputeTotalSpentBlueLocked() {
 
 ProgressionSnapshot BuildSnapshotLocked() {
     ProgressionSnapshot s{};
+    s.redPaid = g_prog.redPaid;
     s.redOrbs            = g_prog.redOrbs;
     s.purpleOrbs         = g_prog.purpleOrbs;
     s.blueOrbs           = g_prog.blueOrbs;
@@ -224,8 +226,8 @@ ProgressionSnapshot BuildSnapshotLocked() {
     s.totalSpentRedOrbs    = ComputeTotalSpentRedLocked();
     s.totalSpentPurpleOrbs = ComputeTotalSpentPurpleLocked();
     s.totalSpentBlueOrbs   = ComputeTotalSpentBlueLocked();
-    s.lastBodyRefundCost   = (s.yamatoDamageLevel > 1) ? kBodyCost[s.yamatoDamageLevel - 1] : 0;
-    s.lastMirageRefundCost = (s.mirageDamageLevel > 1) ? kMirageCost[s.mirageDamageLevel - 1] : 0;
+    s.lastBodyRefundCost   = (s.yamatoDamageLevel > 1) ? g_prog.redPaid.bodyCost(s.yamatoDamageLevel - 1) : 0;
+    s.lastMirageRefundCost = (s.mirageDamageLevel > 1) ? g_prog.redPaid.mirageCost(s.mirageDamageLevel - 1) : 0;
     s.lastDtRefundCost     = (s.dtMaxRunes > kMinDtRunes) ? g_prog.dtTierPaidCost[s.dtMaxRunes - kMinDtRunes - 1] : 0;
     s.lastBlueRefundCost   = (s.blueHpLevel > 0) ? g_prog.blueTierPaidCost[s.blueHpLevel - 1] : 0;
     s.hasAnyUpgrade        = (s.yamatoDamageLevel > 1) || (s.mirageDamageLevel > 1) ||
@@ -296,6 +298,7 @@ int FormatProgressionIniContent(const ProgressionSnapshot& snap, char* content, 
         content, cap,
         "; DL1 x DMC5 Yamato Independent Progression Data (Atomic Persist)\r\n"
         "[Progression]\r\n"
+        "RedPaidPresets=%lld\r\n"
         "RedOrbs=%lld\r\n"
         "PurpleOrbs=%d\r\n"
         "BlueOrbs=%d\r\n"
@@ -325,6 +328,7 @@ int FormatProgressionIniContent(const ProgressionSnapshot& snap, char* content, 
         "BlueTierPaid9=%d\r\n"
         "VolatilePityCount=%d\r\n"
         "LastExternalCmdSeq=%lld\r\n",
+        static_cast<long long>(snap.redPaid.bits),
         static_cast<long long>(snap.redOrbs),
         static_cast<int>(snap.purpleOrbs),
         static_cast<int>(snap.blueOrbs),
@@ -434,6 +438,7 @@ void ResetProgressionStateLocked(bool keepPreset) {
     g_prog.redOrbs            = 0;
     g_prog.purpleOrbs         = 0;
     g_prog.blueOrbs           = 0;
+    g_prog.redPaid = {};
     g_prog.yamatoDamageLevel  = 1;
     g_prog.mirageDamageLevel  = 1;
     g_prog.unlockedSkillsMask = 0;
@@ -517,6 +522,7 @@ bool LoadProgressionFileLocked(const char* path, bool* outNeedPersist) {
     int32_t  preset = ReadIniInt32(path, "Progression", "PurpleOrbPreset", g_prog.purpleOrbPreset);
     int64_t  extSeq = ReadIniInt64(path, "Progression", "LastExternalCmdSeq", 0);
 
+    g_prog.redPaid.bits = std::max<int64_t>(0, ReadIniInt64(path, "Progression", "RedPaidPresets", 0));
     g_prog.redOrbs            = std::max<int64_t>(0, red);
     g_prog.purpleOrbs         = std::max<int32_t>(0, purple);
     g_prog.yamatoDamageLevel  = ClampInt(bodyLv, 1, kMaxDamageLevel);
@@ -1190,7 +1196,7 @@ float GetBodyDamageForLevel(int level) {
 
 int64_t GetBodyUpgradeCostForNextLevel(int currentLevel) {
     if (currentLevel < 1 || currentLevel >= kMaxDamageLevel) return 0;
-    return kBodyCost[currentLevel];
+    return RedPricesFor(g_cfg.redOrbPreset).body[currentLevel];
 }
 
 float GetMirageDamageForLevel(int level) {
@@ -1200,12 +1206,12 @@ float GetMirageDamageForLevel(int level) {
 
 int64_t GetMirageUpgradeCostForNextLevel(int currentLevel) {
     if (currentLevel < 1 || currentLevel >= kMaxDamageLevel) return 0;
-    return kMirageCost[currentLevel];
+    return RedPricesFor(g_cfg.redOrbPreset).mirage[currentLevel];
 }
 
 int64_t GetSkillUnlockCost(int idx) {
     if (idx < 0 || idx >= kMirageSkillCount) return 0;
-    return kSkillUnlockCost[idx];
+    return RedPricesFor(g_cfg.redOrbPreset).skill[idx];
 }
 
 float GetMirageSkillDamageMul(int idx) {
@@ -1799,6 +1805,7 @@ bool TryUpgradeBodyDamage(UpgradeResult* outResult, int64_t* outDeficit) {
     }
 
     g_prog.redOrbs -= cost;
+    g_prog.redPaid.record(RedPurchases::body + g_prog.yamatoDamageLevel, g_cfg.redOrbPreset);
     g_prog.yamatoDamageLevel += 1;
     uint64_t mutGen = ++g_prog.mutationGen;
     RecordOrbDeltaLocked(-cost, 0, true, true);
@@ -1843,6 +1850,7 @@ bool TryUpgradeMirageDamage(UpgradeResult* outResult, int64_t* outDeficit) {
     }
 
     g_prog.redOrbs -= cost;
+    g_prog.redPaid.record(RedPurchases::mirage + g_prog.mirageDamageLevel, g_cfg.redOrbPreset);
     g_prog.mirageDamageLevel += 1;
     uint64_t mutGen = ++g_prog.mutationGen;
     RecordOrbDeltaLocked(-cost, 0, true, true);
@@ -1877,7 +1885,7 @@ bool TryUnlockMirageSkill(int idx, UpgradeResult* outResult, int64_t* outDeficit
         return false;
     }
 
-    int64_t cost = kSkillUnlockCost[idx];
+    int64_t cost = GetSkillUnlockCost(idx);
     if (g_prog.redOrbs < cost) {
         int64_t deficit = cost - g_prog.redOrbs;
         ReleaseSRWLockExclusive(&g_progLock);
@@ -1887,6 +1895,7 @@ bool TryUnlockMirageSkill(int idx, UpgradeResult* outResult, int64_t* outDeficit
     }
 
     g_prog.redOrbs -= cost;
+    g_prog.redPaid.record(RedPurchases::skill + idx, g_cfg.redOrbPreset);
     g_prog.unlockedSkillsMask |= bit;
     uint64_t mutGen = ++g_prog.mutationGen;
     RecordOrbDeltaLocked(-cost, 0, true, true);
@@ -1971,7 +1980,7 @@ bool TryRefundBodyDamage(UpgradeResult* outRes, int64_t* outRefunded) {
         return false;
     }
 
-    int64_t refund = kBodyCost[g_prog.yamatoDamageLevel - 1];
+    int64_t refund = g_prog.redPaid.bodyCost(g_prog.yamatoDamageLevel - 1);
     g_prog.yamatoDamageLevel -= 1;
     g_prog.redOrbs += refund;
     uint64_t mutGen = ++g_prog.mutationGen;
@@ -2008,7 +2017,7 @@ bool TryRefundMirageDamage(UpgradeResult* outRes, int64_t* outRefunded) {
         return false;
     }
 
-    int64_t refund = kMirageCost[g_prog.mirageDamageLevel - 1];
+    int64_t refund = g_prog.redPaid.mirageCost(g_prog.mirageDamageLevel - 1);
     g_prog.mirageDamageLevel -= 1;
     g_prog.redOrbs += refund;
     uint64_t mutGen = ++g_prog.mutationGen;
@@ -2045,7 +2054,7 @@ bool TryRefundMirageSkill(int skillIdx, UpgradeResult* outRes, int64_t* outRefun
         return false;
     }
 
-    int64_t refund = kSkillUnlockCost[skillIdx];
+    int64_t refund = g_prog.redPaid.skillCost(skillIdx);
     g_prog.unlockedSkillsMask &= ~bit;
     g_prog.redOrbs += refund;
     uint64_t mutGen = ++g_prog.mutationGen;
@@ -2227,6 +2236,7 @@ UpgradeResult TryResetAllUpgrades(int64_t* outRedRefunded, int32_t* outPurpleRef
     int64_t newBlue64 = static_cast<int64_t>(g_prog.blueOrbs) + static_cast<int64_t>(blueRefund);
     g_prog.blueOrbs = (newBlue64 > 2147483647LL) ? 2147483647 : static_cast<int32_t>(newBlue64);
 
+    g_prog.redPaid = {};
     g_prog.yamatoDamageLevel  = 1;
     g_prog.mirageDamageLevel  = 1;
     g_prog.unlockedSkillsMask = 0;

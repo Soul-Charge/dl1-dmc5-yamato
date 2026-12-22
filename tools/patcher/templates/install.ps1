@@ -8,7 +8,9 @@
     [int]$PurpleOrbPreset = -1,
     [ValidateRange(-1, 2)]
     [int]$BlueOrbPreset = -1,
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+    [ValidateRange(-1, 2)]
+    [int]$RedOrbPreset = -1
 )
 
 $ErrorActionPreference = "Stop"
@@ -229,15 +231,25 @@ Write-Host (Msg "  [提示] 已自动为全语言包原地增量注入：简繁�
 Write-Host (Msg "         不再需要选择单一语言，也不会再挂载含文本表的 Data3_cn.pak / Data3_en.pak / DMC5_Yamato_text_*.pak。" "         No single-language prompt any more, and no text-bearing Data3_cn.pak / Data3_en.pak / DMC5_Yamato_text_*.pak is mounted.") -ForegroundColor DarkYellow
 Write-Host ""
 
+if ($RedOrbPreset -lt 0) {
+    $RedOrbPreset = 1
+    if (-not $NonInteractive) {
+        do {
+            $answer = (Read-Host (Msg "红魂价格 [0 稳健 / 1 主线（默认） / 2 硬核原价]" "Red Orb prices [0 Steady / 1 Story (default) / 2 Hardcore (original)]")).Trim()
+        } until ($answer -match '^[012]?$')
+        if ($answer) { $RedOrbPreset = [int]$answer }
+    }
+}
+
 # 2b. Choose Purple Orb requirement preset for DT Gauge expansion (3->10 runes)
 $presetNamesCn = @{
-    0 = "稳健档 (满10格共 18 颗)"
-    1 = "耐玩档 (满10格共 26 颗 · 默认)"
+    0 = "稳健档 (满10格共 14 颗)"
+    1 = "耐玩档 (满10格共 18 颗 · 默认)"
     2 = "硬核档 (满10格共 45 颗)"
 }
 $presetNamesEn = @{
-    0 = "Steady (18 Purple Orbs total)"
-    1 = "Standard (26 Purple Orbs total, default)"
+    0 = "Steady (14 Purple Orbs total)"
+    1 = "Standard (18 Purple Orbs total, default)"
     2 = "Hardcore (45 Purple Orbs total)"
 }
 
@@ -247,8 +259,8 @@ if ($PurpleOrbPreset -lt 0) {
     } else {
         if ($isEn) {
             Write-Host "Select Purple Orb requirement preset for DT Gauge expansion (3->10 runes):" -ForegroundColor Cyan
-            Write-Host "  [0] Steady   ( 18 Purple Orbs total : 1 / 1 / 2 / 2 / 3 / 4 /  5)"
-            Write-Host "  [1] Standard ( 26 Purple Orbs total : 1 / 2 / 2 / 3 / 4 / 6 /  8)  [Default, press Enter]"
+            Write-Host "  [0] Steady   ( 14 Purple Orbs total : 1 / 1 / 1 / 2 / 2 / 3 /  4)"
+            Write-Host "  [1] Standard ( 18 Purple Orbs total : 1 / 1 / 2 / 2 / 3 / 4 /  5)  [Default, press Enter]"
             Write-Host "  [2] Hardcore ( 45 Purple Orbs total : 2 / 3 / 4 / 5 / 7 / 10 / 14)"
             Write-Host "  (Note: Can be changed later via Configure_Mod.bat; never shrinks unlocked DT runes.)" -ForegroundColor Gray
             while ($true) {
@@ -259,8 +271,8 @@ if ($PurpleOrbPreset -lt 0) {
             }
         } else {
             Write-Host "请选择魔人槽 (DT 3→10 格) 紫魔魂石扩容需求档位:" -ForegroundColor Cyan
-            Write-Host "  [0] 稳健档  (满10格共 18 颗 : 1 / 1 / 2 / 2 / 3 / 4 /  5)"
-            Write-Host "  [1] 耐玩档  (满10格共 26 颗 : 1 / 2 / 2 / 3 / 4 / 6 /  8)  [默认，直接按 Enter]"
+            Write-Host "  [0] 稳健档  (满10格共 14 颗 : 1 / 1 / 1 / 2 / 2 / 3 /  4)"
+            Write-Host "  [1] 耐玩档  (满10格共 18 颗 : 1 / 1 / 2 / 2 / 3 / 4 /  5)  [默认，直接按 Enter]"
             Write-Host "  [2] 硬核档  (满10格共 45 颗 : 2 / 3 / 4 / 5 / 7 / 10 / 14)"
             Write-Host "  (说明: 安装后也可运行 Configure_Mod.bat 修改，调整绝不回退已扩容格数。)" -ForegroundColor Gray
             while ($true) {
@@ -476,6 +488,7 @@ Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
 Write-Host (Msg "  [OK] 已部署原生插件 -> msacm32.dll (与 avifil32.dll / winmm.dll / msvfw32.dll 零冲突链式共存)" "  [OK] Installed native plugin -> msacm32.dll (coexists with avifil32/winmm/msvfw32)") -ForegroundColor Green
 
 $iniPath = Join-Path $GameRoot "dmc5_yamato.ini"
+Set-IniVal -Path $iniPath -Section "Progression" -Key "RedOrbPreset" -Value "$RedOrbPreset"
 Set-IniVal -Path $iniPath -Section "Progression" -Key "PurpleOrbPreset" -Value "$PurpleOrbPreset"
 $presetDesc = if ($isEn) { $presetNamesEn[$PurpleOrbPreset] } else { $presetNamesCn[$PurpleOrbPreset] }
 Write-Host (Msg "  [OK] 已写入紫魔魂石扩容档位 -> dmc5_yamato.ini [Progression] PurpleOrbPreset=$PurpleOrbPreset ($presetDesc)" "  [OK] Saved Purple Orb preset -> dmc5_yamato.ini [Progression] PurpleOrbPreset=$PurpleOrbPreset ($presetDesc)") -ForegroundColor Green
@@ -844,6 +857,7 @@ if ($textErrList.Count -gt 0) {
 $manifestObj = [ordered]@{
     version            = $ModVersion
     mode               = $mountMode
+    red_orb_preset     = $RedOrbPreset
     purple_orb_preset  = $PurpleOrbPreset
     blue_orb_preset    = $BlueOrbPreset
     installed_at       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")

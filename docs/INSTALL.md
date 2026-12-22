@@ -16,7 +16,8 @@
 3. 确保游戏已完全退出，双击 `Install_Mod.bat`：
    - 自动识别 Steam 游戏目录，按回车确认；
    - 选择游戏内词条语言（`1` 简体中文 / `2` English）；
-   - 选择紫魔魂石 DT 扩容需求档位（`0` 稳健 18 颗 / `1` 耐玩 26 颗默认 / `2` 硬核 45 颗，写入 `dmc5_yamato.ini [Progression] PurpleOrbPreset`）；
+   - 选择红魂价格（0 稳健 / 1 主线默认 / 2 硬核原价，安装参数 -RedOrbPreset）；
+   - 选择紫魔魂石 DT 扩容需求档位（`0` 稳健 14 颗 / `1` 耐玩 18 颗默认 / `2` 硬核 45 颗，写入 `dmc5_yamato.ini [Progression] PurpleOrbPreset`）；
    - 选择蓝魔魂石最大生命扩容需求档位（`0` 稳健 120 颗 / `1` 耐玩 200 颗默认 / `2` 硬核 320 颗，写入 `dmc5_yamato.ini [Progression] BlueOrbPreset`）；
    - 等待数秒完成 8 个容器包的增量注入、音频、VFX/幻影剑 GPU 资产包部署及 DLMM 动态合并。
 
@@ -36,7 +37,8 @@
 ## 5. 参数调整（`Configure_Mod.bat` / `dmc5_yamato.ini`）
 
 双击 `Configure_Mod.bat` 或编辑游戏根目录 `dmc5_yamato.ini` 可随时调整（旧版 INI 首次启动会自动平滑迁移未修改的旧默认倍率至 `BalanceRevision=3`，同时保留玩家手动改项）：
-- `[Progression] PurpleOrbPreset`：紫魔魂石 DT 扩容档位（`0` 稳健 18 / `1` 耐玩 26 默认 / `2` 硬核 45，游戏内只读，永不回退已扩容格数）
+- `[Progression] RedOrbPreset` 控制红魂价格。配置工具第 8 项，重启游戏生效。主线档四招共 28,000 红魂，稳健档对主线档刀 4～10 级、剑 3～10 级与后三招再优惠 20%，硬核档保留原价。传送门价格不变。新购买按购买档位退款，旧档未记录的项目按主线档计算。
+- `[Progression] PurpleOrbPreset`：紫魔魂石 DT 扩容档位（`0` 稳健 14 / `1` 耐玩 18 默认 / `2` 硬核 45，游戏内只读，永不回退已扩容格数）
 - `[Progression] BlueOrbPreset`：蓝魔魂石最大生命扩容档位（`0` 稳健 120 / `1` 耐玩 200 默认 / `2` 硬核 320，仅影响尚未解锁的生命上限阶梯，永不回退已扩容等级）
 - `[UI] ReticleBlueTheme`：`0` = DMC5 原版冰青锁定环（默认），`1` = 维吉尔深蓝锁定环
 - `[YamatoMoves] ComboA1DamageMul / RapidSlashDamageMul / RapidSlashDashDist / RapidSlashCooldownSec`：居合拔刀一闪与疾走居合倍率（默认 `0.85` / `1.50`）、疾走冲刺目标距离（默认 `15.0m`，全地形贴附）与疾走冷却（默认 `1.80s`）
