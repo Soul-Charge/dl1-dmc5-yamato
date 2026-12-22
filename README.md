@@ -1,5 +1,7 @@
 # DL1 × DMC5 阎魔刀（Yamato）与幻影剑模组 (`dl1-dmc5-yamato`)
 
+**正式发布视频** · [YouTube](https://youtu.be/Q4R2bqV3jTg) · [哔哩哔哩](https://www.bilibili.com/video/BV1hiUCz7EsK/)
+
 为《消逝的光芒 1》(Dying Light 1, Steam 1.55 x64) 打造的《鬼泣 5》(Devil May Cry 5) 维吉尔专属武器与战斗系统模组。与工作区既有 `dl1-mgrr-hf-blades`（`avifil32.dll` 高频刀/村雨）、`dl1-hp-damage-numbers`（`winmm.dll`）、`dl1-safezone-weapons`（`msvfw32.dll`）及全部 DLMM `.pak` 模组实现 **100% 零冲突无损共存**。
 
 ## 当前版本 `v0.7.0`
