@@ -1726,7 +1726,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             ui.DrawTextShadowW(cx + 8.0f * sc, cy + 25.0f * sc, 18.0f * sc, valStr.c_str(),
                                done || next ? UiColor::FromHex(0xF0F7FF, a) : UiColor::FromHex(0x6C8098, a), true, true);
 
-            std::wstring cstStr = (idx == 0) ? L"初始" : (done ? L"已完成" : FormatCommaInt64(isBody ? kBodyCost[idx] : kMirageCost[idx]));
+            std::wstring cstStr = (idx == 0) ? L"初始" : (done ? L"已完成" : FormatCommaInt64(isBody ? GetBodyUpgradeCostForNextLevel(idx) : GetMirageUpgradeCostForNextLevel(idx)));
             ui.DrawTextRightShadowW(cx + cellW - 7.0f * sc, cy + 48.0f * sc, 12.5f * sc, cstStr.c_str(),
                                     done ? UiColor::FromHex(0x62D8A2, a) : next ? UiColor::FromHex(0xFF98A4, a) : UiColor::FromHex(0x667892, a),
                                     false, true);
@@ -1734,7 +1734,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
     } else if (g_selectedCategory == 2) {
         // Category 2: 4 Mirage Blade 1-DT Skill Cards
         int64_t skillTotalCost = 0;
-        for (int i = 0; i < kMirageSkillCount; ++i) skillTotalCost += kSkillUnlockCost[i];
+        for (int i = 0; i < kMirageSkillCount; ++i) skillTotalCost += GetSkillUnlockCost(i);
         wchar_t skillHdr[160];
         std::swprintf(skillHdr, 160, L"幻影剑技（共 %ls 红魂）",
                       FormatCommaInt64(skillTotalCost).c_str());
@@ -1747,7 +1747,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
             bool sel      = (g_selectedSkill == i);
             bool hov      = rc.Contains(mx, my);
             bool unlocked = ((prog.unlockedSkillsMask & (1u << i)) != 0);
-            int64_t cost  = kSkillUnlockCost[i];
+            int64_t cost  = GetSkillUnlockCost(i);
             bool afford   = (prog.redOrbs >= cost);
 
             if (sel) {
@@ -2291,7 +2291,7 @@ void RenderFullUpgradeScreen(Ui2DRenderer& ui,
         } else if (g_selectedCategory == 2) {
             int sIdx = std::max(0, std::min(kMirageSkillCount - 1, g_selectedSkill));
             canUndo = ((prog.unlockedSkillsMask & (1u << sIdx)) != 0);
-            if (canUndo) setRefund(kSkillUnlockCost[sIdx], L"红魂");
+            if (canUndo) setRefund(prog.redPaid.skillCost(sIdx), L"红魂");
             else         setLocked(L"未解锁");
         } else if (g_selectedCategory == 3) {
             canUndo = (prog.dtMaxRunes > kMinDtRunes && prog.lastDtRefundCost > 0);

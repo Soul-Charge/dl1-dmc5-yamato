@@ -122,7 +122,8 @@ struct YamatoConfig {
     // DEPRECATED legacy resonance field (silent compat only; never overrides combat damage)
     float yamatoResonanceDmg       = 0.0f;
 
-    // [Progression] synced preset preference (Purple: 0=18, 1=26 default, 2=45; Blue: 0=25, 1=42 default, 2=76) & balance schema revision
+    // [Progression] synced preset preference (Purple: 14/18/45; Blue: 120/200/320) & balance schema revision
+    int   redOrbPreset             = 1;
     int   purpleOrbPreset          = 1;
     int   blueOrbPreset            = 1;  // 0=25, 1=42 (default), 2=76
     int   balanceRevision          = 3;

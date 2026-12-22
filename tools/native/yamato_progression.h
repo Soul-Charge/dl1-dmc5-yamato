@@ -69,26 +69,59 @@ inline constexpr float kBodyDmg[kMaxDamageLevel] = {
     30.0f, 48.0f, 75.0f, 115.0f, 175.0f, 270.0f,
     420.0f, 660.0f, 1050.0f, 1700.0f, 4000.0f, 10000.0f
 };
-// kBodyCost[lv - 1] = Red Orbs required to upgrade from (lv - 1) -> lv (kBodyCost[0] = 0 for initial Lv.1)
-inline constexpr int64_t kBodyCost[kMaxDamageLevel] = {
-    0, 2500, 5500, 10000, 18000, 28000,
-    42000, 54000, 80000, 120000, 540000, 1300000
-};
 
 // Mirage Blade Base Damage (M): 12 tiers (Lv.1..12)
 inline constexpr float kMirageDmg[kMaxDamageLevel] = {
     3.0f, 5.0f, 8.0f, 12.0f, 18.0f, 28.0f,
     43.0f, 66.0f, 105.0f, 165.0f, 360.0f, 800.0f
 };
-// kMirageCost[lv - 1] = Red Orbs required to upgrade from (lv - 1) -> lv (kMirageCost[0] = 0 for initial Lv.1)
-inline constexpr int64_t kMirageCost[kMaxDamageLevel] = {
-    0, 1800, 4200, 7500, 13500, 21000,
-    30000, 42000, 60000, 80000, 420000, 1000000
+// Prices indexed by destination level minus one, or by zero-based skill index.
+struct RedPrices {
+    int64_t body[kMaxDamageLevel];
+    int64_t mirage[kMaxDamageLevel];
+    int64_t skill[kMirageSkillCount];
 };
 
-// Mirage Blade 1-DT Skill Unlock Costs
-inline constexpr int64_t kSkillUnlockCost[kMirageSkillCount] = {
-    2500, 7500, 18000, 32000
+inline constexpr RedPrices kStandardRed = {
+    {0, 2500, 5500, 5500, 8500, 14000, 21000, 32000, 50000, 90000, 540000, 1300000},
+    {0, 1800, 3000, 4000, 6500, 10000, 15000, 23000, 36000, 60000, 420000, 1000000},
+    {2500, 2500, 8000, 15000}
+};
+inline constexpr RedPrices kHardcoreRed = {
+    {0, 2500, 5500, 10000, 18000, 28000, 42000, 54000, 80000, 120000, 540000, 1300000},
+    {0, 1800, 4200, 7500, 13500, 21000, 30000, 42000, 60000, 80000, 420000, 1000000},
+    {2500, 7500, 18000, 32000}
+};
+constexpr RedPrices SteadyPrices() {
+    auto prices = kStandardRed;
+    for (int i = 3; i < 10; ++i) prices.body[i] = prices.body[i] * 4 / 5;
+    for (int i = 2; i < 10; ++i) prices.mirage[i] = prices.mirage[i] * 4 / 5;
+    for (int i = 1; i < kMirageSkillCount; ++i) prices.skill[i] = prices.skill[i] * 4 / 5;
+    return prices;
+}
+inline constexpr RedPrices kSteadyRed = SteadyPrices();
+constexpr const RedPrices& RedPricesFor(int preset) {
+    return preset == 0 ? kSteadyRed : preset == 2 ? kHardcoreRed : kStandardRed;
+}
+
+// Two bits per purchase. Zero means Standard, including saves without this field.
+// A refunded slot is ignored until the next purchase overwrites it.
+struct RedPurchases {
+    int64_t bits = 0;
+    static constexpr int body = 0, mirage = kMaxDamageLevel, skill = 2 * kMaxDamageLevel;
+    static_assert(2 * (skill + kMirageSkillCount) < 63);
+    void record(int slot, int preset) {
+        const int shift = 2 * slot;
+        const int64_t code = preset == 0 ? 1 : preset == 2 ? 2 : 0;
+        bits = (bits & ~(3LL << shift)) | (code << shift);
+    }
+    const RedPrices& paid(int slot) const {
+        const int code = (bits >> (2 * slot)) & 3;
+        return RedPricesFor(code == 1 ? 0 : code == 2 ? 2 : 1);
+    }
+    int64_t bodyCost(int i) const { return paid(body + i).body[i]; }
+    int64_t mirageCost(int i) const { return paid(mirage + i).mirage[i]; }
+    int64_t skillCost(int i) const { return paid(skill + i).skill[i]; }
 };
 
 // Spatial Portal (空间传送门) unlock price (one-off, "其他" category)
@@ -103,11 +136,11 @@ inline constexpr float kMirageSkillDmgMul[kMirageSkillCount] = {
 // Purple Orb DT Gauge Expansion Costs: three installer presets
 // Column index tier = (currentDtMaxRunes - 3), 0..6 for 3->4 through 9->10
 inline constexpr int32_t kDtExpandCost[kDtPresetCount][kDtExpandTiers] = {
+    { 1, 1, 1, 2, 2,  3,  4 },
     { 1, 1, 2, 2, 3,  4,  5 },
-    { 1, 2, 2, 3, 4,  6,  8 },
     { 2, 3, 4, 5, 7, 10, 14 }
 };
-inline constexpr int32_t kDtPresetTotalCost[kDtPresetCount] = { 18, 26, 45 };
+inline constexpr int32_t kDtPresetTotalCost[kDtPresetCount] = { 14, 18, 45 };
 
 // Blue Orb max-HP expansion: index is the tier being purchased (0 -> 1 .. 9 -> 10).
 inline constexpr int32_t kBlueExpandCost[kBluePresetCount][kMaxBlueHpLevel] = {
@@ -156,6 +189,7 @@ enum class UpgradeResult : int32_t {
 };
 
 struct ProgressionSnapshot {
+    RedPurchases redPaid;
     int64_t  redOrbs              = 0;
     int32_t  purpleOrbs           = 0;
     int32_t  blueOrbs             = 0;
@@ -188,8 +222,8 @@ struct ProgressionSnapshot {
     int64_t  totalSpentRedOrbs    = 0;     // Sum of all currently invested Red Orbs (body + mirage + skills)
     int32_t  totalSpentPurpleOrbs = 0;     // Sum of dtTierPaidCost[0..dtMaxRunes-4]
     int32_t  totalSpentBlueOrbs   = 0;     // Sum of blueTierPaidCost[0..blueHpLevel-1]
-    int64_t  lastBodyRefundCost   = 0;     // 0 if Lv.1, else kBodyCost[yamatoDamageLevel - 1]
-    int64_t  lastMirageRefundCost = 0;     // 0 if Lv.1, else kMirageCost[mirageDamageLevel - 1]
+    int64_t  lastBodyRefundCost   = 0;     // 0 if Lv.1, else price paid
+    int64_t  lastMirageRefundCost = 0;     // 0 if Lv.1, else price paid
     int32_t  lastDtRefundCost     = 0;     // 0 if 3 runes, else dtTierPaidCost[dtMaxRunes - 4]
     int32_t  lastBlueRefundCost   = 0;     // 0 at level 0, else exact last paid Blue Orb cost
     bool     hasAnyUpgrade        = false; // Includes blueHpLevel > 0
