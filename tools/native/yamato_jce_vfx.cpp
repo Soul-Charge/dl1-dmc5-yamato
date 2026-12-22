@@ -677,6 +677,38 @@ float3 JceMidnight(float3 scene, float2 uv, float radius) {
     return shade * lerp(1.10f,0.74f,smoothstep(0.28f,0.96f,radius));
 }
 
+// Sample the upper hemisphere in world space. Use the displaced scene UV
+// so that a cut carries its own sky and its own building silhouette.
+float3 JceSky(float3 scene, float2 uv, float strength, bool opening) {
+    if (uFxParams.w < 0.5f || strength <= 0.001f) return scene;
+    uv = clamp(uv,0.001f,0.999f);
+    float depth = g_sceneDepthTex.Load(int3(uv / uScreenParams.xy,0)).r;
+    if (depth < 0.99985f) return scene;
+    float4 h = mul(uInvViewProj,float4(uv*float2(2,-2)+float2(-1,1),0.995f,1));
+    float3 ray = normalize(h.xyz-h.w*uCamPosOriginU.xyz) * (h.w < 0 ? -1 : 1);
+    float mask = smoothstep(0.018f,0.24f,ray.y) * smoothstep(0.99985f,0.99999f,depth);
+    if (mask <= 0) return scene;
+    float t = uPhaseParams.w;
+    // Continuous projection at the zenith, no longitude seam or atlas wrap.
+    float2 p = ray.xz / (1+ray.y);
+    float2 cloud = SampleFracTop(float2(p.x*0.86f+t*0.008f,0.5f+0.42f*p.y+0.06f*p.x));
+    if (opening) {
+        float az = atan2(ray.z,ray.x+1e-7f)*0.159154943f;
+        float2 silk = SampleFracTop(float2(12*az+0.12f*t,0.10f+0.51f*ray.y+0.28f*cloud.r));
+        float front = 0.08f + 0.86f*saturate((uPhaseParams.z-0.06f)/0.48f);
+        float wave = exp2(-14*(ray.y-front)*(ray.y-front));
+        float rays = smoothstep(0.15f,0.85f,silk.g+0.22f*cloud.g);
+        float3 glow = lerp(float3(0.48f,0.34f,0.94f),float3(0.36f,0.92f,1),silk.r);
+        return scene + MaybeLinP(glow)*mask*strength*(0.10f+0.48f*rays)*wave*(1-smoothstep(0.83f,1,ray.y));
+    }
+    float2 detail = SampleFracTop(float2(2.2f*p.y-0.013f*t,0.42f+0.32f*p.x+0.20f*cloud.g));
+    float band = ray.y-0.32f+0.17f*ray.x-0.13f*cloud.r;
+    float mist = exp2(-28*band*band)*(0.22f+0.78f*detail.g);
+    float3 sky = lerp(float3(0.055f,0.085f,0.23f),float3(0.16f,0.31f,0.58f),cloud.r);
+    sky += float3(0.06f,0.29f,0.36f)*mist;
+    return lerp(scene,MaybeLinP(sky),mask*strength);
+}
+
 float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float phase  = uPhaseParams.x;
     float phaseT = uPhaseParams.y;
@@ -697,6 +729,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float  rDist  = length(float2(fromC.x * aspect, fromC.y));
     float2 rDir   = (rDist > 1e-4f) ? normalize(fromC) : float2(1.0f, 0.0f);
 
+    float2 skyUv = uv;
     float3 col = SampleScene(uv);
     // A read-only DSV cannot occlude a fullscreen post pass. Restore the
     // original near geometry before the charge/burst optics touch it.
@@ -725,7 +758,8 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             float magnitude=length(delta*float2(aspect,1));
             float limit=sky ? 0.040f : 0.065f;
             delta*=min(1.0f,limit/max(magnitude,1e-6f))*w;
-            col=SampleScene(uv+delta);
+            skyUv=uv+delta;
+            col=SampleScene(skyUv);
         }
     }
 
@@ -756,6 +790,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             float ringGlow = exp(-pow((rBurst - 0.45f * saturate(pEl / 0.45f) - 0.12f) * 4.5f, 2.0f)) * burstEnv;
             col += MaybeLinP(float3(0.42f, 0.90f, 1.00f)) * (coreGlow * 0.27f);
             col += MaybeLinP(float3(0.76f, 0.32f, 0.88f)) * (ringGlow * 0.18f);
+            col = JceSky(col,uv,burstEnv,true);
         }
 
         // Cool blue pressure vignette as domain stabilizes (F048-F095)
@@ -784,6 +819,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         // Smooth transition into deep midnight indigo void (F122 -> F144)
         float darkAmt = smoothstep(0.18f, 0.90f, phaseT);
         col = lerp(col, JceMidnight(col,uv,rDist), darkAmt);
+        col = JceSky(col,uv,0.32f*darkAmt,false);
 
         // Single sharp horizontal + radial ice-white center draw-flash (exact F112!)
         float2 dB = uv - burstCenter;
@@ -795,9 +831,11 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         // Phase 3: Deep midnight void backdrop (true-3D spatial slashes render right on top!)
         float protect = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
         col = lerp(JceMidnight(col,uv,rDist), JceHold(col,protect), smoothstep(0.83f,1.0f,phaseT));
+        col = JceSky(col,skyUv,lerp(0.32f,0.78f,smoothstep(0.83f,1.0f,phaseT)),false);
     } else if (phase < 4.5f) {
         float protect = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
         col = JceHold(col,protect);
+        col = JceSky(col,skyUv,0.78f,false);
     } else if (phase < 5.5f) {
         // Phase 5: 0..0.060s 3D world fracture critical tremble + triple-ghost (F310!) -> 0.060s+ instant release to natural world!
         if (pEl < 0.060f) {
@@ -827,6 +865,7 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             float3 c1 = SampleScene(refrUv + float2(24.0f, 0.0f) * uScreenParams.xy * refrW);
             float3 c2 = SampleScene(refrUv - float2(24.0f, 0.0f) * uScreenParams.xy * refrW);
             col = (c0 * 0.58f + c1 * 0.23f + c2 * 0.23f) * MaybeLinP(float3(0.86f, 0.93f, 1.05f));
+            col = JceSky(col,refrUv,0.78f,false);
         } else {
             // Instant shatter release shockwave fading rapidly to crisp natural DL1 world!
             float shockT = saturate((pEl - 0.060f) / 0.22f);
