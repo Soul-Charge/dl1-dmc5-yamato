@@ -31,12 +31,7 @@ struct RibbonVertex3D {
 };
 
 struct alignas(16) JceDomainCB {
-    float viewProj[16];
-    float originAndRadius[4]; // xyz = world origin, w = target radius
-    float camPosTime[4];      // xyz = camPos, w = timeSec
-    float params0[4];         // x = heightOrAmp, y = alpha, z = mode (0=wall,1=auroraDisc,2=iceWave,3=groundFog,4=groundVeins), w = rtvIsSrgb
-    float params1[4];         // x = phaseT, y = phaseElSec, z = innerRadius, w = flipFrame
-    float tintColor[4];       // rgb = tint, w = glowMul
+    float invVP[16], originRadius[4], cameraTime[4], flags[4];
 };
 
 struct alignas(16) JceRibbonCB {
@@ -70,223 +65,92 @@ struct alignas(16) JcePostCB {
 };
 
 // =========================================================================
-// Shader 1: Phase 1 3D Ice-Blue Domain & Radial Aurora Wave (50-ring polar mesh -> 5 modes)
-//   mode 0: Compact boiling Boss pl0300 blue flame ring barrier (H ~ 2.8m..4.6m, F048-F095)
-//   mode 1: Expanding low-elevation 3D radial aurora fluid burst cone/disc (F011-F028, ZERO vertical stripes!)
-//   mode 2: Ground-skimming volumetric ice-wave splash ring (F004-F008, ZERO jagged zigzag!)
-//   mode 3: Ground cool-blue shadow disc + inward-spiraling magic fog (blendAlpha, F048-F095)
-//   mode 4: Subtle restrained ground caustics ice veins + crisp outer boundary line (blendAdd)
-// =========================================================================
+// Project the ring onto visible ground. A radial distance has no angular UV seam.
 const char* const kShaderJceDomainSrc = R"(
 cbuffer JceDomainCB : register(b0) {
-    row_major float4x4 uViewProj;
-    float4 uOriginRadius; // xyz = origin, w = outer radius
-    float4 uCamPosTime;   // xyz = camPos, w = timeSec
-    float4 uParams0;      // x = heightOrAmp, y = alpha, z = mode (0..4), w = rtvIsSrgb
-    float4 uParams1;      // x = phaseT, y = phaseElSec, z = innerRadius, w = flipFrame
-    float4 uTintColor;    // rgb = tint, w = glowMul
+    row_major float4x4 invVP;
+    float4 originRadius;
+    float4 cameraTime;
+    float4 flags; // scene depth, burst, phase progress, sRGB
 };
-Texture2D g_fractalTex  : register(t0); // pl0300_fractal: noise lives strictly in v in [0.02, 0.46]!
-Texture2D g_causticsTex : register(t1); // water_caustics: 8x4 flipbook in .a channel!
-Texture2D g_magicFogTex : register(t2); // tex_03_magic_001_0001 / smoke_0002: 8x8 flipbook in .a channel!
-SamplerState g_sampWrap : register(s0);
+Texture2D<float> depthMap : register(t0);
+struct GroundPixel { float4 pos : SV_POSITION; float2 ndc : TEXCOORD0; };
 
-struct VS_IN {
-    float3 pos : POSITION;
-    float3 nrm : NORMAL;
-    float2 uv  : TEXCOORD0;
-};
-struct PS_IN {
-    float4 pos      : SV_POSITION;
-    float3 worldPos : TEXCOORD0;
-    float3 worldNrm : TEXCOORD1;
-    float2 uv       : TEXCOORD2;
-    float  paramV   : TEXCOORD3;
-};
-
-float3 MaybeLin(float3 c) {
-    return (uParams0.w > 0.5f) ? pow(max(c, 0.0f), 2.2f) : c;
-}
-
-float SampleCausticsFlipbook(float2 tileUv, float frameIdx) {
-    float f = floor(fmod(max(0.0f, frameIdx), 32.0f));
-    float col = fmod(f, 8.0f);
-    float row = floor(f / 8.0f);
-    float2 uv = (float2(col, row) + frac(tileUv)) * float2(0.125f, 0.25f);
-    return g_causticsTex.Sample(g_sampWrap, uv).a;
-}
-
-float SampleMagicFog8x8(float2 tileUv, float frameIdx) {
-    float f = floor(fmod(max(0.0f, frameIdx), 64.0f));
-    float col = fmod(f, 8.0f);
-    float row = floor(f / 8.0f);
-    float2 uv = (float2(col, row) + frac(tileUv)) * 0.125f;
-    return g_magicFogTex.Sample(g_sampWrap, uv).a;
-}
-
-float2 SampleFractalTopHalf(float2 uv) {
-    float2 fuv = float2(frac(uv.x), 0.02f + frac(uv.y) * 0.44f);
-    return g_fractalTex.Sample(g_sampWrap, fuv).rg;
-}
-
-PS_IN VS_JceDomain(VS_IN i) {
-    PS_IN o;
-    float mode = uParams0.z;
-    float t    = uCamPosTime.w;
-    float ang  = i.uv.x * 6.2831853f;
-    float v    = saturate(i.uv.y);
-    float ca   = cos(ang);
-    float sa   = sin(ang);
-
-    float3 wp;
-    float3 wn;
-    if (mode < 0.5f) {
-        // Mode 0: Low, intense boiling cylindrical flame ring (height ~2.8m..4.6m, exact F048-F095!)
-        float R = uOriginRadius.w;
-        float H = uParams0.x;
-        float sway = (sin(ang * 5.0f + t * 3.2f) * 0.22f + cos(ang * 11.0f - t * 4.5f) * 0.12f) * v;
-        wp = uOriginRadius.xyz + float3(ca * (R + sway), v * H, sa * (R + sway));
-        wn = normalize(float3(-ca, 0.15f, -sa));
-    } else if (mode < 1.5f) {
-        // Mode 1: Radial 3D Aurora Blast Cone / Wing Disc (radiates outward from player center, NO vertical wall!)
-        float rIn  = uParams1.z;
-        float rOut = uOriginRadius.w;
-        float rad  = lerp(rIn, rOut, pow(v, 0.92f));
-        float lift = uParams0.x * pow(v, 1.15f) + sin(ang * 6.0f + t * 5.0f) * 0.18f * v;
-        wp = uOriginRadius.xyz + float3(ca * rad, lift, sa * rad);
-        wn = normalize(float3(-ca * 0.28f, 1.0f, -sa * 0.28f));
-    } else if (mode < 2.5f) {
-        // Mode 2: Smooth ground-skimming rolling ice-wave splash ring (F004-F008, smooth organic crest!)
-        float rIn  = uParams1.z;
-        float rOut = uOriginRadius.w;
-        float rad  = lerp(rIn, rOut, v);
-        float arch = sin(saturate(v) * 3.1415926f);
-        float roll = 0.62f + 0.24f * sin(ang * 5.0f + t * 3.4f) + 0.14f * cos(ang * 9.0f - t * 4.8f);
-        float yH   = arch * roll * uParams0.x;
-        wp = uOriginRadius.xyz + float3(ca * rad, yH, sa * rad);
-        wn = normalize(float3(ca * 0.30f, 1.0f, sa * 0.30f));
-    } else {
-        // Mode 3 & 4: Ground domain fog vortex / subtle veins disc
-        float rad = lerp(0.25f, uOriginRadius.w, v);
-        wp = uOriginRadius.xyz + float3(ca * rad, (mode < 3.5f) ? 0.05f : 0.08f, sa * rad);
-        wn = float3(0.0f, 1.0f, 0.0f);
-    }
-
-    o.worldPos = wp;
-    o.worldNrm = wn;
-    o.uv       = i.uv;
-    o.paramV   = v;
-    o.pos      = mul(uViewProj, float4(wp, 1.0f));
+GroundPixel VS_JceDomain(uint id : SV_VertexID) {
+    GroundPixel o;
+    o.ndc = float2(id == 1 ? 3 : -1, id == 2 ? -3 : 1);
+    o.pos = float4(o.ndc, 0, 1);
     return o;
 }
 
-float4 PS_JceDomain(PS_IN i) : SV_TARGET {
-    float mode = uParams0.z;
-    float t    = uCamPosTime.w;
-    float v    = i.paramV;
-    float u    = i.uv.x;
-    float3 V   = normalize(uCamPosTime.xyz - i.worldPos);
-    float3 N   = normalize(i.worldNrm);
-    float fres = pow(saturate(1.0f - abs(dot(N, V))), 1.5f);
+float band(float d, float width) {
+    float q = d / width;
+    return exp2(-q*q);
+}
 
-    if (mode < 0.5f) {
-        // Mode 0: Low boiling blue flame belt hugging the circular boundary (F048/F060/F075/F095!)
-        float2 fA = SampleFractalTopHalf(float2(u * 7.0f + t * 0.06f, v * 1.15f - t * 0.95f));
-        float2 fB = SampleFractalTopHalf(float2(u * 13.0f - t * 0.09f, v * 1.95f - t * 1.55f));
-        float caus = SampleCausticsFlipbook(float2(u * 11.0f, v * 1.4f - t * 0.72f), uParams1.w);
-        float turb = saturate(fA.r * 0.48f + fB.g * 0.42f + caus * 0.38f);
-
-        // Sharp licking fire contour: concentrated bright electric-cyan fire belt in lower 0..0.42, wispy fade above!
-        float flameRoof = 0.24f + 0.72f * turb;
-        float topCut    = 1.0f - smoothstep(flameRoof - 0.16f, flameRoof + 0.06f, v);
-        float baseBelt  = exp(-v * 7.5f);
-        float groundRim = exp(-v * 24.0f);
-        float wisps     = smoothstep(0.02f, 0.18f, v) * topCut * pow(turb, 1.25f) * (1.0f - v * 0.65f);
-
-        float3 deepIndigo = MaybeLin(float3(0.04f, 0.18f, 0.82f));
-        float3 elecCyan   = MaybeLin(float3(0.14f, 0.78f, 1.00f));
-        float3 hotIce     = MaybeLin(float3(0.88f, 0.98f, 1.00f));
-
-        float3 col = lerp(deepIndigo, elecCyan, saturate(turb * 1.10f + baseBelt * 0.65f));
-        col = lerp(col, hotIce, saturate(baseBelt * 0.85f + groundRim * 0.65f + pow(max(caus, 0.0f), 1.8f) * 0.35f));
-        col *= MaybeLin(uTintColor.rgb) * uTintColor.w;
-
-        float breaks = smoothstep(0.14f, 0.65f, turb);
-        float a = saturate((baseBelt * 0.32f + wisps * 0.68f) * (0.26f + 0.74f*breaks) * uParams0.y);
-        return float4(col * a, a);
-    } else if (mode < 1.5f) {
-        // Mode 1: True Radial Aurora Fluid Stream Wave (F011-F028! High-freq angular fractal stretched radially!)
-        float2 f1 = SampleFractalTopHalf(float2(u * 12.0f + t * 0.12f, v * 0.55f - t * 2.60f));
-        float2 f2 = SampleFractalTopHalf(float2(u * 21.0f - t * 0.18f + 0.37f, v * 0.95f - t * 3.85f));
-        float2 f3 = SampleFractalTopHalf(float2(u * 5.0f + 0.19f, v * 0.35f - t * 1.75f));
-
-        // Natural organic radial ray filaments (NO uniform vertical sine pillars!)
-        float radialSilk = saturate(pow(saturate(f1.r * 0.58f + f2.g * 0.52f + f3.r * 0.35f), 1.35f) * 1.55f);
-        float brightCore = pow(saturate(f1.g * f2.r * 2.4f), 1.4f);
-
-        // Exact F011-F026 palette: blinding ice-white core -> luminous cyan-aqua stream -> dreamy magenta-violet wing fringe!
-        float3 iceWhite   = MaybeLin(float3(0.92f, 0.99f, 1.00f));
-        float3 aquaCyan   = MaybeLin(float3(0.18f, 0.88f, 1.00f));
-        float3 auroraPink = MaybeLin(float3(0.84f, 0.28f, 0.86f));
-        float3 royalBlue  = MaybeLin(float3(0.16f, 0.42f, 1.00f));
-
-        float outerFringe = smoothstep(0.45f, 0.92f, v);
-        float3 midCol = lerp(aquaCyan, lerp(royalBlue, auroraPink, saturate(f2.g * 1.15f + 0.20f)), outerFringe);
-        float3 col = lerp(midCol, iceWhite, saturate((1.0f - smoothstep(0.0f, 0.42f, v)) * 0.85f + brightCore * 0.70f));
-        col *= uTintColor.w;
-
-        float radialEnv = smoothstep(0.0f, 0.08f, v) * (1.0f - smoothstep(0.72f, 1.0f, v));
-        float a = saturate((0.22f + 0.85f * radialSilk + 0.30f * brightCore) * radialEnv * uParams0.y);
-        return float4(col * a, a);
-    } else if (mode < 2.5f) {
-        // Mode 2: Ground-skimming rolling ice-mist wave ring (F004-F008! Volumetric mist wave, NO zigzag line!)
-        float2 fA = SampleFractalTopHalf(float2(u * 8.0f + t * 0.10f, v * 1.35f - t * 1.25f));
-        float2 fB = SampleFractalTopHalf(float2(u * 15.0f - t * 0.14f, v * 2.10f - t * 1.85f));
-        float fog = SampleMagicFog8x8(float2(u * 9.0f, v * 1.4f - t * 0.45f), uParams1.w);
-        float foam = saturate(fA.r * 0.50f + fB.g * 0.45f + fog * 0.55f);
-
-        float crestEnv = smoothstep(0.02f, 0.35f, v) * (1.0f - smoothstep(0.68f, 1.0f, v));
-        float3 deepIce  = MaybeLin(float3(0.08f, 0.38f, 0.92f));
-        float3 cyanMist = MaybeLin(float3(0.32f, 0.88f, 1.00f));
-        float3 iceCrest = MaybeLin(float3(0.88f, 0.98f, 1.00f));
-
-        float3 col = lerp(deepIce, cyanMist, saturate(foam * 1.15f));
-        col = lerp(col, iceCrest, saturate(pow(foam, 2.0f) * 0.75f));
-        col *= uTintColor.w;
-
-        float a = saturate(crestEnv * (0.28f + 0.78f * foam) * uParams0.y);
-        return float4(col * a, a);
-    } else if (mode < 3.5f) {
-        // Mode 3: Ground Domain Cool-Shadow + Inward-Spiraling Soft Mist (blendAlpha, exact F048-F095 ground tone!)
-        float swirlU = u * 4.0f + v * 0.45f + t * 0.08f;
-        float swirlV = v * 2.2f + t * 0.58f; // Inward suction toward player!
-        float fogA = SampleMagicFog8x8(float2(swirlU, swirlV), uParams1.w);
-        float2 fA  = SampleFractalTopHalf(float2(u * 5.0f - t * 0.05f, v * 1.8f + t * 0.48f));
-        float mist = saturate(fogA * 0.72f + fA.r * 0.38f);
-
-        float radialMask = smoothstep(0.0f, 0.08f, v) * (1.0f - smoothstep(0.84f, 1.0f, v));
-        float outerDarkRing = exp(-pow((v - 0.94f) * 16.0f, 2.0f));
-
-        float3 shadowBase = MaybeLin(float3(0.04f, 0.08f, 0.18f));
-        float3 coldMist   = MaybeLin(float3(0.28f, 0.54f, 0.82f));
-        float3 col = lerp(shadowBase, coldMist, saturate(mist * 0.65f));
-        float a = saturate((0.24f + mist * 0.26f + outerDarkRing * 0.35f) * radialMask * uParams0.y);
-        return float4(col, a);
-    } else {
-        // Mode 4: Subtle restrained ground ice-caustics veins + crisp outer domain ring (blendAdd)
-        float causA = SampleCausticsFlipbook(float2(u * 8.0f + t * 0.04f, v * 3.0f + t * 0.65f), uParams1.w);
-        float2 fA   = SampleFractalTopHalf(float2(u * 6.0f, v * 2.0f + t * 0.55f));
-        float veins = pow(saturate(causA * (0.45f + 0.75f * fA.r)), 1.65f);
-        float rimRing = exp(-pow((v - 0.965f) * 26.0f, 2.0f));
-        float edgeFade = smoothstep(0.04f, 0.16f, v) * (1.0f - smoothstep(0.94f, 1.0f, v));
-
-        float3 col = lerp(MaybeLin(float3(0.12f, 0.52f, 1.00f)), MaybeLin(float3(0.75f, 0.95f, 1.00f)), saturate(veins * 0.7f + rimRing));
-        col *= uTintColor.w;
-        float a = saturate((veins * 0.32f * edgeFade + rimRing * 0.23f) * uParams0.y);
-        return float4(col * a, a);
+float4 PS_JceDomain(GroundPixel i) : SV_TARGET {
+    bool valid = flags.x > 0.5f;
+    float z = 0.5f;
+    if (valid) {
+        uint w, height;
+        depthMap.GetDimensions(w, height);
+        float2 uv = i.ndc * float2(0.5f, -0.5f) + 0.5f;
+        z = depthMap.Load(int3(uv * float2(w, height), 0));
     }
+    float4 h = mul(invVP, float4(i.ndc, z, 1));
+    float3 p = h.xyz / (abs(h.w) > 1e-6f ? h.w : 1e-6f);
+    float3 ray = p - cameraTime.xyz;
+    float visibility = 1;
+    if (!valid) {
+        // No readable depth: intersect the foot plane and limit the effect to close range.
+        float dy = cameraTime.y - originRadius.y;
+        if (ray.y >= -1e-6f || dy <= 0) discard;
+        p = cameraTime.xyz + ray * (dy / -ray.y);
+        visibility = 0.56f;
+    }
+    float3 local = p - originRadius.xyz;
+    float r = length(local.xz);
+    float3 n = cross(ddx(p), ddy(p));
+    float up = abs(n.y) * rsqrt(max(1e-18f, dot(n,n)));
+    float aa = clamp(fwidth(r)*0.6f, 0.009f, 0.14f);
+    if (valid) {
+        if (z <= 0 || z >= 0.99999f || h.w <= 0 || dot(ray,ray) < 0.49f) discard;
+        float tolerance = 0.22f + min(0.55f, 0.042f*r);
+        visibility *= smoothstep(0.52f, 0.86f, up)
+                    * (1 - smoothstep(tolerance*0.64f, tolerance, abs(local.y)));
+    }
+    float t = cameraTime.w;
+    float boundary = valid ? originRadius.w : 3.6f;
+    if (r > boundary + 1.4f || visibility < 0.002f) discard;
+
+    float rim, halo, mist;
+    if (flags.y > 0.5f) {
+        rim = halo = mist = 0;
+        [unroll] for (int k=0; k<3; ++k) {
+            float d = r - (1.5f + 1.1f*k)*(0.76f + 0.42f*flags.z);
+            rim += band(d, 0.045f + aa);
+            halo += band(d, 0.2f);
+        }
+        visibility *= 1 - flags.z;
+    } else {
+        float a = saturate(t/0.48f);
+        float front = 0.18f + (boundary-0.18f)*(1-(1-a)*(1-a)*(1-a));
+        float pulse = saturate((t-0.28f)/1.40f);
+        float back = 1.6f + (min(7.0f,boundary)-1.6f)*(1-pulse)*(1-pulse);
+        float flow = 0.5f + 0.5f*sin(local.x*3.1f + sin(local.z*2.7f+t*3) + r*4-t*6);
+        rim = band(r-front, 0.055f+aa);
+        halo = band(r-front, 0.42f+aa)*(0.45f+0.55f*flow);
+        mist = band(r-back, 0.64f)*sin(pulse*3.14159265f)*(0.35f+0.65f*flow);
+        float inner = 0.28f + 2.5f*(1-exp(-t*7));
+        rim += band(r-inner, 0.038f+aa)*(0.4f+0.45f*exp(-t*4));
+        halo += 0.42f*band(r-inner, 0.32f);
+    }
+    float3 rgb = float3(0.36f,0.85f,1)*rim + float3(0.085f,0.39f,0.88f)*(halo+mist);
+    if (flags.w > 0.5f) rgb = pow(saturate(rgb), 1.6f);
+    return float4(rgb*visibility, 1);
 }
 )";
+
 
 // =========================================================================
 // Shader 2: True-3D Spatial Slash Ribbons, Curved 3D Arcs, Dark Tear Planes,
@@ -861,13 +725,6 @@ bool                g_ready = false;
 uint32_t            g_eclipseSeed     = 0;
 Vec3                g_eclipseWorldPos = {0.0f, 0.0f, 0.0f};
 
-// Read-only depth-stencil state for the Layer 4 "occluded silhouette" pass of the blue flame wall.
-// DepthEnable=TRUE, DepthWriteMask=ZERO, DepthFunc=GREATER -> the fragment passes ONLY where the
-// domain wall sits BEHIND cars / obstacles already present in the depth buffer, revealing the 40m
-// ring as a faint translucent blue ghost instead of looking severed at waist height.
-// Against a cleared 1.0f depth buffer GREATER is always FALSE, so it can never double-brighten
-// the normal unoccluded (LESS_EQUAL) wall draw.
-ID3D11DepthStencilState* g_dss3DReadOnlyOccluded = nullptr;
 
 // =========================================================================
 // Math & Deterministic Hash Helpers
@@ -1136,70 +993,42 @@ void FlushRibbons3D(const SharedResources& r, const Mtx44& vp,
     }
 }
 
-void DrawDomainPass(const SharedResources& r, const RenderFrameSnapshot& snap,
-                    int mode, const Vec3& origin, float radius, float innerRadius,
-                    float heightOrAmp, float alpha,
-                    float tr, float tg, float tb, float glowMul, bool additive,
-                    bool occludedPass = false) {
-    if (!g_vsDomain || !g_psDomain || !g_cbDomain || !r.vbPipe || !r.ibPipe || r.pipeIdxCnt == 0) return;
-    if (alpha <= 0.004f) return;
-    // Occluded-silhouette pass needs its own GREATER depth state; bail out safely if it is missing.
-    if (occludedPass && !g_dss3DReadOnlyOccluded) return;
-
-    ID3D11ShaderResourceView* fracSrv  = r.srvFractal ? r.srvFractal : r.srvCaustics;
-    ID3D11ShaderResourceView* causSrv  = r.srvCaustics ? r.srvCaustics : fracSrv;
-    ID3D11ShaderResourceView* magicSrv = r.srvMagicFog ? r.srvMagicFog : (r.srvSmoke ? r.srvSmoke : fracSrv);
-    if (!fracSrv || !causSrv || !magicSrv) return;
-    ID3D11ShaderResourceView* srvs[3] = {fracSrv, causSrv, magicSrv};
-
+void DrawGroundDomain(const SharedResources& r, const RenderFrameSnapshot& snap, float radius) {
     JceDomainCB cb{};
-    std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
-    cb.originAndRadius[0] = origin.x;
-    cb.originAndRadius[1] = origin.y;
-    cb.originAndRadius[2] = origin.z;
-    cb.originAndRadius[3] = radius;
-    cb.camPosTime[0]      = snap.camPos.x;
-    cb.camPosTime[1]      = snap.camPos.y;
-    cb.camPosTime[2]      = snap.camPos.z;
-    cb.camPosTime[3]      = snap.jce.totalElSec;
-    cb.params0[0]         = heightOrAmp;
-    cb.params0[1]         = alpha;
-    cb.params0[2]         = static_cast<float>(mode);
-    cb.params0[3]         = r.rtvIsSrgb ? 1.0f : 0.0f;
-    cb.params1[0]         = snap.jce.phaseT;
-    cb.params1[1]         = snap.jce.phaseElSec;
-    cb.params1[2]         = innerRadius;
-    cb.params1[3]         = std::floor(snap.jce.totalElSec * 20.0f);
-    cb.tintColor[0]       = tr;
-    cb.tintColor[1]       = tg;
-    cb.tintColor[2]       = tb;
-    cb.tintColor[3]       = glowMul;
+    if (!InvertMatrix4x4(snap.viewProj, cb.invVP)) return;
+    const auto& j = snap.jce;
+    cb.originRadius[0] = j.originWorld.x;
+    cb.originRadius[1] = j.originWorld.y;
+    cb.originRadius[2] = j.originWorld.z;
+    cb.originRadius[3] = radius;
+    cb.cameraTime[0] = snap.camPos.x;
+    cb.cameraTime[1] = snap.camPos.y;
+    cb.cameraTime[2] = snap.camPos.z;
+    cb.cameraTime[3] = j.phaseElSec;
+    ID3D11ShaderResourceView* depth = r.hasSceneDepth ? r.sceneDepthSRV : nullptr;
+    cb.flags[0] = depth ? 1.f : 0.f;
+    cb.flags[1] = j.phase == JcePhase::BurstVoid ? 1.f : 0.f;
+    cb.flags[2] = j.phaseT;
+    cb.flags[3] = r.rtvIsSrgb ? 1.f : 0.f;
 
-    D3D11_MAPPED_SUBRESOURCE mp{};
-    if (FAILED(r.ctx->Map(g_cbDomain, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) return;
-    std::memcpy(mp.pData, &cb, sizeof(cb));
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(r.ctx->Map(g_cbDomain, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
     r.ctx->Unmap(g_cbDomain, 0);
-
-    FLOAT zeroBF[4] = {0, 0, 0, 0};
-    r.ctx->OMSetRenderTargets(1, &r.rtv, r.activeDSV);
+    r.ctx->OMSetRenderTargets(1, &r.rtv, nullptr);
+    r.ctx->IASetInputLayout(nullptr);
+    r.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     r.ctx->VSSetShader(g_vsDomain, nullptr, 0);
     r.ctx->PSSetShader(g_psDomain, nullptr, 0);
-    r.ctx->IASetInputLayout(r.ilMesh3D);
-    r.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    UINT st = sizeof(MeshVertex3D), of = 0;
-    r.ctx->IASetVertexBuffers(0, 1, &r.vbPipe, &st, &of);
-    r.ctx->IASetIndexBuffer(r.ibPipe, DXGI_FORMAT_R16_UINT, 0);
-    r.ctx->VSSetConstantBuffers(0, 1, &g_cbDomain);
     r.ctx->PSSetConstantBuffers(0, 1, &g_cbDomain);
-    r.ctx->PSSetShaderResources(0, 3, srvs);
-    r.ctx->PSSetSamplers(0, 1, &r.sampWrap);
-    r.ctx->OMSetBlendState(additive ? r.blendAdd : r.blendAlpha, zeroBF, 0xFFFFFFFF);
-    r.ctx->OMSetDepthStencilState(occludedPass ? g_dss3DReadOnlyOccluded : r.dss3DReadOnly, 0);
+    r.ctx->PSSetShaderResources(0, 1, &depth);
+    r.ctx->OMSetBlendState(r.blendAdd, nullptr, 0xFFFFFFFF);
+    r.ctx->OMSetDepthStencilState(r.dssNoDepth, 0);
     r.ctx->RSSetState(r.rsNoCull);
-    r.ctx->DrawIndexed(r.pipeIdxCnt, 0, 0);
-
-    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
-    r.ctx->PSSetShaderResources(0, 3, nullSrvs);
+    r.ctx->Draw(3, 0);
+    depth = nullptr;
+    r.ctx->PSSetShaderResources(0, 1, &depth);
+    r.ctx->OMSetRenderTargets(1, &r.rtv, r.activeDSV);
 }
 
 void EnsureEclipseWorldAnchor(const RenderFrameSnapshot& snap) {
@@ -1875,32 +1704,7 @@ bool Init(ID3D11Device* dev, FnD3DCompile fnCompile) {
 
     ID3DBlob* bRib = nullptr;
 
-    // Read-only depth-stencil state for the Layer 4 occluded-silhouette pass of the blue flame wall.
-    // DepthEnable = TRUE, DepthWriteMask = ZERO, DepthFunc = GREATER, StencilEnable = FALSE.
-    // GREATER passes ONLY where the domain wall is behind cars / obstacles; against a cleared 1.0f
-    // depth buffer (depth compositing fallback) GREATER is always FALSE, so it never double-brightens.
-    {
-        D3D11_DEPTH_STENCIL_DESC dsd{};
-        dsd.DepthEnable                  = TRUE;
-        dsd.DepthWriteMask               = D3D11_DEPTH_WRITE_MASK_ZERO;
-        dsd.DepthFunc                    = D3D11_COMPARISON_GREATER;
-        dsd.StencilEnable                = FALSE;
-        dsd.StencilReadMask              = D3D11_DEFAULT_STENCIL_READ_MASK;
-        dsd.StencilWriteMask             = D3D11_DEFAULT_STENCIL_WRITE_MASK;
-        dsd.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
-        dsd.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-        dsd.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_KEEP;
-        dsd.FrontFace.StencilFunc        = D3D11_COMPARISON_ALWAYS;
-        dsd.BackFace.StencilFailOp       = D3D11_STENCIL_OP_KEEP;
-        dsd.BackFace.StencilDepthFailOp  = D3D11_STENCIL_OP_KEEP;
-        dsd.BackFace.StencilPassOp       = D3D11_STENCIL_OP_KEEP;
-        dsd.BackFace.StencilFunc         = D3D11_COMPARISON_ALWAYS;
-        HRESULT hrDss = dev->CreateDepthStencilState(&dsd, &g_dss3DReadOnlyOccluded);
-        if (FAILED(hrDss)) {
-            g_dss3DReadOnlyOccluded = nullptr;
-            LogMsg("JCE occluded silhouette DSS create failed hr=0x%08lX", static_cast<unsigned long>(hrDss));
-        }
-    }
+
 
     bool ok =
         compileVS(kShaderJceDomainSrc, "VS_JceDomain", &g_vsDomain, nullptr) &&
@@ -1976,7 +1780,7 @@ void Shutdown() {
     SafeRelease(g_vbRibbon); SafeRelease(g_cbRibbon);
     SafeRelease(g_vsMirror); SafeRelease(g_psMirror); SafeRelease(g_cbMirror);
     SafeRelease(g_vsPost);   SafeRelease(g_psPost);   SafeRelease(g_cbPost);
-    SafeRelease(g_dss3DReadOnlyOccluded);
+
     for (int i = 0; i < kNumPrismShapes; ++i) {
         SafeRelease(g_prismMeshes[i].vb);
         SafeRelease(g_prismMeshes[i].ib);
@@ -1988,10 +1792,7 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
     if (!g_ready || !snap.hasCamera) return;
     const auto& jce = snap.jce;
     const Vec3 orig = jce.originWorld;
-    // Barrier / dome VISUAL radius: driven by jce.fieldRadius (40m default) so the ice-blue
-    // cylindrical domain wall, ground mist ring, aurora cone and ground sparks all read at the
-    // full 40m field size. The real hit / freeze range stays g_cfg.jceAttackRadius (30m) in
-    // yamato_combat.cpp — this file never decides who gets hit.
+    // Visual radius only. Combat uses its own attack radius.
     const float fieldR = std::max(10.0f, jce.fieldRadius > 0.1f ? jce.fieldRadius : jce.attackRadius);
     const Vec3 camF = snap.camFwd;
     const Vec3 camR = snap.camRight;
@@ -2002,107 +1803,9 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
         const float expandP = std::min(1.0f, el / 0.48f);
         const float easeOut = 1.0f - (1.0f - expandP) * (1.0f - expandP) * (1.0f - expandP);
         const float curR = 1.2f + (fieldR - 1.2f) * easeOut;
+        DrawGroundDomain(r, snap, fieldR);
 
-        // Layer 1 (0.00..0.46s): Smooth ground-skimming rolling ice-mist wave ring (exact F004-F008, NO zigzag!)
-        if (el < 0.46f) {
-            float wt = el / 0.46f;
-            float wEase = 1.0f - (1.0f - wt) * (1.0f - wt) * (1.0f - wt);
-            float wAlpha = (1.0f - wt * wt) * 0.92f;
-            float rOut = 1.4f + (fieldR + 1.5f) * wEase;
-            float rIn  = std::max(0.4f, rOut - 4.2f);
-            DrawDomainPass(r, snap, 2, orig, rOut, rIn, 0.92f * (1.0f - 0.30f * wt), wAlpha,
-                           0.75f, 0.94f, 1.0f, 1.45f, true);
-        }
-
-        // Layer 1B (0.02..0.24s): Crisp center optical shockwave ring expanding from Vergil's torso (exact F005!)
-        if (el >= 0.02f && el < 0.24f && r.srvRing0009) {
-            float rt = (el - 0.02f) / 0.22f;
-            float rSc = 0.55f + 3.4f * (1.0f - (1.0f - rt) * (1.0f - rt));
-            float rA  = std::sin(rt * kPi) * 0.85f;
-            std::vector<RibbonVertex3D> ringV;
-            ringV.reserve(6);
-            Push3DPlaneQuad(ringV, {orig.x, orig.y + 1.15f, orig.z}, VMul(camR, rSc), VMul(camU, rSc),
-                            0, 0, 1, 1, 0.65f, 0.92f, 1.0f, rA);
-            FlushRibbons3D(r, snap.viewProj, ringV, 2, 0.0f, true, true, r.srvRing0009, jce.totalElSec);
-        }
-
-        // Layer 2 (0.06..0.56s): True 3D Radial Aurora Burst Cone + 44 3D Spherical Radial Stream Rays (exact F011-F028!)
-        if (el >= 0.06f && el < 0.56f) {
-            float bt = (el - 0.06f) / 0.50f;
-            float bEase = 1.0f - (1.0f - bt) * (1.0f - bt);
-            float bEnv = std::sin(bt * kPi);
-            float coneOut = 2.0f + (fieldR + 2.5f) * bEase;
-            float coneIn  = 0.35f + 2.2f * bt;
-
-            // Dual overlapping shallow radial aurora cones (ground-hugging: sit on the floor instead
-            // of floating at waist height, slight upward tilt + horizontal sweep, ZERO vertical pillars!)
-            DrawDomainPass(r, snap, 1, {orig.x, orig.y + 0.25f, orig.z}, coneOut, coneIn, 3.6f, bEnv * 0.82f,
-                           0.86f, 0.96f, 1.0f, 1.60f, true);
-            DrawDomainPass(r, snap, 1, {orig.x, orig.y + 0.12f, orig.z}, coneOut * 1.06f, coneIn * 0.7f, 1.3f, bEnv * 0.68f,
-                           0.76f, 0.92f, 1.0f, 1.45f, true);
-
-            // 44 True-3D Radial Volumetric Aurora Stream Rays shooting outward from player torso in 360 deg!
-            if (r.srvFractal) {
-                std::vector<RibbonVertex3D> rays;
-                rays.reserve(44 * 6);
-                Vec3 burstOrig = {orig.x, orig.y + 1.08f, orig.z};
-                for (int i = 0; i < 44; ++i) {
-                    float az   = (static_cast<float>(i) / 44.0f) * 6.283185f + (Hash01(jce.seed + 31u, i) - 0.5f) * 0.14f;
-                    float elev = -0.05f + Hash01(jce.seed + 47u, i) * 0.52f; // Horizontal -> +30 deg fan!
-                    Vec3 dir   = {std::cos(az) * std::cos(elev), std::sin(elev), std::sin(az) * std::cos(elev)};
-                    float r0   = 0.55f + 2.8f * bt * Hash01(jce.seed + 59u, i);
-                    float r1   = r0 + (4.5f + 11.5f * bEase) * (0.65f + 0.55f * Hash01(jce.seed + 71u, i));
-                    float w0   = 0.18f + 0.24f * Hash01(jce.seed + 83u, i);
-                    float w1   = 0.95f + 1.45f * Hash01(jce.seed + 97u, i);
-                    Vec3 p0    = VAdd(burstOrig, VMul(dir, r0));
-                    Vec3 p1    = VAdd(burstOrig, VMul(dir, r1));
-                    bool magentaShift = (i % 3 == 0);
-                    Push3DRibbonSegment(rays, p0, p1, snap.camPos, w0 * bEnv, w1 * bEnv, 0.0f, 1.0f,
-                                        magentaShift ? 0.58f : 0.24f,
-                                        magentaShift ? 0.62f : 0.88f,
-                                        1.0f, 0.72f * bEnv);
-                }
-                FlushRibbons3D(r, snap.viewProj, rays, 5, 0.0f, true, true, r.srvFractal, jce.totalElSec);
-            }
-        }
-
-        // Layer 3 (0.00..1.80s): Ground cool-blue shadow & inward spiraling mist (alpha) + restrained caustics rim (add)
-        DrawDomainPass(r, snap, 3, orig, curR, 0.25f, 1.0f, 0.92f,
-                       0.65f, 0.88f, 1.0f, 1.0f, false);
-        DrawDomainPass(r, snap, 4, orig, curR, 0.25f, 1.0f, 0.78f,
-                       0.58f, 0.90f, 1.0f, 1.25f, true);
-
-        // A low return wave draws the eye back to the feet as the outer wall recedes.
-        if (el > 0.30f) {
-            const float pull = std::clamp((el-0.30f)/1.38f, 0.0f, 1.0f);
-            const float envelope = std::sin(kPi*pull);
-            if (envelope > 0.001f) {
-                float outer = 2.25f + 6.8f*(1.0f-pull)*(1.0f-pull);
-                DrawDomainPass(r,snap,2,orig,outer,outer*0.45f,0.26f+0.23f*envelope,
-                               0.46f*envelope,0.42f,0.68f,1.0f,0.92f,true);
-            }
-        }
-        if (el >= 0.26f) {
-            float wallIn = std::min(1.0f, (el - 0.26f) / 0.28f)
-                         * (1.0f - 0.57f*std::clamp((el-0.54f)/0.90f,0.0f,1.0f));
-
-            // Layer 4a: Occluded silhouette pass (DepthFunc = GREATER, no depth write).
-            // Only the fragments hidden behind cars / walls are drawn, so a faint translucent blue
-            // ghost of the ring still shows through and reads as rooted on the ground instead of
-            // looking severed at waist height. Uses the exact same radii / heights as the main wall.
-            DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.15f, orig.z}, curR, 0.0f, 2.95f, 0.20f * wallIn,
-                           0.52f, 0.92f, 1.0f, 1.05f, true, /*occludedPass=*/true);
-            DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.10f, orig.z}, curR + 0.45f, 0.0f, 4.65f, 0.09f * wallIn,
-                           0.24f, 0.58f, 1.0f, 0.90f, true, /*occludedPass=*/true);
-
-            // Layer 4b: Unoccluded main wall (LESS_EQUAL, depth-tested, no depth write) — unchanged.
-            DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.15f, orig.z}, curR, 0.0f, 2.95f, 0.94f * wallIn,
-                           0.52f, 0.92f, 1.0f, 1.85f, true);
-            DrawDomainPass(r, snap, 0, {orig.x, orig.y - 0.10f, orig.z}, curR + 0.45f, 0.0f, 4.65f, 0.36f * wallIn,
-                           0.24f, 0.58f, 1.0f, 1.25f, true);
-        }
-
-        // Layer 5: Restrained crackling 3D ground sparks + inward-pulling gravity dust streaks (F048-F095!)
+        // Ground sparks and inward-pulling dust.
         if (r.srvElec0001) {
             std::vector<RibbonVertex3D> elecVerts;
             elecVerts.reserve(256);
@@ -2140,21 +1843,7 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
             FlushRibbons3D(r, snap.viewProj, motes, 0, 0.0f, true, true, nullptr, jce.totalElSec);
         }
     } else if (jce.phase == JcePhase::BurstVoid) {
-        // Phase 2: Crisp concentric spinning cyan magic rings + hot cold-white core burst cloud + emerging sky eclipse!
-        float fade = 1.0f - jce.phaseT;
-        Vec3 gPos = {orig.x, orig.y + 0.09f, orig.z};
-        if (r.srvRing0009) {
-            std::vector<RibbonVertex3D> rings;
-            for (int k = 0; k < 3; ++k) {
-                float rad = (1.5f + 1.1f * k) * (0.76f + 0.42f * jce.phaseT);
-                float rot = jce.totalElSec * ((k % 2 == 0) ? 4.8f : -3.6f) + k * 1.2f;
-                Vec3 ax = {std::cos(rot) * rad, 0.0f, std::sin(rot) * rad};
-                Vec3 az = {-std::sin(rot) * rad, 0.0f, std::cos(rot) * rad};
-                Push3DPlaneQuad(rings, {gPos.x, gPos.y + 0.02f * k, gPos.z}, ax, az,
-                                0, 0, 1, 1, 0.40f, 0.94f, 1.0f, 0.95f * fade);
-            }
-            FlushRibbons3D(r, snap.viewProj, rings, 2, 0.0f, true, true, r.srvRing0009, jce.totalElSec);
-        }
+        DrawGroundDomain(r, snap, fieldR);
         if (r.srvSmoke && jce.phaseT > 0.12f && jce.phaseT < 0.85f) {
             float bt = (jce.phaseT - 0.12f) / 0.73f;
             float bEnv = std::sin(bt * kPi);
