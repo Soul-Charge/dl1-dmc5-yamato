@@ -362,25 +362,33 @@ float4 PS_JceRibbon(PS_IN i) : SV_TARGET {
     float3 cLin = MaybeLinR(i.col.rgb);
 
     if (mode < 0.5f) {
-        // Mode 0: True-3D Spatial Slash Beam Ribbon
-        float dCross = abs(i.uv.y - 0.5f) * 2.0f;
-        float lenFade = smoothstep(0.0f, 0.08f, i.uv.x) * smoothstep(1.0f, 0.88f, i.uv.x);
-        // Grain follows the parent stroke across cut boundaries.
-        float grain = frac(sin(floor(i.uv.x*174.0f)+i.col.g*39.0f)*215.13f);
-        float core    = exp(-dCross * dCross * (14.0f+10.0f*grain));
-        float halo    = exp(-dCross * dCross * 3.2f) * (1.0f - smoothstep(0.72f, 1.0f, dCross));
-        if (uModeParams.z < -0.5f)
-            return float4(cLin*(0.6f + 0.6f*grain), halo * lenFade * i.col.a);
-        float3 rgb    = cLin * (halo * 1.45f) + float3(1.0f, 1.0f, 1.0f) * (core * 2.45f);
-        float chipped = uModeParams.z > 0.5f ? lerp(0.32f,1.0f,smoothstep(0.03f,0.25f,grain)) : 1.0f;
-        float a       = saturate(max(core, halo * 0.82f) * lenFade * i.col.a * chipped);
-        return float4(rgb, a);
+        // Parameterise the blade along its uncut parent. Only the original
+        // tips taper to zero. A severed cross section keeps its full energy.
+        float u=saturate(i.uv.x);
+        float d=i.uv.y*2-1;
+        float tip=smoothstep(0,0.16f,u)*(1-smoothstep(0.86f,1,u));
+        float body=sin(3.14159265f*u);
+        if (uModeParams.z < -0.5f) {
+            float side=d/(0.45f+0.42f*tip);
+            float skirt=exp2(-side*side*(side<0 ? 5.4f:25.0f));
+            float wake=side+0.19f+0.26f*u;
+            float glow=(0.72f*skirt+0.19f*exp2(-wake*wake*92))*tip*(0.37f+0.63f*body);
+            return float4(cLin,glow*i.col.a);
+        }
+        float px=max(0.001f,length(float2(ddx(d),ddy(d))));
+        float taper=(0.32f+0.68f*tip)*(0.49f+0.94f*u);
+        float halfCore=min(0.52f,max(0.185f*taper,0.38f*px));
+        float coverage=saturate((halfCore-abs(d))/px+0.5f);
+        float shoulder=exp2(-d*d*10)*(1-smoothstep(0.62f,1,abs(d)));
+        float3 edge=lerp(cLin,float3(0.95f,0.99f,1),0.82f*coverage);
+        float light=coverage*1.43f+shoulder*0.19f;
+        return float4(edge*light,i.col.a*tip);
     } else if (mode < 1.5f) {
-        // Mode 1: True-3D Indigo-Black Spatial Tear Backing / Shadow Plane
-        float dCross = abs(i.uv.y - 0.5f) * 2.0f;
-        float lenFade = smoothstep(0.0f, 0.12f, i.uv.x) * smoothstep(1.0f, 0.85f, i.uv.x);
-        float a = saturate((1.0f - smoothstep(0.25f, 1.0f, dCross)) * lenFade * i.col.a);
-        return float4(cLin, a);
+        // A fine shaded lip on the trailing side, no rectangular backing.
+        float u=saturate(i.uv.x);
+        float d=i.uv.y*2-1-0.23f;
+        float tip=smoothstep(0,0.18f,u)*(1-smoothstep(0.77f,1,u));
+        return float4(cLin,exp2(-d*d*8.0f)*tip*i.col.a);
     } else if (mode < 2.5f) {
         // Mode 2: True-3D Capcom _ALPG Texture (Ring / Smoke / Electrical Flipbook in .a!)
         float4 s = g_tex.Sample(g_samp, i.uv);
@@ -550,11 +558,8 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
 )";
 
 // =========================================================================
-// Shader 4: Fullscreen Optical Post-Process
-//   - Phase 1: Radial 6-tap zoom blur + cyan/magenta aurora dispersion pulse from player center (F011-F028!)
-//   - Phase 2: draw beat, paired streaks and residual ignition
-//   - Phase 3: Deep midnight indigo void (ready for true-3D spatial slashes on top!)
-//   - Phase 4: narrow world-space refraction at the cuts only.
+// Shader 4: World-locked sky, exposure and the shared spatial cuts.
+// Only a cut can move a scene sample. Charge and draw change light only.
 //   - Phase 5: tracked glint, then independent fracture, exposure and sky fades
 // =========================================================================
 const char* const kShaderJcePostSrc = R"(
@@ -574,11 +579,9 @@ cbuffer JcePostCB : register(b0) {
     float4 uWave;
 };
 Texture2D g_sceneTex      : register(t0);
-Texture2D g_fractalTex    : register(t1);
 Texture2D g_sceneDepthTex : register(t2);
 Texture2D g_beforeDomain : register(t3);
 SamplerState g_sampClamp : register(s0);
-SamplerState g_sampWrap  : register(s1);
 
 struct VS_OUT {
     float4 pos : SV_POSITION;
@@ -598,11 +601,7 @@ float3 MaybeLinP(float3 c) {
 }
 
 float3 SampleScene(float2 uv) {
-    return g_sceneTex.SampleLevel(g_sampClamp, clamp(uv, float2(0.001f, 0.001f), float2(0.999f, 0.999f)), 0.0f).rgb;
-}
-
-float2 SampleFracTop(float2 uv) {
-    return g_fractalTex.SampleLevel(g_sampWrap, float2(frac(uv.x), 0.02f + frac(uv.y) * 0.44f), 0.0f).rg;
+    return g_sceneTex.SampleLevel(g_sampClamp,uv,0.0f).rgb;
 }
 
 float Hash11(float p) {
@@ -612,12 +611,7 @@ float Hash11(float p) {
     return frac(p);
 }
 
-// M1: screen-edge displacement fade + 3P player-centre / 1P hilt protect-zone weight
-float JceScreenEdgeFade(float2 uv, float aspect) {
-    float2 e = min(uv, 1.0f - uv);
-    return smoothstep(0.0f, 0.16f, min(e.x * aspect, e.y));
-}
-
+// These soft weights affect lighting only.
 float JceProtectWeight(float2 uv, float2 centerUv, float2 hiltUv, float aspect) {
     float2 dC = uv - centerUv;
     float pC = 1.0f - smoothstep(0.05f, 0.22f, length(float2(dC.x * aspect, dC.y)));
@@ -640,7 +634,7 @@ void ReconstructWorldPos(float2 uv, out float3 wp, out float3 rayDir, out float 
     camDist = 26.0f;
     wp = uCamPosOriginU.xyz + rayDir * 26.0f;
     if (uFxParams.w > 0.5f) {
-        rawDepth = g_sceneDepthTex.SampleLevel(g_sampClamp, uv, 0.0f).r;
+        rawDepth = g_sceneDepthTex.Load(int3(uv/uScreenParams.xy,0)).r;
         if (rawDepth > 0.0005f && rawDepth < 0.9985f) {
             float4 wpH = mul(uInvViewProj, float4(ndcX, ndcY, rawDepth, 1.0f));
             if (abs(wpH.w) > 1e-5f) {
@@ -663,19 +657,22 @@ bool JceNearSource(float2 uv) {
     return z>=0 && z<1 && h.w>0 && dot(v,v)<1.15f*1.15f*h.w*h.w;
 }
 
-// Same signed half-spaces and displacements as the CPU ribbon pass.
-// Inverse of the rigid motion used by TraceCut. Sample the whole cell.
-float3 InverseCell(float3 wp) {
-    float3 rel=wp-uOriginWorldV.xyz, shift=0, w=0;
+// Classify in world space, then undo the exact projected slide used by
+// TraceCut. Within a cell the offset is constant, even across a skyline.
+float2 InverseCell(float3 wp, out float bevel) {
+    float3 rel=wp-uOriginWorldV.xyz, shift=0;
+    float2 edge=0;
+    float span=max(0.001f,0.037f*length(wp-uCamPosOriginU.xyz));
     [unroll] for(int k=0;k<8;++k) {
-        float3 n=uCutPlane[k].xyz;
-        float d=dot(rel,n)-uCutPlane[k].w;
-        float3 slip=(d < -0.00001f ? -1.0f:1.0f)*uCutSlip[k].xyz;
-        shift+=slip;
-        w-=cross(n,slip)*0.072f;
+        float d=dot(rel,uCutPlane[k].xyz)-uCutPlane[k].w;
+        shift+=(d < -0.00001f ? -1.0f:1.0f)*uCutSlip[k].xyz;
+        float glint=(1-smoothstep(0,span,abs(d)))*saturate(uCutSlip[k].w*64);
+        edge=max(edge,d<0 ? float2(0,glint):float2(glint,0));
     }
-    float3 p=rel-shift;
-    return wp-shift+cross(w,p+cross(w,p))*(2.0f/(1.0f+dot(w,w)));
+    // A broad reflection on just one side of the cut. This changes light,
+    // never the sampling position or the geometry of the facet.
+    bevel=edge.x-0.58f*edge.y;
+    return mul(uViewProj,float4(shift,0)).xy*float2(-0.5f,0.5f);
 }
 
 // Grade both sides of each phase boundary with the same exposure and palette.
@@ -701,7 +698,18 @@ float3 JceMidnight(float3 scene, float2 uv, float radius) {
     return shade * lerp(1.10f,0.74f,smoothstep(0.28f,0.96f,radius));
 }
 
-// Project the cast-locked corona along the same refracted ray as the sky.
+// Continuous noise on the projected hemisphere. No polar seam, flipbook
+// border or dependence on the camera image if the fractal SRV is missing.
+float SkyNoise(float2 p) {
+    float2 i=floor(p), f=frac(p);
+    f=f*f*(3-2*f);
+    float4 h=frac((i.x+float4(0,1,0,1))*0.1031f+(i.y+float4(0,0,1,1))*0.11369f);
+    h*=h+33.33f;
+    h=frac(2*h*h);
+    return lerp(lerp(h.x,h.y,f.x),lerp(h.z,h.w,f.x),f.y);
+}
+
+// Project the cast-locked corona along the same displaced ray as the sky.
 float3 JceEclipse(float3 sky, float3 ray, float mask) {
     if (uEclipse.w <= 0) return sky;
     float3 axis = uEclipse.xyz-uCamPosOriginU.xyz;
@@ -713,17 +721,18 @@ float3 JceEclipse(float3 sky, float3 ray, float mask) {
     float r=length(p);
     if (r>=1) return sky;
     float3 side=normalize(cross(float3(0,1,0),axis)+float3(0.00001f,0,0));
-    float a=atan2(dot(p,cross(axis,side)),dot(p,side)+0.00001f);
+    float2 dir=float2(dot(p,side),dot(p,cross(axis,side)))/max(r,0.001f);
     float t=uPhaseParams.w;
-    float wind=sin(a*3+t*1.3f)+0.5f*sin(a*7-t*2.1f);
-    float strand=0.5f+0.5f*sin(a*17+2.8f*wind-9*r+t);
-    float flare=saturate(0.41f+0.32f*wind+0.27f*strand);
-    float d=r-0.395f-0.009f*wind;
-    float rim=exp(-abs(d-0.013f)*48);
-    float veil=exp(-max(d,0)/(0.055f+0.22f*flare*flare))*(1-smoothstep(0.72f,1,r));
-    float core=1-smoothstep(-0.024f,0.01f,d);
-    float3 hot=lerp(float3(0.44f,0.27f,0.89f),float3(1.0f,0.34f,0.23f),saturate(0.54f+0.42f*wind));
-    float3 light=MaybeLinP(hot)*(0.56f+0.54f*flare)+MaybeLinP(float3(1,0.78f,0.68f))*rim;
+    float d=r-0.395f;
+    float2 plume=dir+float2(dir.y,-dir.x)*d*0.37f;
+    float wind=SkyNoise(plume*3.4f+float2(t*0.21f,-r));
+    float strand=SkyNoise(plume*19+float2(1.6f*wind,t*0.47f-3*r));
+    float flare=wind*(0.42f+0.58f*strand);
+    float rim=exp(-abs(d-0.007f)*94);
+    float veil=exp(-max(d,0)/(0.045f+0.32f*flare*flare))*(1-smoothstep(0.73f,1,r));
+    float core=1-smoothstep(-0.012f,0.005f,d);
+    float3 hot=lerp(float3(0.40f,0.28f,0.88f),float3(1,0.36f,0.27f),smoothstep(0.10f,0.74f,wind));
+    float3 light=MaybeLinP(hot)*(0.62f+0.47f*flare)+MaybeLinP(float3(1,0.83f,0.79f))*rim;
     float3 c=lerp(light,MaybeLinP(float3(0.023f,0.011f,0.044f)),core);
     return lerp(sky,c,mask*uEclipse.w*saturate(max(core,rim+veil*(0.37f+0.61f*flare))));
 }
@@ -742,23 +751,30 @@ float3 JceSky(float3 scene, float2 uv, float strength, bool opening) {
     float t = uPhaseParams.w;
     // Continuous projection at the zenith, no longitude seam or atlas wrap.
     float2 p = ray.xz / (1+ray.y);
-    float2 cloud = SampleFracTop(float2(p.x*0.86f+t*0.008f,0.5f+0.42f*p.y+0.06f*p.x));
+    float2 q=float2(0.83f*p.x+0.56f*p.y,0.83f*p.y-0.56f*p.x);
+    float cloud=SkyNoise(q*4.6f+float2(t*0.052f,0));
+    float fold=SkyNoise(q*float2(8,13)+float2(0.93f*cloud,-0.12f*t));
+    float fine=SkyNoise(q*float2(23,41)+float2(fold,cloud)*2.1f);
+    float lace=SkyNoise(q*float2(52,107)+float2(fine,fold)*3.1f);
+    float flow=0.51f*cloud+0.30f*fold+0.14f*fine+0.05f*lace;
     if (opening) {
-        float az = atan2(ray.z,ray.x+1e-7f)*0.159154943f;
-        float2 silk = SampleFracTop(float2(12*az+0.12f*t,0.10f+0.51f*ray.y+0.28f*cloud.r));
-        float front = 0.08f + 0.86f*saturate((uPhaseParams.z-0.06f)/0.48f);
-        if (uPhaseParams.z>0.6f) front=0.20f+0.24f*cloud.r+0.11f*sin(5*t+6*p.x);
-        float wave = exp2(-14*(ray.y-front)*(ray.y-front));
-        float rays = smoothstep(0.15f,0.85f,silk.g+0.22f*cloud.g);
-        float3 glow = lerp(float3(0.48f,0.34f,0.94f),float3(0.36f,0.92f,1),silk.r);
-        return scene + MaybeLinP(glow)*mask*strength*(0.10f+0.48f*rays)*wave*(1-smoothstep(0.83f,1,ray.y));
+        float el=uPhaseParams.z;
+        float front=el<0.6f ? 0.07f+0.87f*saturate((el-0.06f)/0.48f) : 0.32f+0.08f*sin(5*t+6*p.x);
+        float d=ray.y-front+0.43f*(flow-0.5f)+0.11f*q.x;
+        float ridge=exp2(-430*d*d);
+        float echo=d+0.028f+0.093f*fold;
+        float silk=exp2(-1050*echo*echo)*fine;
+        float haze=exp2(-13*d*d)*(0.12f+0.32f*flow);
+        float3 tint=lerp(float3(0.40f,0.33f,0.91f),float3(0.26f,0.88f,1),smoothstep(0.22f,0.71f,flow));
+        float3 glow=MaybeLinP(tint)*haze+MaybeLinP(float3(0.48f,0.92f,1))*(0.26f*ridge*fold+0.18f*silk);
+        return lerp(scene,scene*(1-0.74f*haze)+glow,mask*strength);
     }
-    float2 detail = SampleFracTop(float2(2.2f*p.y-0.013f*t,0.42f+0.32f*p.x+0.20f*cloud.g));
-    float band = ray.y-0.32f+0.17f*ray.x-0.13f*cloud.r;
-    float mist = exp2(-28*band*band)*(0.22f+0.78f*detail.g);
-    float3 sky = lerp(float3(0.055f,0.085f,0.23f),float3(0.16f,0.31f,0.58f),cloud.r);
-    sky += float3(0.06f,0.29f,0.36f)*mist;
-    sky += float3(0.18f,0.035f,0.12f)*smoothstep(0.36f,0.75f,detail.r)*mist;
+    float band=ray.y-0.31f+0.22f*q.x-0.29f*(flow-0.5f);
+    float mist=exp2(-22*band*band)*smoothstep(0.18f,0.84f,flow);
+    float thread=band+0.055f*fold;
+    float3 sky=lerp(float3(0.045f,0.055f,0.18f),float3(0.15f,0.24f,0.48f),flow);
+    sky+=lerp(float3(0.16f,0.065f,0.21f),float3(0.055f,0.26f,0.39f),fold)*mist;
+    sky+=float3(0.07f,0.19f,0.26f)*exp2(-640*thread*thread)*mist*(0.38f+0.62f*lace);
     return JceEclipse(lerp(scene,MaybeLinP(sky),mask*strength),ray,mask);
 }
 
@@ -766,7 +782,6 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float phase  = uPhaseParams.x;
     float phaseT = uPhaseParams.y;
     float pEl    = uPhaseParams.z;
-    float tAll   = uPhaseParams.w;
     float aspect = uScreenParams.z;
     float seed   = uFxParams.z;
     float2 uv    = i.uv;
@@ -776,16 +791,13 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
                          : float2(0.50f, 0.52f);
     float2 fromB  = uv - burstCenter;
     float  rBurst = length(float2(fromB.x * aspect, fromB.y));
-    float2 rDirB  = (rBurst > 1e-4f) ? normalize(fromB) : float2(1.0f, 0.0f);
-
     float2 fromC  = uv - float2(0.5f, 0.5f);
     float  rDist  = length(float2(fromC.x * aspect, fromC.y));
-    float2 rDir   = (rDist > 1e-4f) ? normalize(fromC) : float2(1.0f, 0.0f);
-
     float2 skyUv = uv;
+    float bevel=0;
     float3 stormRay=0;
     float lightWeight=0;
-    float3 col = SampleScene(uv);
+    float3 col = g_sceneTex.Load(int3(i.pos.xy,0)).rgb;
     // A read-only DSV cannot occlude a fullscreen post pass. Restore the
     // original near geometry before the charge/burst optics touch it.
     if (phase < 2.5f && uFxParams.w > 0.5f) {
@@ -798,88 +810,43 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
                 return float4(g_beforeDomain.Load(pixel).rgb,1);
         }
     }
-    // Fade the displacement at the lens and frame boundaries.
+    // Classify once. Never interpolate the displacement through a hand,
+    // the reticle or the edge of the frame: that would bend straight lines.
     if (phase>2.5f && phase<5.5f && uHiltUvFlag.w>0.5f && (phase<4.5f || pEl<0.26f)) {
         float3 wp, ray;
         float dist, raw;
         bool sky;
         ReconstructWorldPos(uv,wp,ray,dist,sky,raw);
         float protect=JceProtectWeight(uv,burstCenter,uHiltUvFlag.xy,aspect);
-        float w=JceScreenEdgeFade(uv,aspect)*smoothstep(1.15f,2.15f,dist)*(1.0f-0.85f*protect);
         stormRay=ray;
         lightWeight=smoothstep(1.1f,2.15f,dist)*(1-0.64f*protect);
         float release=phase>4.5f ? 1-smoothstep(0.06f,0.24f,pEl) : 1;
-        float tremble=phase>4.5f ? 1+0.12f*sin(pEl*340)*release : 1;
-        w*=release*tremble;
-        float4 pos=0;
-        [branch] if (uCutSlip[0].w>0 && release>0)
-            pos=mul(uViewProj,float4(InverseCell(wp),1));
-        if(pos.w>0.05f && w>0.001f) {
-            float2 delta=pos.xy/pos.w*float2(0.5f,-0.5f)+0.5f-uv;
-            float magnitude=length(delta*float2(aspect,1));
-            float limit=sky ? 0.059f : 0.069f;
-            delta*=min(1.0f,limit/max(magnitude,1e-6f))*w;
-            if (JceNearSource(uv+delta)) delta=0;
-            skyUv=uv+delta;
-            col=SampleScene(skyUv);
-            if (phase>3.5f && !JceNearSource(uv+delta*0.38f)) {
-                // A faint second facet inside displaced cells. It retreats with
-                // the displacement and cannot duplicate the near hands.
-                float ghost=(0.14f+0.13f*smoothstep(0.0f,0.055f,pEl)*(phase>4.5f ? 1:0));
-                col=lerp(col,SampleScene(uv+delta*0.38f),ghost*w*smoothstep(0.006f,0.034f,magnitude));
+        [branch] if (uCutSlip[0].w>0 && release>0 && dist>=1.15f) {
+            float reflection;
+            float2 delta=InverseCell(wp,reflection)*release;
+            float2 src=uv+delta;
+            if (all(min(src,1-src)>=0.5f*uScreenParams.xy) && !JceNearSource(src)) {
+                skyUv=src;
+                bevel=reflection*release;
+                // A single exposure per facet reveals the split on plain walls.
+                float gain=clamp(dot(delta,float2(3.8f,-2.7f)),-0.095f,0.095f);
+                col=SampleScene(src)*(1+gain);
             }
         }
     }
 
     if (phase < 1.5f) {
-        // Phase 1: Radial 6-tap Aurora Shockwave Zoom Blur + Cyan/Magenta Prism Dispersion (exact F011-F028!)
-        float burstEnv = sin(saturate((pEl - 0.04f) / 0.50f) * 3.1415926f);
-        if (burstEnv > 0.005f) {
-            float3 blurAcc = float3(0.0f, 0.0f, 0.0f);
-            float zoomStr  = 0.055f * burstEnv * smoothstep(0.04f, 0.72f, rBurst);
-            [unroll]
-            for (int k = 0; k < 6; ++k) {
-                float fk = float(k) / 5.0f;
-                float2 sUv = uv - fromB * (zoomStr * fk);
-                blurAcc += SampleScene(sUv);
-            }
-            float3 zoomed = blurAcc / 6.0f;
-
-            // Chromatic prism shift: cyan inward, dreamy magenta-pink outward (F011-F024!)
-            float ca = 0.015f * burstEnv * smoothstep(0.08f, 0.85f, rBurst);
-            float3 prism;
-            prism.r = SampleScene(uv - rDirB * ca * 1.15f).r;
-            prism.g = zoomed.g;
-            prism.b = SampleScene(uv + rDirB * ca * 1.15f).b;
-            col = lerp(zoomed, prism, 0.65f);
-
-            // Soft aurora halo bloom concentrated near burst origin -> magenta outer rim
-            float coreGlow = exp(-rBurst * 3.1f) * burstEnv;
-            float ringD = (rBurst - 0.45f * saturate(pEl / 0.45f) - 0.12f) * 4.5f;
-            float ringGlow = exp(-ringD*ringD) * burstEnv;
-            col += MaybeLinP(float3(0.42f, 0.90f, 1.00f)) * (coreGlow * 0.27f);
-            col += MaybeLinP(float3(0.76f, 0.32f, 0.88f)) * (ringGlow * 0.18f);
-            col = JceSky(col,uv,burstEnv,true);
-        }
-
-        // A brief faceted lens precedes the long radial wake.
-        if (pEl<0.16f) {
-            float angle=atan2(fromB.y,fromB.x*aspect+0.00001f);
-            float crest=0.065f+2.9f*pEl+0.014f*sin(17*angle)+0.009f*sin(39*angle);
-            float d=rBurst-crest;
-            float lens=exp2(-580*d*d)*(1-smoothstep(0.06f,0.16f,pEl));
-            col=lerp(col,SampleScene(uv-fromB*0.17f),0.65f*lens)
-                +MaybeLinP(float3(0.31f,0.81f,1))*0.30f*lens;
-        }
-        // Two breaths above the existing terrain-projected ring.
+        // A short surge followed by the two original breaths. Ground light
+        // comes from the terrain pass, overhead light from sky pixels alone.
+        float surge=sin(saturate((pEl-0.04f)/0.50f)*3.1415926f);
         float breath=0.66f*exp2(-120*(phaseT-0.57f)*(phaseT-0.57f))
                     +exp2(-195*(phaseT-0.91f)*(phaseT-0.91f));
-        if (breath>0.003f) {
-            float flow=SampleFracTop(uv*float2(1.6f,1.1f)+float2(-0.16f*pEl,0.27f*pEl)).g;
-            float haze=(0.28f+0.72f*flow)*(1-smoothstep(0.12f,1.05f,rBurst));
-            col+=MaybeLinP(float3(0.22f,0.69f,1))*breath*(0.036f+0.18f*haze);
-            col=JceSky(col,uv,0.52f*breath,true);
+        float envelope=surge+0.58f*breath;
+        if (envelope>0.003f) {
+            col+=MaybeLinP(float3(0.22f,0.69f,1))*envelope*0.058f;
         }
+        float canopy=0.25f*smoothstep(0.60f,0.80f,pEl)*(1-smoothstep(0.94f,1,phaseT));
+        col=JceSky(col,uv,envelope+canopy,true);
 
         // Cool blue pressure vignette as domain stabilizes (F048-F095)
         float vig = smoothstep(0.38f, 1.02f, rDist) * (0.20f + 0.28f * phaseT);
@@ -889,21 +856,6 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         // Timed in seconds, independent of the number of frames rendered.
         if (pEl<0.016f) return float4(col*0.72f,1);
         float flashEnv = 1-smoothstep(0.065f,0.090f,pEl);
-        float vortexEnv = sin(saturate(phaseT * 1.35f) * 3.1415926f);
-
-        float2 fA = SampleFracTop(uv * 2.4f + float2(pEl * 0.55f, -pEl * 0.35f));
-        float2 swirlOff = (fA - 0.5f) * (0.014f * vortexEnv) - rDirB * (0.022f * vortexEnv * smoothstep(0.05f, 0.90f, rBurst));
-
-        // Clean cool chromatic edge dispersion (indigo-cyan only, silky!)
-        float ca = 0.008f * vortexEnv * smoothstep(0.08f, 0.85f, rBurst);
-        col.r = SampleScene(uv + swirlOff + rDirB * ca).r;
-        col.g = SampleScene(uv + swirlOff).g;
-        col.b = SampleScene(uv + swirlOff - rDirB * ca).b;
-
-        // Subtle sapphire-violet spatial vortex aura
-        float vortexGlow = saturate(fA.r * 1.35f) * vortexEnv * smoothstep(0.10f, 0.78f, rBurst);
-        col += MaybeLinP(float3(0.18f, 0.45f, 0.98f)) * (vortexGlow * 0.22f);
-
         // Smooth transition into deep midnight indigo void (F122 -> F144)
         float darkAmt = smoothstep(0.13f, 0.84f, phaseT);
         col = lerp(col, JceMidnight(col,uv,rDist), darkAmt);
@@ -914,15 +866,11 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         float hFlare=exp(-abs(fromB.y+gap)*185-abs(fromB.x)*2.3f)
                     +0.70f*exp(-abs(fromB.y-gap)*245-abs(fromB.x+0.09f)*3.1f);
         col+=MaybeLinP(float3(0.74f,0.95f,1))*(bars*hFlare+flashEnv*(0.32f*exp(-rBurst*5)+0.13f));
-        float first=exp2(-1550*(pEl-0.184f)*(pEl-0.184f));
-        float second=exp2(-870*(pEl-0.394f)*(pEl-0.394f));
-        float2 base=fromB*float2(aspect,1)-float2(0,0.065f+0.075f*second);
-        float ignition=(first+0.78f*second)*exp(-length(base)*13);
-        col+=MaybeLinP(float3(1,0.71f,0.40f))*ignition*1.72f;
     } else if (phase < 3.5f) {
         // Phase 3: Deep midnight void backdrop (true-3D spatial slashes render right on top!)
         float protect = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
-        col = lerp(JceMidnight(col,skyUv,rDist), JceHold(col,protect), smoothstep(0.83f,1.0f,phaseT));
+        float split=0.17f*smoothstep(0.0f,0.010f,uCutSlip[0].w);
+        col = lerp(JceMidnight(col,skyUv,rDist), JceHold(col,protect), lerp(split,1,smoothstep(0.83f,1.0f,phaseT)));
         col = JceSky(col,skyUv,lerp(0.32f,0.78f,smoothstep(0.83f,1.0f,phaseT)),false);
         float sweep=dot(stormRay,uWave.xyz);
         float light=lightWeight*uWave.w*(0.28f+0.72f*exp2(-4.2f*sweep*sweep));
@@ -935,11 +883,6 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         // The click, glass release, exposure and sky have distinct envelopes.
         float protect=JceProtectWeight(uv,burstCenter,uHiltUvFlag.xy,aspect);
         float shock=smoothstep(0.06f,0.094f,pEl)*(1-smoothstep(0.094f,0.255f,pEl));
-        if (shock>0) {
-            float ca=shock*0.008f*smoothstep(0.1f,0.90f,rDist)*lightWeight;
-            col.r=SampleScene(skyUv+rDir*ca).r;
-            col.b=SampleScene(skyUv-rDir*ca).b;
-        }
         col=lerp(JceHold(col,protect),col,smoothstep(0.095f,0.50f,pEl));
         col=JceSky(col,skyUv,0.78f*(1-smoothstep(0.18f,0.68f,pEl)),false);
         col+=MaybeLinP(float3(0.70f,0.87f,1))*uFxParams.x*(0.052f*shock)*lightWeight;
@@ -972,6 +915,8 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         col = lerp(col, col * MaybeLinP(float3(0.96f, 0.98f, 1.02f)), fade * 0.18f);
     }
 
+    float reflection=bevel*(phase<3.5f ? 1.0f:0.48f);
+    col=col*(1+0.17f*reflection)+MaybeLinP(float3(0.035f,0.070f,0.115f))*max(0,reflection);
     return float4(col, 1.0f);
 }
 )";
@@ -1401,10 +1346,13 @@ struct Strike {
 struct Cut {
     Vec3 n, slip;
     float offset;
+    Vec3 slide{}; // displacement parallel to the image plane per unit of clip W
 };
 struct Fracture {
     Strike strikes[60]{};
     Cut planes[kCuts]{};
+    Vec3 depthAxis{};
+    float originW=0;
 };
 float Ramp(float x) {
     x = std::clamp(x,0.0f,1.0f);
@@ -1440,14 +1388,17 @@ Fracture MakeFracture(uint32_t seed, float atkR, float t, Vec3 eclipseLocal) {
     }
     // The last two waves cleave the earlier strokes. Each plane contains
     // its driving blade; the two half-spaces slide in opposite directions.
-    constexpr int drivers[kCuts] = {3,13,28,48,9,24,44,59};
+    constexpr int drivers[kCuts] = {3,8,38,48,14,24,44,59};
     for (int k=0; k<kCuts; ++k) {
         const auto& blade = field.strikes[drivers[k]];
-        const float lean = (Hash01(seed+701u,k)-0.5f)*0.85f;
-        Vec3 n = VNorm(VAdd(VCross(blade.radial,blade.axis),VMul(blade.radial,lean)));
+        // Pass close to the cast eye so a driving stroke cuts the background
+        // just behind it. A slight stagger preserves parallax and solid shards.
+        const Vec3 eye{0,1.65f,0};
+        const Vec3 anchor=VAdd(eye,VMul(VCross(blade.radial,blade.axis),
+                                         0.64f*(Hash01(seed+701u,k)-0.5f)));
+        Vec3 n=VNorm(VCross(blade.axis,VSub(anchor,blade.mid)));
         // Two strike planes also cross the corona on the 26 m sky shell.
         if (k==0 || k==5) {
-            const Vec3 eye{0,1.65f,0};
             Vec3 target=VAdd(eye,VMul(VNorm(VSub(eclipseLocal,eye)),26.0f));
             target.y += k==0 ? -0.42f : 0.95f;
             n=VNorm(VCross(blade.axis,VSub(target,blade.mid)),n);
@@ -1461,12 +1412,26 @@ Fracture MakeFracture(uint32_t seed, float atkR, float t, Vec3 eclipseLocal) {
     return field;
 }
 float SignedGap(const Cut& c, Vec3 p) { return VDot(c.n,p)-c.offset; }
+// Resolve the tangential slide once per plane. Multiplying it by clip W at
+// each endpoint translates an entire projected segment without changing depth.
+// The perspective divide cancels that W, as in InverseCell. The glass still
+// inherits the physical 3D transform when it breaks free.
+void ProjectCuts(Fracture& field,const RenderFrameSnapshot& snap) {
+    const float* row=snap.viewProj.m[3];
+    field.depthAxis={row[0],row[1],row[2]};
+    field.originW=VDot(field.depthAxis,snap.jce.originWorld)+row[3];
+    const Vec3 fwd=VNorm(field.depthAxis);
+    for(Cut& c:field.planes) {
+        const Vec3 lateral=VSub(c.slip,VMul(fwd,VDot(c.slip,fwd)));
+        c.slide=VMul(lateral,0.075f);
+    }
+}
 // Cayley rotation. Negating the rotation vector gives its exact inverse.
 Vec3 Turn(Vec3 p,Vec3 w) {
     return VAdd(p,VMul(VCross(w,VAdd(p,VCross(w,p))),2.0f/(1.0f+VLenSq(w))));
 }
 struct Motion {
-    Vec3 shift{},turn{};
+    Vec3 shift{},turn{},slide{};
     Vec3 apply(Vec3 p) const { return VAdd(Turn(p,turn),shift); }
 };
 Motion CellMotion(const Fracture& field,Vec3 sample) {
@@ -1474,6 +1439,7 @@ Motion CellMotion(const Fracture& field,Vec3 sample) {
     for(const Cut& c:field.planes) {
         float side=SignedGap(c,sample)<-0.00001f ? -1.0f:1.0f;
         m.shift=VAdd(m.shift,VMul(c.slip,side));
+        m.slide=VAdd(m.slide,VMul(c.slide,side));
         m.turn=VAdd(m.turn,VMul(VCross(c.n,c.slip),side*0.072f));
     }
     return m;
@@ -1496,7 +1462,12 @@ void TraceCut(const Fracture& field, Vec3 a, Vec3 b, Emit emit) {
         float u = edges[j-1], v = edges[j];
         if (v<=u) continue;
         auto cell=CellMotion(field,VAdd(a,VMul(span,(u+v)*0.5f)));
-        emit(u,v,cell.apply(VAdd(a,VMul(span,u))),cell.apply(VAdd(a,VMul(span,v))));
+        auto endpoint=[&](float t) {
+            Vec3 p=VAdd(a,VMul(span,t));
+            float w=VDot(field.depthAxis,p)+field.originW;
+            return VAdd(p,VMul(cell.slide,w));
+        };
+        emit(u,v,endpoint(u),endpoint(v));
     }
 }
 // Attach the centre of each existing shard to its nearest frozen seam.
@@ -1592,7 +1563,7 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
             return VAdd(centre,VMul(VAdd(VMul(tangent,1.46f*x),VAdd(VMul(normal,bend),
                         VMul(forward,-0.24f*x*x))),distance));
         };
-        constexpr int segments=32;
+        constexpr int segments=64;
         for (int s=0; s<segments; ++s) {
             const float a=float(s)/segments, b=std::min(sweep,float(s+1)/segments);
             if (a>=b) break;
@@ -1600,12 +1571,12 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
                 const float l=a+(b-a)*u, h=a+(b-a)*v;
                 const float w0=distance*std::sin(kPi*l)*env, w1=distance*std::sin(kPi*h)*env;
                 Vec3 from=VAdd(orig,p), to=VAdd(orig,q);
-                Push3DRibbonSegment(darkPlanes,from,to,snap.camPos,0.064f*w0,0.064f*w1,l,h,
-                                    0.035f,0.021f,0.12f,0.64f*env);
-                Push3DRibbonSegment(wideHalos,from,to,snap.camPos,0.043f*w0,0.043f*w1,l,h,
-                                    i%2 ? 0.14f:0.48f,0.34f,1.0f,0.64f*env);
-                Push3DRibbonSegment(razorCores,from,to,snap.camPos,0.0038f*w0,0.0038f*w1,l,h,
-                                    0.75f,0.74f,1.0f,0.72f*env);
+                Push3DRibbonSegment(darkPlanes,from,to,snap.camPos,0.022f*w0,0.022f*w1,l,h,
+                                    0.035f,0.021f,0.12f,0.46f*env);
+                Push3DRibbonSegment(wideHalos,from,to,snap.camPos,0.037f*w0,0.037f*w1,l,h,
+                                    i%2 ? 0.14f:0.48f,0.34f,1.0f,0.58f*env);
+                Push3DRibbonSegment(razorCores,from,to,snap.camPos,0.0056f*w0,0.0056f*w1,l,h,
+                                    0.69f,0.78f,1.0f,0.94f*env);
             });
         }
     }
@@ -1620,24 +1591,29 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
         const float flash = 1.0f-Ramp(age/0.17f);
         const float impact=Ramp((t-kSnap)/0.014f)*(1-Ramp((t-kSnap-0.08f)/0.16f));
         const float energy = fade*Ramp(age/0.018f)*(0.60f+0.40f*Hash01(seed+431u,i));
-        const float width = blade.radius*(0.0017f+0.0022f*Hash01(seed+443u,i))*(i%6==2 ? 1.50f:1.0f);
-        const float wake=(i%4==0 ? 1.0f : 0.24f)*(0.34f+0.66f*flash+0.42f*impact);
+        const float width = blade.radius*(0.0022f+0.0014f*Hash01(seed+443u,i))*(i%6==2 ? 1.42f:1.0f);
+        const float wake=(i%4==0 ? 1.0f : 0.37f)*(0.36f+0.64f*flash+0.35f*impact);
         const Vec3 start = VSub(blade.mid,VMul(blade.axis,blade.half));
         const Vec3 end = VAdd(start,VMul(blade.axis,2*blade.half*head));
         TraceCut(field,start,end,[&](float u,float v,Vec3 p,Vec3 q) {
             const Vec3 a=VAdd(orig,p), b=VAdd(orig,q);
+            const float lip=width*(2.6f+2.1f*wake);
+            const float glow=width*(3.1f+6.5f*wake);
             Push3DRibbonSegment(darkPlanes,a,b,snap.camPos,
-                width*(3+22*wake*u),width*(3+22*wake*v),u,v,0.016f,0.018f,0.085f,0.78f*energy);
+                lip,lip,u,v,0.016f,0.018f,0.085f,0.52f*energy);
             Push3DRibbonSegment(wideHalos,a,b,snap.camPos,
-                width*(2+16*wake*u),width*(2+16*wake*v),u,v,0.16f,0.30f,0.97f,energy*wake*0.63f);
+                glow,glow,u,v,0.15f,0.37f,1.0f,energy*wake*0.72f);
             const bool broken=u>0.0f || v<1.0f;
             const float edge=broken ? impact : 0.0f;
             // Short, bright facets are the actual severed ends of the parent
             // stroke. Leave the uninterrupted strokes visible behind them.
-            const float facet=1.0f+edge*(1.0f-Ramp((v-u)/0.26f))*0.86f;
+            const float fraction=1-Ramp((v-u)/0.25f);
+            const float split=broken ? Ramp((t-kSnap)/0.014f):0;
+            const float facet=1+split*(0.54f*fraction-0.12f);
+            const float core=width*facet*(1.0f+0.52f*flash);
             Push3DRibbonSegment(razorCores,a,b,snap.camPos,
-                width*facet*(0.36f+(1.12f+flash)*u),width*facet*(0.36f+(1.12f+flash)*v),u,v,
-                0.71f,0.77f+0.16f*Hash01(seed+101u,i),1.0f,energy*(0.59f+0.31f*flash+0.29f*edge));
+                core,core,u,v,0.53f,0.71f+0.20f*Hash01(seed+101u,i),1.0f,
+                energy*(0.73f+0.24f*flash+0.19f*edge+split*(0.32f*fraction-0.15f)));
         });
         if (age<kDrawTime) {
             const Vec3 trail=VSub(end,VMul(blade.axis,blade.half*std::min(0.44f,2*head)));
@@ -2169,7 +2145,7 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
                 Vec3 burstOrig = {orig.x, orig.y + 0.055f, orig.z};
                 for (int i = 0; i < 44; ++i) {
                     float az   = (static_cast<float>(i) / 44.0f) * 6.283185f + (Hash01(jce.seed + 31u, i) - 0.5f) * 0.14f;
-                    float elev = i%3==0 ? 0.28f+0.67f*Hash01(jce.seed+47u,i)
+                    float elev = i%3==0 ? 0.13f+0.38f*Hash01(jce.seed+47u,i)
                                         : 0.006f+0.026f*Hash01(jce.seed+47u,i);
                     Vec3 dir   = {std::cos(az) * std::cos(elev), std::sin(elev), std::sin(az) * std::cos(elev)};
                     float r0   = 0.55f + 2.8f * bt * Hash01(jce.seed + 59u, i);
@@ -2179,10 +2155,11 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
                     Vec3 p0    = VAdd(burstOrig, VMul(dir, r0));
                     Vec3 p1    = VAdd(burstOrig, VMul(dir, r1));
                     bool magentaShift = (i % 3 == 0);
-                    Push3DRibbonSegment(rays, p0, p1, snap.camPos, w0 * bEnv, w1 * bEnv, 0.0f, 1.0f,
+                    const float taper=magentaShift ? 0.44f:1.0f;
+                    Push3DRibbonSegment(rays, p0, p1, snap.camPos, w0 * bEnv, w1 * bEnv*taper, 0.0f, 1.0f,
                                         magentaShift ? 0.58f : 0.24f,
                                         magentaShift ? 0.62f : 0.88f,
-                                        1.0f, 0.53f * bEnv);
+                                        1.0f, (magentaShift ? 0.32f:0.53f) * bEnv);
                 }
                 FlushRibbons3D(r, snap.viewProj, rays, 5, 0.0f, true, true, r.srvFractal, jce.totalElSec);
             }
@@ -2307,20 +2284,19 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
     if (snap.hasCamera && (cuts || snap.jce.phase==JcePhase::BurstVoid))
         EnsureEclipseWorldAnchor(snap);
     const Vec3 sun=VSub(g_eclipseWorldPos,snap.jce.originWorld);
-    const Fracture field = cuts ? MakeFracture(snap.jce.seed,std::max(8.0f,snap.jce.attackRadius),
-                                               storm ? snap.jce.phaseT : 1.0f,sun) : Fracture{};
+    Fracture field = cuts ? MakeFracture(snap.jce.seed,std::max(8.0f,snap.jce.attackRadius),
+                                         storm ? snap.jce.phaseT : 1.0f,sun) : Fracture{};
+    if (cuts && snap.hasCamera) ProjectCuts(field,snap);
     float eclipse=cuts ? 0.91f:0.0f;
     if (snap.jce.phase==JcePhase::BurstVoid) eclipse=0.91f*Ramp((snap.jce.phaseT-0.35f)/0.55f);
     if (snap.jce.phase==JcePhase::ShatterFin) eclipse*=1-Ramp((snap.jce.phaseElSec-0.08f)/0.32f);
     bool skyInPost=false;
     // 1. Fullscreen Optical Post-Process
     if (g_vsPost && g_psPost && g_cbPost) {
-        ID3D11ShaderResourceView* fracSrv  = r.srvFractal ? r.srvFractal : r.sceneCopySRV;
         ID3D11ShaderResourceView* depthSrv = (r.hasSceneDepth && r.sceneDepthSRV) ? r.sceneDepthSRV
                                            : (r.fallbackDepth ? r.fallbackDepth : r.sceneCopySRV);
-        ID3D11ShaderResourceView* srvs[4]  = {r.sceneCopySRV, fracSrv, depthSrv,
+        ID3D11ShaderResourceView* srvs[4]  = {r.sceneCopySRV, nullptr, depthSrv,
                                                r.beforeDomainSRV ? r.beforeDomainSRV : r.sceneCopySRV};
-        ID3D11SamplerState* samps[2]       = {r.sampClamp, r.sampWrap};
 
         JcePostCB cb{};
         std::memcpy(cb.viewProj, snap.viewProj.m, sizeof(cb.viewProj));
@@ -2377,7 +2353,7 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
             const auto& c=field.planes[k];
             float* p=cb.cutPlane[k]; float* s=cb.cutSlip[k];
             p[0]=c.n.x; p[1]=c.n.y; p[2]=c.n.z; p[3]=c.offset;
-            s[0]=c.slip.x; s[1]=c.slip.y; s[2]=c.slip.z; s[3]=VLenSq(c.slip);
+            s[0]=c.slide.x; s[1]=c.slide.y; s[2]=c.slide.z; s[3]=VLenSq(c.slip);
         }
 
         D3D11_MAPPED_SUBRESOURCE mp{};
@@ -2391,7 +2367,7 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
             r.ctx->PSSetShader(g_psPost, nullptr, 0);
             r.ctx->PSSetConstantBuffers(0, 1, &g_cbPost);
             r.ctx->PSSetShaderResources(0, 4, srvs);
-            r.ctx->PSSetSamplers(0, 2, samps);
+            r.ctx->PSSetSamplers(0, 1, &r.sampClamp);
             r.ctx->IASetInputLayout(nullptr);
             r.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             r.ctx->OMSetBlendState(nullptr, zeroBF, 0xFFFFFFFF);
