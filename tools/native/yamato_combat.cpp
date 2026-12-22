@@ -16,6 +16,7 @@
 #include "yamato_shrine.h"
 #include "yamato_portal.h"
 #include "yamato_portal_engine.h"
+#include "yamato_vfs_coexist.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8093,46 +8094,48 @@ void CopyRenderSnapshot(RenderFrameSnapshot& outSnap) {
         if (!g_vfsLocked && g_state.hooksReady) {
             ULONGLONG instMs = g_installDoneTickMs.load(std::memory_order_acquire);
             if (instMs != 0 && nowMs >= instMs && (nowMs - instMs) >= 2500ULL && (st >= 1 || liveHasPlayer)) {
-                if (!g_fnFsExists) {
-                    HMODULE hFs = GetModuleHandleA("filesystem_x64_rwdi.dll");
-                    if (hFs) {
-                        g_fnFsExists = reinterpret_cast<FnFsExists>(
-                            reinterpret_cast<void*>(GetProcAddress(hFs, "?exists@fs@@YA_NPEBD@Z")));
-                    }
-                }
-                if (!g_fnFsExists) {
-                    g_vfsLocked = true;
-                    LogMsg("VfsMountCheck: skipped (filesystem_x64_rwdi.dll!fs::exists unavailable)");
-                } else if (g_vfsProbeAttempts == 0 ||
-                           (nowMs >= g_vfsLastProbeMs && (nowMs - g_vfsLastProbeMs) >= 2000ULL)) {
-                    ++g_vfsProbeAttempts;
-                    g_vfsLastProbeMs = nowMs;
-
-                    const bool yamatoMounted = g_fnFsExists("data/scripts/audio/dmc5_snd_groups.scr");
-                    const bool mgrrLoaded    = IsLocalMgrrProxyDllLoaded();
-                    const bool mgrrMounted   = mgrrLoaded
-                        ? g_fnFsExists("data/scripts/audio/mgrr_snd_groups.scr")
-                        : false;
-                    const bool yamatoMissing = !yamatoMounted;
-                    const bool mgrrMissing   = mgrrLoaded && !mgrrMounted;
-
-                    g_vfsCheckDone     = true;
-                    g_vfsYamatoMissing = yamatoMissing;
-                    g_vfsMgrrMissing   = mgrrMissing;
-
-                    if (!yamatoMissing && !mgrrMissing) {
+                if (g_vfsProbeAttempts == 0 ||
+                    (nowMs >= g_vfsLastProbeMs && (nowMs - g_vfsLastProbeMs) >= 2000ULL)) {
+                    const bool mgrrLoaded = IsLocalMgrrProxyDllLoaded();
+                    const YamatoVfsCoexist::LiveScriptProbe probe = YamatoVfsCoexist::ProbeLiveVfs(mgrrLoaded);
+                    if (!probe.checked) {
                         g_vfsLocked = true;
-                        LogMsg("VfsMountCheck: yamatoMounted=%d mgrrLoaded=%d mgrrMounted=%d",
-                               yamatoMounted ? 1 : 0, mgrrLoaded ? 1 : 0, mgrrMounted ? 1 : 0);
-                        g_vfsLogged = true;
+                        LogMsg("VfsMountCheck: skipped (filesystem_x64_rwdi.dll APIs unavailable)");
                     } else {
-                        if (!g_vfsLogged) {
-                            LogMsg("VfsMountCheck: yamatoMounted=%d mgrrLoaded=%d mgrrMounted=%d",
-                                   yamatoMounted ? 1 : 0, mgrrLoaded ? 1 : 0, mgrrMounted ? 1 : 0);
-                            g_vfsLogged = true;
-                        }
-                        if (g_vfsProbeAttempts >= 3) {
+                        ++g_vfsProbeAttempts;
+                        g_vfsLastProbeMs = nowMs;
+
+                        const bool yamatoMounted = probe.yamatoSndGrp && probe.yamatoInvDef && probe.yamatoValidId;
+                        const bool mgrrMounted   = mgrrLoaded
+                            ? (probe.mgrrSndGrp && probe.mgrrInvDef && probe.mgrrValidId)
+                            : false;
+                        const bool yamatoMissing = !yamatoMounted;
+                        const bool mgrrMissing   = mgrrLoaded && !mgrrMounted;
+
+                        g_vfsCheckDone     = true;
+                        g_vfsYamatoMissing = yamatoMissing;
+                        g_vfsMgrrMissing   = mgrrMissing;
+
+                        if (!yamatoMissing && !mgrrMissing) {
                             g_vfsLocked = true;
+                            LogMsg("VfsMountCheck: yamatoMounted=%d (snd=%d inv=%d ids=%d) mgrrLoaded=%d mgrrMounted=%d (snd=%d inv=%d ids=%d) coexistHook=%d fired=%d overlay=%d",
+                                   yamatoMounted ? 1 : 0, probe.yamatoSndGrp ? 1 : 0, probe.yamatoInvDef ? 1 : 0, probe.yamatoValidId ? 1 : 0,
+                                   mgrrLoaded ? 1 : 0,
+                                   mgrrMounted ? 1 : 0, probe.mgrrSndGrp ? 1 : 0, probe.mgrrInvDef ? 1 : 0, probe.mgrrValidId ? 1 : 0,
+                                   probe.hookInstalled ? 1 : 0, probe.hookFired ? 1 : 0, probe.overlayMounted ? 1 : 0);
+                            g_vfsLogged = true;
+                        } else {
+                            if (!g_vfsLogged) {
+                                LogMsg("VfsMountCheck: yamatoMounted=%d (snd=%d inv=%d ids=%d) mgrrLoaded=%d mgrrMounted=%d (snd=%d inv=%d ids=%d) coexistHook=%d fired=%d overlay=%d",
+                                       yamatoMounted ? 1 : 0, probe.yamatoSndGrp ? 1 : 0, probe.yamatoInvDef ? 1 : 0, probe.yamatoValidId ? 1 : 0,
+                                       mgrrLoaded ? 1 : 0,
+                                       mgrrMounted ? 1 : 0, probe.mgrrSndGrp ? 1 : 0, probe.mgrrInvDef ? 1 : 0, probe.mgrrValidId ? 1 : 0,
+                                       probe.hookInstalled ? 1 : 0, probe.hookFired ? 1 : 0, probe.overlayMounted ? 1 : 0);
+                                g_vfsLogged = true;
+                            }
+                            if (g_vfsProbeAttempts >= 3) {
+                                g_vfsLocked = true;
+                            }
                         }
                     }
                 }

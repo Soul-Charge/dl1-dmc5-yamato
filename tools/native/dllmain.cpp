@@ -9,6 +9,7 @@
 #include "yamato_combat.h"
 #include "yamato_progression.h"
 #include "yamato_renderer.h"
+#include "yamato_vfs_coexist.h"
 
 extern "C" {
 FARPROC g_acmProcs[42] = {};
@@ -70,6 +71,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
 
     LogInit(gameDir);
     LogMsg("Loaded via msacm32.dll proxy in: %s", gameDir);
+    YamatoVfsCoexist::InstallEarlyHook(gameDir);
     LoadConfig();
 
     // Wait for engine_x64_rwdi.dll, gamedll_x64_rwdi.dll, and rd3d11_x64_rwdi.dll
@@ -166,6 +168,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpvReserved) {
             if (!isProcessTerm) {
                 YamatoRenderer::Uninstall();
                 YamatoCombat::Uninstall();
+                YamatoVfsCoexist::UninstallEarlyHook();
             }
             YamatoProgression::FlushAndShutdown(isProcessTerm);
             LogFlushAndShutdown(isProcessTerm);

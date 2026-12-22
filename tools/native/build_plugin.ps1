@@ -19,6 +19,7 @@ $srcs = @(
     (Join-Path $here "yamato_portal.cpp"),
     (Join-Path $here "yamato_shrine.cpp"),
     (Join-Path $here "yamato_scabbard.cpp"),
+    (Join-Path $here "yamato_vfs_coexist.cpp"),
     (Join-Path $here "msacm32.def")
 )
 
