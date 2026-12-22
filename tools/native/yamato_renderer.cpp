@@ -1088,7 +1088,13 @@ ID3D11Resource*           g_gbufDepthRes       = nullptr;
 UINT                      g_lastBoundNumViews  = 0;
 UINT                      g_dsvDrawCount       = 0;
 bool                      g_lastWasBackBuffer  = false;
-bool                      g_sawBackBufferFrame = false;
+// A backbuffer bind can precede the G-buffer. Only the current binding
+// determines whether we may track scene draws, never an earlier bind.
+struct DepthFrameTrace {
+    UINT binds = 0, backBuffers = 0, candidates = 0, attempts = 0;
+    UINT width = 0, height = 0, format = 0;
+};
+DepthFrameTrace g_depthTrace{};
 bool                      g_dsvDrawnSinceClear = false;
 bool                      g_inOurRender        = false;
 bool                      g_hasCompositedDepth = false;
@@ -1239,7 +1245,7 @@ void ResetFrameDepthTracking() {
     g_dsvDrawnSinceClear = false;
     g_dsvDrawCount       = 0;
     g_lastWasBackBuffer  = false;
-    g_sawBackBufferFrame = false;
+    g_depthTrace = {};
     g_lastBoundNumViews  = 0;
     SafeRelease(g_lastSceneDSV);
     SafeRelease(g_gbufDepthRes);
@@ -1444,6 +1450,7 @@ void LookupDsvClear(ID3D11DepthStencilView* pDSV, float& outDepth, uint32_t& out
 
 void CaptureDepthSnapshot(ID3D11DepthStencilView* pDSV, UINT numViews, UINT drawCount) {
     if (!g_dev || !g_ctx || !pDSV) return;
+    ++g_depthTrace.attempts;
     ID3D11Texture2D* srcTex = nullptr;
     D3D11_TEXTURE2D_DESC sDesc{};
     if (!IsFullScreenSceneDepth(pDSV, &srcTex, sDesc) || !srcTex) return;
@@ -1609,7 +1616,8 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
     ID3D11DeviceContext* ctx, UINT numViews, ID3D11RenderTargetView* const* ppRTVs, ID3D11DepthStencilView* pDSV) {
     if (!g_inOurRender && ctx == g_ctx) {
         bool isBB = (numViews >= 1 && ppRTVs && ppRTVs[0] && IsBackBufferRTV(ppRTVs[0]));
-        if (isBB) g_sawBackBufferFrame = true;
+        ++g_depthTrace.binds;
+        if (isBB) ++g_depthTrace.backBuffers;
 
         if (g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
             if (pDSV != g_lastSceneDSV || (g_lastBoundNumViews >= 2 && numViews <= 1)) {
@@ -1621,9 +1629,11 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
             }
         }
 
-        if (!isBB && !g_sawBackBufferFrame && pDSV) {
+        if (!isBB && pDSV) {
             D3D11_TEXTURE2D_DESC td{};
             if (IsFullScreenSceneDepth(pDSV, nullptr, td)) {
+                ++g_depthTrace.candidates;
+                g_depthTrace.format = static_cast<UINT>(td.Format);
                 if (pDSV != g_lastSceneDSV) {
                     SafeRelease(g_lastSceneDSV);
                     g_lastSceneDSV = pDSV;
@@ -1644,6 +1654,10 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
                 g_lastBoundNumViews = numViews;
                 g_lastWasBackBuffer = false;
             } else {
+                if (td.Width > g_depthTrace.width && td.Width <= UINT(g_screenW)) {
+                    g_depthTrace.width = td.Width;
+                    g_depthTrace.height = td.Height;
+                }
                 SafeRelease(g_lastSceneDSV);
                 g_dsvDrawnSinceClear = false;
                 g_dsvDrawCount       = 0;
@@ -1666,7 +1680,7 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
 void STDMETHODCALLTYPE Hook_ClearDepthStencilView(
     ID3D11DeviceContext* ctx, ID3D11DepthStencilView* pDSV, UINT flags, FLOAT depth, UINT8 stencil) {
     if (!g_inOurRender && ctx == g_ctx && pDSV && (flags & D3D11_CLEAR_DEPTH)) {
-        if (!g_sawBackBufferFrame && pDSV == g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
+        if (pDSV == g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
             CaptureDepthSnapshot(pDSV, g_lastBoundNumViews, g_dsvDrawCount);
         }
         RecordDsvClear(pDSV, depth);
@@ -1870,6 +1884,10 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
         }
     }
 
+    // Even if the probe rejected all inputs, subsequent world passes need
+    // the full viewport, not the 16x9 diagnostic viewport.
+    D3D11_VIEWPORT fullVP{0.0f, 0.0f, g_screenW, g_screenH, 0.0f, 1.0f};
+    if (needProbe) g_ctx->RSSetViewports(1, &fullVP);
     if (!g_depthProfileValid) return false;
 
     DepthCompCBData cb{};
@@ -1895,7 +1913,6 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
     }
 
     const FLOAT zeroBlend[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    D3D11_VIEWPORT fullVP{0.0f, 0.0f, g_screenW, g_screenH, 0.0f, 1.0f};
     g_ctx->RSSetViewports(1, &fullVP);
     g_ctx->ClearDepthStencilView(g_workingDSV, D3D11_CLEAR_DEPTH, 1.0f, 0);
     g_ctx->OMSetBlendState(nullptr, zeroBlend, 0xFFFFFFFF);
@@ -4114,6 +4131,7 @@ YamatoJceVfx::SharedResources BuildJceSharedResources(ID3D11DepthStencilView* ac
     r.screenH       = g_screenH;
     r.rtvIsSrgb     = g_rtvIsSrgb;
     r.hasSceneDepth = g_hasCompositedDepth;
+    r.hasOccluders = activeDSV && (g_hasCompositedDepth || g_hasDepthFallback);
     return r;
 }
 
@@ -4570,7 +4588,7 @@ void RenderFrame(IDXGISwapChain* sc) {
 
     g_inOurRender = true;
     // Capture any still-bound scene DSV before saving/modifying DX11 state
-    if (g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer && !g_sawBackBufferFrame) {
+    if (g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
         CaptureDepthSnapshot(g_lastSceneDSV, g_lastBoundNumViews, g_dsvDrawCount);
     }
 
@@ -4885,6 +4903,29 @@ void RenderFrame(IDXGISwapChain* sc) {
             }
         }
 
+        if (hasJce) {
+            static uint32_t lastSeed = 0;
+            static int lastPath = -1;
+            static unsigned changes = 0;
+            if (lastSeed != snap.jce.seed) {
+                lastSeed = snap.jce.seed;
+                lastPath = -1;
+                changes = 0;
+            }
+            int path = g_hasCompositedDepth ? 2 : (g_hasDepthFallback ? 1 : 0);
+            if (path != lastPath && changes < 4) {
+                lastPath = path;
+                ++changes;
+                unsigned mask = 0;
+                for (int k = 0; k < MAX_DEPTH_SNAPS; ++k)
+                    if (g_hasDepthSnap[k]) mask |= 1u << k;
+                LogMsg("JCE Depth path=%s binds=%u bb=%u candidates=%u fmt=%u rejected=%ux%u attempts=%u slots=%x profile=%d eyeAboveOrigin=%.3f",
+                       path == 2 ? "composite" : (path == 1 ? "hardware" : "empty"),
+                       g_depthTrace.binds, g_depthTrace.backBuffers, g_depthTrace.candidates,
+                       g_depthTrace.format, g_depthTrace.width, g_depthTrace.height,
+                       g_depthTrace.attempts, mask, int(g_depthProfileValid), snap.camPos.y - snap.jce.originWorld.y);
+            }
+        }
         // Conditional BackBuffer GrabPass (before drawing any spheres/shards!)
         bool grabPassReady = false;
         if (hasSpheres && g_vfxGpuReady && g_sceneCopyTex && g_sceneCopySRV) {
