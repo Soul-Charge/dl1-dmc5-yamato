@@ -34,6 +34,8 @@
 
 ## 本地完整复现构建流水线
 
+在 DL1-ModDev 工作区内更新本机插件时，从工作区根目录运行 `pwsh -File tools/yamato/Deploy-Yamato.ps1 -GameRoot "<游戏目录>"`。它会核对整合历史，从已提交的原生源码构建，校验 DLL 并保留上一版。下方独立编译命令保留给本地测试和打包，日志标记为 `YamatoBuild revision=local`。
+
 ```powershell
 # 1. 编译多模组无损增量补丁器 dist/yamato_patcher.exe 与原生插件 dist/msacm32.dll
 powershell -ExecutionPolicy Bypass -File tools/patcher/build_patcher.ps1

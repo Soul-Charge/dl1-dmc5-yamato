@@ -11,6 +11,12 @@
 #include "yamato_renderer.h"
 #include "yamato_vfs_coexist.h"
 
+#ifndef YAMATO_BUILD_REV
+#define YAMATO_BUILD_REV local
+#endif
+#define YAMATO_STRINGIFY_IMPL(x) #x
+#define YAMATO_STRINGIFY(x) YAMATO_STRINGIFY_IMPL(x)
+
 extern "C" {
 FARPROC g_acmProcs[42] = {};
 }
@@ -72,6 +78,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     LogInit(gameDir);
     LogMsg("Loaded via msacm32.dll proxy in: %s", gameDir);
     YamatoVfsCoexist::InstallEarlyHook(gameDir);
+    LogMsg("YamatoBuild revision=" YAMATO_STRINGIFY(YAMATO_BUILD_REV));
     LoadConfig();
 
     // Wait for engine_x64_rwdi.dll, gamedll_x64_rwdi.dll, and rd3d11_x64_rwdi.dll
