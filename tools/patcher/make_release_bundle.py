@@ -118,7 +118,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dist-dir", default=str(REPO_ROOT / "dist"))
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "release"))
-    ap.add_argument("--version", default="0.6.4")
+    ap.add_argument("--version", default="0.7.0")
     args = ap.parse_args()
 
     dist_dir = Path(args.dist_dir)
