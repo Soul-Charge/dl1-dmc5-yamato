@@ -233,12 +233,17 @@ float4 PS_JceDomain(PS_IN i) : SV_TARGET {
         float d = v - (0.56f + curl + 0.10f*(silk.r-0.5f));
         float pulse = saturate(0.48f + 0.26f*sin(3*angle + t*2) + 0.53f*silk.g);
         float core = exp2(-d*d*145.0f) * (0.28f + 0.72f*pulse);
-        float wake = exp2(-d*d*12.0f) * (0.22f + 0.53f*silk.r + 0.48f*fine.g);
+        // Peel a narrow filament off the inside of the same moving contour.
+        float fold = 0.5f + 0.5f*sin(7*angle - 2.3f*t + 2.0f*silk.g);
+        float offset = d + 0.055f + 0.105f*fold + 0.03f*(fine.r-0.5f);
+        float thread = exp2(-offset*offset*640.0f) * fold * (0.38f + 0.62f*fine.g);
+        float wake = exp2(-d*d*12.0f) * (0.16f + 0.49f*silk.r + 0.45f*fine.g);
         float envelope = smoothstep(0,0.16f,v)*(1-smoothstep(0.81f,1,v));
         float3 col = lerp(MaybeLin(float3(0.15f,0.44f,0.98f)),
                           MaybeLin(float3(0.31f,0.93f,1)), pulse);
         col = lerp(col,MaybeLin(float3(0.83f,0.99f,1)),core) * uTintColor.w;
-        return float4(col, saturate((core*0.53f + wake*0.62f)*envelope*uParams0.y)*coverage);
+        col = lerp(col,MaybeLin(float3(0.48f,0.57f,1))*uTintColor.w,thread*0.56f);
+        return float4(col, saturate((core*0.53f + wake*0.62f + thread*0.28f)*envelope*uParams0.y)*coverage);
     } else if (mode < 1.5f) {
         // Mode 1: True Radial Aurora Fluid Stream Wave (F011-F028! High-freq angular fractal stretched radially!)
         float2 f1 = SampleFractalTopHalf(float2(u * 12.0f + t * 0.12f, v * 0.55f - t * 2.60f));
@@ -261,7 +266,13 @@ float4 PS_JceDomain(PS_IN i) : SV_TARGET {
         col *= uTintColor.w;
 
         float radialEnv = smoothstep(0.0f, 0.08f, v) * (1.0f - smoothstep(0.72f, 1.0f, v));
-        float a = saturate((0.22f + 0.85f * radialSilk + 0.30f * brightCore) * radialEnv * uParams0.y);
+        // Broad flowing gaps between bright filaments. Integer angular
+        // frequencies keep both sides of the atan2 seam in phase.
+        float angle = u * 6.2831853f;
+        float sweep = sin(9*angle + 3.1f*v - 1.9f*t + 1.4f*f3.g);
+        float flow = smoothstep(-0.72f,0.80f,sweep + 0.38f*cos(17*angle - 4*v + 2.7f*t));
+        float veil = (0.14f + 0.88f*radialSilk) * lerp(0.56f,1.0f,flow);
+        float a = saturate((veil + 0.35f*brightCore) * radialEnv * uParams0.y);
         return float4(col, a * coverage);
     } else if (mode < 2.5f) {
         // Mode 2: Ground-skimming rolling ice-mist wave ring (F004-F008! Volumetric mist wave, NO zigzag line!)
@@ -741,9 +752,9 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
             col = lerp(zoomed, prism, 0.65f);
 
             // Soft aurora halo bloom concentrated near burst origin -> magenta outer rim
-            float coreGlow = exp(-rBurst * 2.2f) * burstEnv;
+            float coreGlow = exp(-rBurst * 3.1f) * burstEnv;
             float ringGlow = exp(-pow((rBurst - 0.45f * saturate(pEl / 0.45f) - 0.12f) * 4.5f, 2.0f)) * burstEnv;
-            col += MaybeLinP(float3(0.42f, 0.90f, 1.00f)) * (coreGlow * 0.34f);
+            col += MaybeLinP(float3(0.42f, 0.90f, 1.00f)) * (coreGlow * 0.27f);
             col += MaybeLinP(float3(0.76f, 0.32f, 0.88f)) * (ringGlow * 0.18f);
         }
 
