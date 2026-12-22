@@ -23,7 +23,7 @@ $ErrorActionPreference = "Stop"
 $ModVersion = "__YAMATO_VERSION__"
 # 拆开占位符，避免打包器全局替换时连判断条件也一起改写。
 if ([string]::IsNullOrWhiteSpace($ModVersion) -or $ModVersion -eq ('__YAMATO_' + 'VERSION__')) {
-    $ModVersion = "0.6.4"
+    $ModVersion = "0.7.0"
 }
 
 if ([string]::IsNullOrWhiteSpace($UiLang)) {
