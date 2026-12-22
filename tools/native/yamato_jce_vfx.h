@@ -19,6 +19,7 @@ struct SharedResources {
     ID3D11RenderTargetView*   rtv           = nullptr;
     ID3D11DepthStencilView*   activeDSV     = nullptr;
     ID3D11ShaderResourceView* sceneCopySRV  = nullptr;
+    ID3D11ShaderResourceView* beforeDomainSRV = nullptr;
     ID3D11ShaderResourceView* sceneDepthSRV = nullptr;
     ID3D11ShaderResourceView* fallbackDepth = nullptr;
 

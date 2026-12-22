@@ -551,6 +551,7 @@ cbuffer JcePostCB : register(b0) {
 Texture2D g_sceneTex      : register(t0);
 Texture2D g_fractalTex    : register(t1);
 Texture2D g_sceneDepthTex : register(t2);
+Texture2D g_beforeDomain : register(t3);
 SamplerState g_sampClamp : register(s0);
 SamplerState g_sampWrap  : register(s1);
 
@@ -686,6 +687,18 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float2 rDir   = (rDist > 1e-4f) ? normalize(fromC) : float2(1.0f, 0.0f);
 
     float3 col = SampleScene(uv);
+    // A read-only DSV cannot occlude a fullscreen post pass. Restore the
+    // original near geometry before the charge/burst optics touch it.
+    if (phase < 2.5f && uFxParams.w > 0.5f) {
+        int3 pixel = int3(i.pos.xy, 0);
+        float z = g_sceneDepthTex.Load(pixel).r;
+        float4 h = mul(uInvViewProj, float4(uv*float2(2,-2)+float2(-1,1),z,1));
+        if (z >= 0 && z < 1 && h.w > 1e-6f) {
+            float3 delta = h.xyz / h.w - uCamPosOriginU.xyz;
+            if (dot(delta,delta) < 1.15f*1.15f)
+                return float4(g_beforeDomain.Load(pixel).rgb,1);
+        }
+    }
     // Keep a single sample per pixel. Fade the displacement at the lens and
     // frame boundaries rather than blending two copies of a shifted object.
     if (phase>2.5f && phase<4.5f && uHiltUvFlag.w>0.5f) {
@@ -2145,7 +2158,8 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
         ID3D11ShaderResourceView* fracSrv  = r.srvFractal ? r.srvFractal : r.sceneCopySRV;
         ID3D11ShaderResourceView* depthSrv = (r.hasSceneDepth && r.sceneDepthSRV) ? r.sceneDepthSRV
                                            : (r.fallbackDepth ? r.fallbackDepth : r.sceneCopySRV);
-        ID3D11ShaderResourceView* srvs[3]  = {r.sceneCopySRV, fracSrv, depthSrv};
+        ID3D11ShaderResourceView* srvs[4]  = {r.sceneCopySRV, fracSrv, depthSrv,
+                                               r.beforeDomainSRV ? r.beforeDomainSRV : r.sceneCopySRV};
         ID3D11SamplerState* samps[2]       = {r.sampClamp, r.sampWrap};
 
         JcePostCB cb{};
@@ -2202,7 +2216,7 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
             r.ctx->VSSetShader(g_vsPost, nullptr, 0);
             r.ctx->PSSetShader(g_psPost, nullptr, 0);
             r.ctx->PSSetConstantBuffers(0, 1, &g_cbPost);
-            r.ctx->PSSetShaderResources(0, 3, srvs);
+            r.ctx->PSSetShaderResources(0, 4, srvs);
             r.ctx->PSSetSamplers(0, 2, samps);
             r.ctx->IASetInputLayout(nullptr);
             r.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -2211,8 +2225,8 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
             r.ctx->RSSetState(r.rsNoCull);
             r.ctx->Draw(3, 0);
 
-            ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
-            r.ctx->PSSetShaderResources(0, 3, nullSrvs);
+            ID3D11ShaderResourceView* nullSrvs[4] = {};
+            r.ctx->PSSetShaderResources(0, 4, nullSrvs);
         }
     }
 
