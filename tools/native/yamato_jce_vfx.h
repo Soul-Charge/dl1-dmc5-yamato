@@ -19,6 +19,7 @@ struct SharedResources {
     ID3D11RenderTargetView*   rtv           = nullptr;
     ID3D11DepthStencilView*   activeDSV     = nullptr;
     ID3D11ShaderResourceView* sceneCopySRV  = nullptr;
+    ID3D11ShaderResourceView* beforeDomainSRV = nullptr;
     ID3D11ShaderResourceView* sceneDepthSRV = nullptr;
     ID3D11ShaderResourceView* fallbackDepth = nullptr;
 
@@ -62,6 +63,7 @@ struct SharedResources {
     float                     screenH       = 1080.0f;
     bool                      rtvIsSrgb     = false;
     bool                      hasSceneDepth = false;
+    bool                      hasOccluders = false; // includes hardware-only scene DSV
 };
 
 bool Init(ID3D11Device* dev, FnD3DCompile fnCompile);

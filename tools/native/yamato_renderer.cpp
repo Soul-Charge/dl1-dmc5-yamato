@@ -19,6 +19,7 @@
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1088,7 +1089,21 @@ ID3D11Resource*           g_gbufDepthRes       = nullptr;
 UINT                      g_lastBoundNumViews  = 0;
 UINT                      g_dsvDrawCount       = 0;
 bool                      g_lastWasBackBuffer  = false;
-bool                      g_sawBackBufferFrame = false;
+// A backbuffer bind can precede the G-buffer. Only the current binding
+// determines whether we may track scene draws, never an earlier bind.
+struct DepthFrameTrace {
+    UINT binds = 0, backBuffers = 0, candidates = 0, attempts = 0;
+    UINT width = 0, height = 0, format = 0;
+    UINT transitions = 0;
+};
+DepthFrameTrace g_depthTrace{};
+// Lifetime counters survive Present, skipped overlay frames and ResizeBuffers.
+// Keep other contexts out of the per-frame state (including deferred contexts).
+struct DepthAudit {
+    std::atomic<unsigned> other{0};
+    unsigned own = 0, external = 0, clears = 0, resets = 0, frames = 0;
+};
+DepthAudit g_depthAudit;
 bool                      g_dsvDrawnSinceClear = false;
 bool                      g_inOurRender        = false;
 bool                      g_hasCompositedDepth = false;
@@ -1130,6 +1145,8 @@ ID3D11Buffer*             g_cbCol3D      = nullptr;
 // DMC5 BackBuffer GrabPass Refraction Sphere & 3D Glass Debris & Capcom-Textured VFX
 ID3D11Texture2D*          g_sceneCopyTex = nullptr;
 ID3D11ShaderResourceView* g_sceneCopySRV = nullptr;
+ID3D11Texture2D*          g_beforeDomain = nullptr;
+ID3D11ShaderResourceView* g_beforeDomainSRV = nullptr;
 DXGI_FORMAT               g_bbFormat     = DXGI_FORMAT_R8G8B8A8_UNORM;
 UINT                      g_bbSampleCnt  = 1;
 bool                      g_rtvIsSrgb    = false;
@@ -1230,6 +1247,7 @@ FnD3DCompile ResolveD3DCompile() {
 }
 
 void ResetFrameDepthTracking() {
+    ++g_depthAudit.resets;
     for (int i = 0; i < MAX_DEPTH_SNAPS; ++i) {
         g_hasDepthSnap[i] = false;
         g_depthSnapMeta[i] = DepthSnapMeta{};
@@ -1239,7 +1257,7 @@ void ResetFrameDepthTracking() {
     g_dsvDrawnSinceClear = false;
     g_dsvDrawCount       = 0;
     g_lastWasBackBuffer  = false;
-    g_sawBackBufferFrame = false;
+    g_depthTrace = {};
     g_lastBoundNumViews  = 0;
     SafeRelease(g_lastSceneDSV);
     SafeRelease(g_gbufDepthRes);
@@ -1256,6 +1274,8 @@ void ReleaseRenderTargets() {
     SafeRelease(g_depthTex);
     SafeRelease(g_sceneCopySRV);
     SafeRelease(g_sceneCopyTex);
+    SafeRelease(g_beforeDomainSRV);
+    SafeRelease(g_beforeDomain);
     for (int i = 0; i < MAX_DEPTH_SNAPS; ++i) {
         SafeRelease(g_depthSnapSRV[i]);
         SafeRelease(g_depthSnapTex[i]);
@@ -1274,21 +1294,7 @@ void ReleaseRenderTargets() {
     SafeRelease(g_workingDepthTex);
 }
 
-void UninstallDeviceContextHooks() {
-    if (g_ctxVtableHooked && g_ctxVtbl) {
-        DWORD oldProt = 0;
-        if (VirtualProtect(&g_ctxVtbl[12], sizeof(void*) * 44, PAGE_READWRITE, &oldProt)) {
-            if (g_origDrawIndexed) g_ctxVtbl[12] = reinterpret_cast<void*>(g_origDrawIndexed);
-            if (g_origDraw)        g_ctxVtbl[13] = reinterpret_cast<void*>(g_origDraw);
-            if (g_origDrawIdxInst) g_ctxVtbl[20] = reinterpret_cast<void*>(g_origDrawIdxInst);
-            if (g_origDrawInst)    g_ctxVtbl[21] = reinterpret_cast<void*>(g_origDrawInst);
-            if (g_origOMSetRT)     g_ctxVtbl[33] = reinterpret_cast<void*>(g_origOMSetRT);
-            if (g_origClearDSV)    g_ctxVtbl[53] = reinterpret_cast<void*>(g_origClearDSV);
-            VirtualProtect(&g_ctxVtbl[12], sizeof(void*) * 44, oldProt, &oldProt);
-        }
-        g_ctxVtableHooked = false;
-    }
-}
+void UninstallDeviceContextHooks();
 
 void ReleaseAllResources() {
     UninstallDeviceContextHooks();
@@ -1442,12 +1448,10 @@ void LookupDsvClear(ID3D11DepthStencilView* pDSV, float& outDepth, uint32_t& out
     }
 }
 
-void CaptureDepthSnapshot(ID3D11DepthStencilView* pDSV, UINT numViews, UINT drawCount) {
-    if (!g_dev || !g_ctx || !pDSV) return;
-    ID3D11Texture2D* srcTex = nullptr;
-    D3D11_TEXTURE2D_DESC sDesc{};
-    if (!IsFullScreenSceneDepth(pDSV, &srcTex, sDesc) || !srcTex) return;
-
+// Takes one reference from the caller. A texture observed at Present may
+// no longer have a bound DSV, so its clear direction must be probed.
+void CopyDepthCandidate(ID3D11Texture2D* srcTex, const D3D11_TEXTURE2D_DESC& sDesc,
+                        ID3D11DepthStencilView* pDSV, UINT numViews, UINT drawCount) {
     DXGI_FORMAT typelessFmt = DXGI_FORMAT_UNKNOWN, srvFmt = DXGI_FORMAT_UNKNOWN, dsvFmt = DXGI_FORMAT_UNKNOWN;
     if (!ResolveDepthFormats(sDesc.Format, typelessFmt, srvFmt, dsvFmt)) {
         srcTex->Release();
@@ -1456,12 +1460,27 @@ void CaptureDepthSnapshot(ID3D11DepthStencilView* pDSV, UINT numViews, UINT draw
 
     float clearD = -1.0f;
     uint32_t clearSeq = 0;
-    LookupDsvClear(pDSV, clearD, clearSeq);
+    if (pDSV) LookupDsvClear(pDSV, clearD, clearSeq);
     ID3D11Resource* srcRes = static_cast<ID3D11Resource*>(srcTex);
 
     int slot = -1;
+    // Draw/Clear callbacks may be absent. Preserve an early scene pass and
+    // a later forward pass even if both reuse the very same depth texture.
+    // Slots 0/1 are reserved for MRT, 2/3 for other full resolution passes.
+    // Only the sampled depth grid can qualify a slot for compositing.
+    const bool transition = pDSV && drawCount == 0;
+    if (transition) {
+        const int first = numViews >= 2 ? 0 : 2;
+        slot = g_hasDepthSnap[first] ? first + 1 : first;
+        if (g_hasDepthSnap[slot] || sDesc.SampleDesc.Count != g_bbSampleCnt ||
+            sDesc.MipLevels != 1) {
+            srcTex->Release();
+            return;
+        }
+        ++g_depthTrace.transitions;
+    }
     // Reuse existing slot if the same underlying resource wasn't cleared between passes (e.g. GBuffer -> 1P forward)
-    for (int i = 0; i < MAX_DEPTH_SNAPS; ++i) {
+    for (int i = 0; !transition && i < MAX_DEPTH_SNAPS; ++i) {
         if (g_hasDepthSnap[i] && g_depthSnapMeta[i].srcRes == srcRes && g_depthSnapMeta[i].clearSeq == clearSeq) {
             slot = i;
             break;
@@ -1532,7 +1551,7 @@ void CaptureDepthSnapshot(ID3D11DepthStencilView* pDSV, UINT numViews, UINT draw
         g_depthSnapMeta[slot].clearSeq   = clearSeq;
         g_depthSnapMeta[slot].srcFmt     = sDesc.Format;
         g_depthSnapMeta[slot].samples    = sDesc.SampleDesc.Count;
-    } else if (sDesc.SampleDesc.Count == g_bbSampleCnt && !g_hasDepthFallback) {
+    } else if (pDSV && !transition && sDesc.SampleDesc.Count == g_bbSampleCnt && !g_hasDepthFallback) {
         if (!g_depthFallbackTex || g_depthFallbackFmt != sDesc.Format || g_depthFallbackSmp != sDesc.SampleDesc.Count) {
             SafeRelease(g_depthFallbackDSV);
             SafeRelease(g_depthFallbackTex);
@@ -1565,13 +1584,227 @@ void CaptureDepthSnapshot(ID3D11DepthStencilView* pDSV, UINT numViews, UINT draw
 
     if (!g_loggedDepthCapture && (g_hasDepthSnap[slot] || g_hasDepthFallback)) {
         g_loggedDepthCapture = true;
-        LogMsg("DX11 SceneDepth hook captured slot=%d: %ux%u srcFmt=%u typeless=%u msaa=%u srv=%d nViews=%u draws=%u clr=%.2f",
+        LogMsg("DX11 SceneDepth captured slot=%d: %ux%u srcFmt=%u typeless=%u msaa=%u srv=%d nViews=%u draws=%u clr=%.2f",
                slot, sDesc.Width, sDesc.Height, static_cast<unsigned>(sDesc.Format),
                static_cast<unsigned>(typelessFmt), sDesc.SampleDesc.Count,
                g_depthSnapSRV[slot] ? 1 : 0, numViews, drawCount, clearD);
     }
     srcTex->Release();
 }
+
+void CaptureDepthSnapshot(ID3D11DepthStencilView* pDSV, UINT numViews, UINT drawCount) {
+    if (!g_dev || !g_ctx || !pDSV) return;
+    ++g_depthTrace.attempts;
+    ID3D11Texture2D* src = nullptr;
+    D3D11_TEXTURE2D_DESC desc{};
+    if (IsFullScreenSceneDepth(pDSV, &src, desc) && src)
+        CopyDepthCandidate(src, desc, pDSV, numViews, drawCount);
+}
+
+// Inspect only resources bound by the game this frame. Never retain an
+// unbound candidate across frames or treat a colour target as scene depth.
+void ReadPresentDepth(bool report) {
+    for (bool captured : g_hasDepthSnap) if (captured) return;
+    ID3D11DepthStencilView* dsv = nullptr;
+    g_ctx->OMGetRenderTargets(0, nullptr, &dsv);
+    unsigned bound = 0, depth = 0, matches = 0;
+    ID3D11Texture2D* seen[MAX_DEPTH_SNAPS]{};
+    auto inspect = [&](ID3D11View* view) {
+        if (!view) return;
+        ++bound;
+        ID3D11Resource* res = nullptr;
+        view->GetResource(&res);
+        if (!res) return;
+        ID3D11Texture2D* tex = nullptr;
+        res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+        res->Release();
+        if (!tex) return;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        bool candidate = (td.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+        if (candidate) ++depth;
+        candidate = candidate && td.Width == UINT(g_screenW) && td.Height == UINT(g_screenH) &&
+                    td.ArraySize == 1 && td.MipLevels == 1 && td.SampleDesc.Count == g_bbSampleCnt &&
+                    tex != g_depthTex && tex != g_workingDepthTex && tex != g_depthFallbackTex &&
+                    tex != g_sceneDepthTex && matches < MAX_DEPTH_SNAPS;
+        for (int k = 0; k < MAX_DEPTH_SNAPS; ++k)
+            if (tex == seen[k] || tex == g_depthSnapTex[k]) candidate = false;
+        if (!candidate) { tex->Release(); return; }
+        seen[matches++] = tex;
+        ++g_depthTrace.attempts;
+        CopyDepthCandidate(tex, td, nullptr, 0, 0);
+    };
+    inspect(dsv);
+    const bool hasDSV = dsv != nullptr;
+    SafeRelease(dsv);
+    for (int stage = 0; stage < 3; ++stage) {
+        constexpr UINT count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+        ID3D11ShaderResourceView* views[count]{};
+        if (stage == 0) g_ctx->PSGetShaderResources(0, count, views);
+        if (stage == 1) g_ctx->CSGetShaderResources(0, count, views);
+        if (stage == 2) g_ctx->VSGetShaderResources(0, count, views);
+        for (auto& view : views) {
+            inspect(view);
+            SafeRelease(view);
+        }
+    }
+    if (report) LogMsg("DepthPresent frame=%u dsv=%d bound=%u depth=%u matches=%u",
+                       g_depthAudit.frames, int(hasDSV), bound, depth, matches);
+}
+
+// DL1 1.55, rd3d11_x64_rwdi: the frame keeps its DSV references until
+// submission returns. Read only completed lists and the part preceding the
+// current Present. Never keep a borrowed engine view in the next frame.
+namespace SubmittedDepth {
+struct Command {
+    int32_t stride;
+    uint32_t kind;
+};
+struct Binding {
+    Command header;
+    UINT targets;
+    UINT padding;
+    ID3D11DepthStencilView* depth;
+};
+struct List {
+    const Command* begin;
+    uintptr_t unused[2];
+    const Command* cursor;
+};
+struct Batch {
+    const List* lists[1024];
+    UINT count;
+};
+static_assert(offsetof(Binding, depth) == 16 && offsetof(Batch, count) == 0x2000);
+
+bool Readable(const void* address, size_t bytes) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!address || !VirtualQuery(address, &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+    const size_t offset = uintptr_t(address) - uintptr_t(mbi.BaseAddress);
+    return offset < mbi.RegionSize && bytes <= mbi.RegionSize - offset;
+}
+
+const uint8_t* Renderer() {
+    const auto base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(L"rd3d11_x64_rwdi.dll"));
+    if (!base) return nullptr;
+    const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != 0x6A4A8E1Eu || nt->OptionalHeader.SizeOfImage != 0x487000 ||
+        nt->OptionalHeader.CheckSum != 0x84ade) return nullptr;
+    return base;
+}
+
+struct Candidate {
+    ID3D11DepthStencilView* view;
+    UINT targets, binds;
+    float clear;
+};
+
+void Collect(const uint8_t* base, bool report) {
+    if (!base || !g_dsv || !g_ctx || !g_dev) return;
+    const bool sameContext = *reinterpret_cast<ID3D11DeviceContext* const*>(base+0x7bc68) == g_ctx;
+    const Batch* batch = nullptr;
+    UINT end = 0;
+    // The producer writes the opposite batch. Only the consumer's cursor
+    // can be at Present (dispatch case 48) on the current render thread.
+    const UINT producer = *reinterpret_cast<const UINT*>(base+0x480130) & 1u;
+    for (UINT index = 0; sameContext && index < 2 && !batch; ++index) {
+        const UINT b = producer ^ (1u-index);
+        auto q = reinterpret_cast<const Batch*>(base+0x7bf40+b*0x2020f8);
+        const UINT count = q->count;
+        if (count > 1024) continue;
+        for (UINT k=count; k>0; --k) {
+            auto list = q->lists[k-1];
+            if (!Readable(list,sizeof(List))) continue;
+            auto cursor = list->cursor;
+            if (Readable(cursor,sizeof(Command)) && cursor->kind == 48) {
+                batch = q;
+                end = k;
+                break;
+            }
+        }
+    }
+    Candidate candidates[32]{};
+    UINT used = 0, commands = 0, bindings = 0, rejected = 0;
+    for (UINT k=0; k<end && commands<131072; ++k) {
+        auto list = batch->lists[k];
+        if (!Readable(list,sizeof(List))) continue;
+        uintptr_t ptr = uintptr_t(list->begin), tail = uintptr_t(list->cursor);
+        if (tail <= ptr || tail-ptr > 16*1024*1024 ||
+            !Readable(list->begin,tail-ptr)) continue;
+        while (tail-ptr >= sizeof(Command) && commands < 131072) {
+            const auto& cmd = *reinterpret_cast<const Command*>(ptr);
+            if (cmd.stride < int(sizeof(Command)) || size_t(cmd.stride) > tail-ptr ||
+                cmd.kind == 0 || cmd.kind > 51) break;
+            ++commands;
+            const auto start = ptr;
+            ptr += cmd.stride;
+            if (cmd.kind != 12 && cmd.kind != 9) continue;
+            if (cmd.stride < int(sizeof(Binding))) continue;
+            const auto& bind = *reinterpret_cast<const Binding*>(start);
+            const bool clear = cmd.kind == 9;
+            if (!clear && bind.targets > 8) continue;
+            auto view = clear ? *reinterpret_cast<ID3D11DepthStencilView* const*>(start+8) : bind.depth;
+            if (!view) continue;
+            if (!clear) ++bindings;
+            UINT j=0;
+            while (j<used && candidates[j].view!=view) ++j;
+            if (j == used) {
+                if (used == 32) continue;
+                candidates[used++] = {view,0,0,-1.0f};
+            }
+            if (clear) {
+                if (*reinterpret_cast<const UINT*>(start+16) & D3D11_CLEAR_DEPTH)
+                    std::memcpy(&candidates[j].clear, reinterpret_cast<const void*>(start+20), sizeof(float));
+            } else {
+                ++candidates[j].binds;
+                candidates[j].targets = std::max(candidates[j].targets,bind.targets);
+            }
+        }
+    }
+    std::sort(candidates,candidates+used,[](const Candidate& a,const Candidate& b) {
+        return a.targets != b.targets ? a.targets > b.targets : a.binds > b.binds;
+    });
+    UINT copied = 0;
+    for (UINT j=0; j<used && copied<MAX_DEPTH_SNAPS; ++j) {
+        const auto& item = candidates[j];
+        if (!item.binds) continue;
+        // Only accept the same native DSV implementation and device.
+        if (!Readable(item.view,sizeof(void*)) ||
+            *reinterpret_cast<void**>(item.view) != *reinterpret_cast<void**>(g_dsv)) {
+            ++rejected;
+            continue;
+        }
+        ID3D11Device* owner = nullptr;
+        item.view->GetDevice(&owner);
+        bool local = owner == g_dev;
+        SafeRelease(owner);
+        if (!local) continue;
+        D3D11_TEXTURE2D_DESC desc{};
+        ID3D11Texture2D* tex = nullptr;
+        if (!IsFullScreenSceneDepth(item.view,&tex,desc) || !tex) continue;
+        bool unique = desc.MipLevels == 1 && desc.SampleDesc.Count == g_bbSampleCnt;
+        for (int s=0; s<MAX_DEPTH_SNAPS; ++s)
+            if (g_hasDepthSnap[s] && g_depthSnapMeta[s].srcRes == tex) unique = false;
+        if (!unique) { tex->Release(); continue; }
+        ++g_depthTrace.attempts;
+        ++g_depthTrace.candidates;
+        g_depthTrace.format = UINT(desc.Format);
+        CopyDepthCandidate(tex,desc,nullptr,item.targets,0);
+        for (int s=0; s<MAX_DEPTH_SNAPS; ++s) {
+            if (g_hasDepthSnap[s] && g_depthSnapMeta[s].srcRes == tex) {
+                g_depthSnapMeta[s].clearDepth = item.clear;
+                ++copied;
+                break;
+            }
+        }
+    }
+    g_depthTrace.binds += bindings;
+    if (report) LogMsg("DepthQueue frame=%u context=%d lists=%u commands=%u binds=%u views=%u rejected=%u copied=%u",
+                       g_depthAudit.frames,int(sameContext),end,commands,bindings,used,rejected,copied);
+}
+} // namespace SubmittedDepth
 
 void STDMETHODCALLTYPE Hook_DrawIndexed(ID3D11DeviceContext* ctx, UINT idxCnt, UINT startIdx, INT baseVtx) {
     if (!g_inOurRender && ctx == g_ctx && g_lastSceneDSV && !g_lastWasBackBuffer) {
@@ -1607,13 +1840,19 @@ void STDMETHODCALLTYPE Hook_DrawInstanced(ID3D11DeviceContext* ctx, UINT vtxCnt,
 
 void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
     ID3D11DeviceContext* ctx, UINT numViews, ID3D11RenderTargetView* const* ppRTVs, ID3D11DepthStencilView* pDSV) {
+    if (ctx != g_ctx) g_depthAudit.other.fetch_add(1, std::memory_order_relaxed);
+    else if (g_inOurRender) ++g_depthAudit.own;
+    else ++g_depthAudit.external;
     if (!g_inOurRender && ctx == g_ctx) {
         bool isBB = (numViews >= 1 && ppRTVs && ppRTVs[0] && IsBackBufferRTV(ppRTVs[0]));
-        if (isBB) g_sawBackBufferFrame = true;
+        ++g_depthTrace.binds;
+        if (isBB) ++g_depthTrace.backBuffers;
 
-        if (g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
+        if (g_lastSceneDSV && !g_lastWasBackBuffer) {
             if (pDSV != g_lastSceneDSV || (g_lastBoundNumViews >= 2 && numViews <= 1)) {
-                CaptureDepthSnapshot(g_lastSceneDSV, g_lastBoundNumViews, g_dsvDrawCount);
+                const int first = g_lastBoundNumViews >= 2 ? 0 : 2;
+                if (g_dsvDrawnSinceClear || !g_hasDepthSnap[first+1])
+                    CaptureDepthSnapshot(g_lastSceneDSV, g_lastBoundNumViews, g_dsvDrawCount);
                 if (pDSV != g_lastSceneDSV) {
                     g_dsvDrawnSinceClear = false;
                     g_dsvDrawCount       = 0;
@@ -1621,9 +1860,11 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
             }
         }
 
-        if (!isBB && !g_sawBackBufferFrame && pDSV) {
+        if (!isBB && pDSV) {
             D3D11_TEXTURE2D_DESC td{};
             if (IsFullScreenSceneDepth(pDSV, nullptr, td)) {
+                ++g_depthTrace.candidates;
+                g_depthTrace.format = static_cast<UINT>(td.Format);
                 if (pDSV != g_lastSceneDSV) {
                     SafeRelease(g_lastSceneDSV);
                     g_lastSceneDSV = pDSV;
@@ -1644,6 +1885,10 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
                 g_lastBoundNumViews = numViews;
                 g_lastWasBackBuffer = false;
             } else {
+                if (td.Width > g_depthTrace.width && td.Width <= UINT(g_screenW)) {
+                    g_depthTrace.width = td.Width;
+                    g_depthTrace.height = td.Height;
+                }
                 SafeRelease(g_lastSceneDSV);
                 g_dsvDrawnSinceClear = false;
                 g_dsvDrawCount       = 0;
@@ -1666,7 +1911,8 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
 void STDMETHODCALLTYPE Hook_ClearDepthStencilView(
     ID3D11DeviceContext* ctx, ID3D11DepthStencilView* pDSV, UINT flags, FLOAT depth, UINT8 stencil) {
     if (!g_inOurRender && ctx == g_ctx && pDSV && (flags & D3D11_CLEAR_DEPTH)) {
-        if (!g_sawBackBufferFrame && pDSV == g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
+        ++g_depthAudit.clears;
+        if (pDSV == g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
             CaptureDepthSnapshot(pDSV, g_lastBoundNumViews, g_dsvDrawCount);
         }
         RecordDsvClear(pDSV, depth);
@@ -1782,7 +2028,11 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
     if (g_probeCooldownFrames > 0) --g_probeCooldownFrames;
     bool wantGameplayDiag = (!gameMenuOpen && !g_loggedGameplayDiag);
     bool wantSphereDiag   = (!gameMenuOpen && firstSphereCenter && !g_loggedSphereDiag);
-    bool needProbe        = (!g_depthProfileValid || wantGameplayDiag || wantSphereDiag ||
+    static uint32_t lastProbeCast = 0;
+    const bool probeCast = !gameMenuOpen && snap.jce.phase == JcePhase::ChargeDomain &&
+                           lastProbeCast != snap.jce.seed;
+    if (probeCast) lastProbeCast = snap.jce.seed;
+    bool needProbe        = (!g_depthProfileValid || wantGameplayDiag || wantSphereDiag || probeCast ||
                              (sig != g_lastDepthSig && g_probeCooldownFrames == 0)) &&
                             g_depthProbeRTV && g_psDepthProbe;
 
@@ -1856,7 +2106,7 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
             }
             g_depthProfileValid = anyValid;
 
-            if (wantGameplayDiag || wantSphereDiag || !anyValid) {
+            if (wantGameplayDiag || wantSphereDiag || probeCast || gameMenuOpen || !anyValid) {
                 if (!gameMenuOpen) g_loggedGameplayDiag = true;
                 for (int k = 0; k < MAX_DEPTH_SNAPS; ++k) {
                     if (!g_hasDepthSnap[k]) continue;
@@ -1870,6 +2120,10 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
         }
     }
 
+    // Even if the probe rejected all inputs, subsequent world passes need
+    // the full viewport, not the 16x9 diagnostic viewport.
+    D3D11_VIEWPORT fullVP{0.0f, 0.0f, g_screenW, g_screenH, 0.0f, 1.0f};
+    if (needProbe) g_ctx->RSSetViewports(1, &fullVP);
     if (!g_depthProfileValid) return false;
 
     DepthCompCBData cb{};
@@ -1895,7 +2149,6 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
     }
 
     const FLOAT zeroBlend[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    D3D11_VIEWPORT fullVP{0.0f, 0.0f, g_screenW, g_screenH, 0.0f, 1.0f};
     g_ctx->RSSetViewports(1, &fullVP);
     g_ctx->ClearDepthStencilView(g_workingDSV, D3D11_CLEAR_DEPTH, 1.0f, 0);
     g_ctx->OMSetBlendState(nullptr, zeroBlend, 0xFFFFFFFF);
@@ -1943,6 +2196,18 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
             float cVals[144]{};
             for (int j = 0; j < 144; ++j) cVals[j] = compRGBA[j][0];
             DepthGridStats cs = AnalyzeDepthGrid(cVals, DepthSnapMeta{});
+            if (probeCast && snap.hasCamera) {
+                const auto& m = snap.viewProj.m;
+                Vec3 q{snap.camPos.x + snap.camFwd.x*1.15f, snap.camPos.y + snap.camFwd.y*1.15f,
+                       snap.camPos.z + snap.camFwd.z*1.15f};
+                const float w = m[3][0]*q.x + m[3][1]*q.y + m[3][2]*q.z + m[3][3];
+                if (w > 0.01f) {
+                    const float cutoff = (m[2][0]*q.x + m[2][1]*q.y + m[2][2]*q.z + m[2][3])/w;
+                    int nearCount = 0;
+                    for (int i=80; i<144; ++i) if (cVals[i] > 0 && cVals[i] < cutoff) ++nearCount;
+                    LogMsg("JCE foreground depth: nearLower=%d/64 threshold=%.6f", nearCount, cutoff);
+                }
+            }
             float sphereZ = -1.0f;
             if (firstSphereCenter && snap.hasCamera) {
                 const Mtx44& vpM = snap.viewProj;
@@ -1954,7 +2219,7 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
             LogMsg("DX11 DepthComposited: top=%.4f..%.4f ctr=%.4f br=%.4f min=%.4f max=%.4f zero=%d sphereZ=%.5f",
                    cs.topMin, cs.topMax, cs.center, cs.botRight, cs.minV, cs.maxV, cs.zeroCnt, sphereZ);
             bool centerSkyNear = (sphereZ > 0.35f && cs.topMax < 0.08f && cs.center < 0.08f);
-            if (cs.maxV < 0.02f || cs.zeroCnt > 120 || centerSkyNear) {
+            if (cs.maxV < 0.02f || cs.zeroCnt > 120 || cs.oneCnt >= 143 || centerSkyNear) {
                 LogMsg("WARNING: Composited depth invalid/collapsed (max=%.4f zero=%d topMax=%.4f ctr=%.4f sphereZ=%.4f) -> falling back to safe g_dsv=1.0",
                        cs.maxV, cs.zeroCnt, cs.topMax, cs.center, sphereZ);
                 g_depthProfileValid  = false;
@@ -1966,6 +2231,28 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
 
     g_hasCompositedDepth = true;
     return true;
+}
+
+void UninstallDeviceContextHooks() {
+    if (g_ctxVtableHooked && g_ctxVtbl) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(&g_ctxVtbl[12], sizeof(void*) * 44, PAGE_READWRITE, &oldProt)) {
+            if (g_origDrawIndexed) InterlockedCompareExchangePointer(&g_ctxVtbl[12], reinterpret_cast<void*>(g_origDrawIndexed),
+                reinterpret_cast<void*>(&Hook_DrawIndexed));
+            if (g_origDraw) InterlockedCompareExchangePointer(&g_ctxVtbl[13], reinterpret_cast<void*>(g_origDraw),
+                reinterpret_cast<void*>(&Hook_Draw));
+            if (g_origDrawIdxInst) InterlockedCompareExchangePointer(&g_ctxVtbl[20], reinterpret_cast<void*>(g_origDrawIdxInst),
+                reinterpret_cast<void*>(&Hook_DrawIndexedInstanced));
+            if (g_origDrawInst) InterlockedCompareExchangePointer(&g_ctxVtbl[21], reinterpret_cast<void*>(g_origDrawInst),
+                reinterpret_cast<void*>(&Hook_DrawInstanced));
+            if (g_origOMSetRT) InterlockedCompareExchangePointer(&g_ctxVtbl[33], reinterpret_cast<void*>(g_origOMSetRT),
+                reinterpret_cast<void*>(&Hook_OMSetRenderTargets));
+            if (g_origClearDSV) InterlockedCompareExchangePointer(&g_ctxVtbl[53], reinterpret_cast<void*>(g_origClearDSV),
+                reinterpret_cast<void*>(&Hook_ClearDepthStencilView));
+            VirtualProtect(&g_ctxVtbl[12], sizeof(void*) * 44, oldProt, &oldProt);
+        }
+        g_ctxVtableHooked = false;
+    }
 }
 
 void InstallDeviceContextHooks() {
@@ -1989,6 +2276,34 @@ void InstallDeviceContextHooks() {
         VirtualProtect(&g_ctxVtbl[12], sizeof(void*) * 44, oldProt, &oldProt);
         g_ctxVtableHooked = true;
         LogMsg("DX11 DeviceContext vtable hooked for Real Scene + 1P Depth Capture (ctx=%p)", g_ctx);
+    }
+}
+
+// Startup changes Draw/Clear and then OM independently. Observe the final
+// dispatch table before registering once. Never fight later overlay changes.
+void WaitForStableContext() {
+    if (!g_ctx || g_ctxVtableHooked) return;
+    static void* previous[6]{};
+    static unsigned stable = 0;
+    constexpr unsigned indices[] = {12, 13, 20, 21, 33, 53};
+    auto live = *reinterpret_cast<void***>(g_ctx);
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        void* current = live[indices[i]];
+        if (current != previous[i]) {
+            previous[i] = current;
+            changed |= 1u << i;
+        }
+    }
+    if (changed) {
+        stable = 0;
+        if (g_depthAudit.frames < 240)
+            LogMsg("DepthDispatch frame=%u changed=%02x", g_depthAudit.frames, changed);
+        return;
+    }
+    if (++stable >= 60 && g_depthAudit.frames >= 120) {
+        InstallDeviceContextHooks();
+        stable = 0;
     }
 }
 
@@ -2194,7 +2509,6 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
             return false;
         g_dev->GetImmediateContext(&g_ctx);
         if (!g_ctx) return false;
-        InstallDeviceContextHooks();
 
         FnD3DCompile compile = ResolveD3DCompile();
         if (!compile) {
@@ -4114,6 +4428,7 @@ YamatoJceVfx::SharedResources BuildJceSharedResources(ID3D11DepthStencilView* ac
     r.screenH       = g_screenH;
     r.rtvIsSrgb     = g_rtvIsSrgb;
     r.hasSceneDepth = g_hasCompositedDepth;
+    r.hasOccluders = activeDSV && (g_hasCompositedDepth || g_hasDepthFallback);
     return r;
 }
 
@@ -4568,11 +4883,36 @@ void RenderFrame(IDXGISwapChain* sc) {
         return;
     }
 
+    auto& audit = g_depthAudit;
+    ++audit.frames;
+    const auto nativeRenderer = SubmittedDepth::Renderer();
+    if (!nativeRenderer) WaitForStableContext();
+    bool reportDepth = audit.frames == 121 || audit.frames == 125 || audit.frames == 180 ||
+                       audit.frames == 480 || audit.frames == 1200 || (audit.frames % 3600) == 0;
+    if (audit.frames == 1 || audit.frames == 120 || reportDepth) {
+        auto live = *reinterpret_cast<void***>(g_ctx);
+        if (g_ctxVtableHooked) {
+            LogMsg("DepthOriginal frame=%u om=%d draw=%d clear=%d", audit.frames,
+                   int(live[33] == reinterpret_cast<void*>(g_origOMSetRT)),
+                   int(live[12] == reinterpret_cast<void*>(g_origDrawIndexed)),
+                   int(live[53] == reinterpret_cast<void*>(g_origClearDSV)));
+        }
+        LogMsg("DepthAudit frame=%u resets=%u table=%d om=%d draw=%d clear=%d guard=%d outside=%u own=%u other=%u clears=%u frameBinds=%u candidates=%u attempts=%u",
+               audit.frames, audit.resets, int(live == g_ctxVtbl),
+               int(live[33] == reinterpret_cast<void*>(&Hook_OMSetRenderTargets)),
+               int(live[12] == reinterpret_cast<void*>(&Hook_DrawIndexed)),
+               int(live[53] == reinterpret_cast<void*>(&Hook_ClearDepthStencilView)),
+               int(g_inOurRender), audit.external, audit.own, audit.other.load(std::memory_order_relaxed),
+               audit.clears, g_depthTrace.binds, g_depthTrace.candidates, g_depthTrace.attempts);
+    }
     g_inOurRender = true;
     // Capture any still-bound scene DSV before saving/modifying DX11 state
-    if (g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer && !g_sawBackBufferFrame) {
+    if (g_lastSceneDSV && !g_lastWasBackBuffer) {
         CaptureDepthSnapshot(g_lastSceneDSV, g_lastBoundNumViews, g_dsvDrawCount);
     }
+    if (reportDepth) LogMsg("DepthTransition frame=%u copied=%u slots=%d%d%d%d",
+                            audit.frames, g_depthTrace.transitions, int(g_hasDepthSnap[0]),
+                            int(g_hasDepthSnap[1]), int(g_hasDepthSnap[2]), int(g_hasDepthSnap[3]));
 
     g_verts2D.clear();
     g_verts3DAlpha.clear();
@@ -4794,7 +5134,17 @@ void RenderFrame(IDXGISwapChain* sc) {
     bool has2D         = !g_verts2D.empty();
     bool hasUi2D       = g_ui2D.IsReady() && g_ui2D.HasQueuedDraws();
     bool hasPortal     = snap.portal.active;
-    if (!has3DBlades && !hasSpheres && !hasJce && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D && !hasPortal) {
+    // Sample the menu's 3D background without entering a save. The normal
+    // state save/restore below also covers these two offscreen probes.
+    static uint32_t lastDepthSeed = 0;
+    const bool traceCast = hasJce && lastDepthSeed != snap.jce.seed;
+    if (hasJce) lastDepthSeed = snap.jce.seed;
+    if (reportDepth || hasJce || has3DBlades || hasSpheres || hasBladeTrl || has3DBurst || hasPortal) {
+        SubmittedDepth::Collect(nativeRenderer, reportDepth || traceCast);
+        ReadPresentDepth(reportDepth || traceCast);
+    }
+    bool probeMenu = !gameplayOk && (audit.frames == 480 || audit.frames == 1200) && g_depthTrace.attempts;
+    if (!probeMenu && !has3DBlades && !hasSpheres && !hasJce && !hasBladeTrl && !has3DBurst && !hasTex2D && !hasLockOnRing && !has2D && !hasUi2D && !hasPortal) {
         ResetFrameDepthTracking();
         g_inOurRender = false;
         return;
@@ -4863,7 +5213,8 @@ void RenderFrame(IDXGISwapChain* sc) {
     // Pass 1: Real Scene + 1P Depth Occlusion -> GrabPass -> Mirage Blades -> Burst -> Per-Sphere VFX
     // -----------------------------------------------------------------
     ID3D11DepthStencilView* frameActiveDSV = nullptr;
-    if (has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst || snap.portal.active) {
+    ID3D11ShaderResourceView* foreground = nullptr;
+    if (probeMenu || has3DBlades || hasSpheres || hasJce || hasBladeTrl || has3DBurst || snap.portal.active) {
         const Vec3* firstSpCenter = sortedSpheres.empty() ? nullptr : &sortedSpheres.back().sp->center;
         ID3D11DepthStencilView* activeDSV = nullptr;
         if (CompositeCapturedSceneDepth(snap, !gameplayOk, firstSpCenter) && g_workingDSV) {
@@ -4885,6 +5236,30 @@ void RenderFrame(IDXGISwapChain* sc) {
             }
         }
 
+        if (probeMenu) LogMsg("DepthAudit menu frame=%u composite=%d", audit.frames, int(g_hasCompositedDepth));
+        if (hasJce) {
+            static uint32_t lastSeed = 0;
+            static int lastPath = -1;
+            static unsigned changes = 0;
+            if (lastSeed != snap.jce.seed) {
+                lastSeed = snap.jce.seed;
+                lastPath = -1;
+                changes = 0;
+            }
+            int path = g_hasCompositedDepth ? 2 : (g_hasDepthFallback ? 1 : 0);
+            if (path != lastPath && changes < 4) {
+                lastPath = path;
+                ++changes;
+                unsigned mask = 0;
+                for (int k = 0; k < MAX_DEPTH_SNAPS; ++k)
+                    if (g_hasDepthSnap[k]) mask |= 1u << k;
+                LogMsg("JCE Depth path=%s binds=%u bb=%u candidates=%u fmt=%u rejected=%ux%u attempts=%u slots=%x profile=%d eyeAboveOrigin=%.3f",
+                       path == 2 ? "composite" : (path == 1 ? "hardware" : "empty"),
+                       g_depthTrace.binds, g_depthTrace.backBuffers, g_depthTrace.candidates,
+                       g_depthTrace.format, g_depthTrace.width, g_depthTrace.height,
+                       g_depthTrace.attempts, mask, int(g_depthProfileValid), snap.camPos.y - snap.jce.originWorld.y);
+            }
+        }
         // Conditional BackBuffer GrabPass (before drawing any spheres/shards!)
         bool grabPassReady = false;
         if (hasSpheres && g_vfxGpuReady && g_sceneCopyTex && g_sceneCopySRV) {
@@ -5016,6 +5391,25 @@ void RenderFrame(IDXGISwapChain* sc) {
 
             // Pass 1E: JCE Phase 1 (5-layer 3D Ice-Blue Domain) & Phase 2 (Concentric Magic Rings + Burst Cloud)
             if (hasJce) {
+                if (g_hasCompositedDepth && g_bbTex && g_sceneCopyTex && g_sceneCopySRV &&
+                    (snap.jce.phase == JcePhase::ChargeDomain || snap.jce.phase == JcePhase::BurstVoid)) {
+                    if (!g_beforeDomain) {
+                        D3D11_TEXTURE2D_DESC td{};
+                        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+                        g_sceneCopyTex->GetDesc(&td);
+                        g_sceneCopySRV->GetDesc(&sd);
+                        if (SUCCEEDED(g_dev->CreateTexture2D(&td,nullptr,&g_beforeDomain)) &&
+                            FAILED(g_dev->CreateShaderResourceView(g_beforeDomain,&sd,&g_beforeDomainSRV)))
+                            SafeRelease(g_beforeDomain);
+                    }
+                    if (g_beforeDomainSRV) {
+                        g_ctx->OMSetRenderTargets(0,nullptr,nullptr);
+                        if (g_bbSampleCnt > 1) g_ctx->ResolveSubresource(g_beforeDomain,0,g_bbTex,0,g_bbFormat);
+                        else g_ctx->CopyResource(g_beforeDomain,g_bbTex);
+                        foreground = g_beforeDomainSRV;
+                        g_ctx->OMSetRenderTargets(1,&g_rtv,activeDSV);
+                    }
+                }
                 auto jceRes = BuildJceSharedResources(activeDSV);
                 YamatoJceVfx::RenderWorldPrePost(snap, jceRes);
             }
@@ -5039,6 +5433,7 @@ void RenderFrame(IDXGISwapChain* sc) {
             bb->Release();
             g_ctx->OMSetRenderTargets(1, &g_rtv, frameActiveDSV);
             auto jceRes = BuildJceSharedResources(frameActiveDSV);
+            jceRes.beforeDomainSRV = foreground;
             YamatoJceVfx::RenderPostAndSpatial3D(snap, jceRes);
         }
     }

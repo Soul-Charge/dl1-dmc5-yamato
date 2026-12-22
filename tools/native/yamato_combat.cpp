@@ -1437,7 +1437,7 @@ bool ResolveFppHandHolderModel(void* player, void*& outModel, int& outElemId, bo
 
 bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
                                const Vec3& camFwd, const Vec3& camRight,
-                               Vec3& outHiltWorld, Vec3* outNdc = nullptr) {
+                               Vec3& outHiltWorld, Vec3* outNdc, bool trackedOnly) {
     if (outNdc) *outNdc = {0.0f, 0.0f, 0.0f};
     Vec3 worldPos{};
     bool gotWorld = false;
@@ -1483,7 +1483,7 @@ bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
     // During calm ground lower-left iaido guard (m_fpp_dmc5_yamato_idle solved in true M_eff space,
     // red-line +26.8 deg diagonal: baseline dtrailend1 NDC = (-0.473, -0.522), clipW = 0.177),
     // reject pre-camera/TPP bone outliers while passing normal 1P lower-left projections unmodified.
-    if (IsSteadyYamatoGuard()) {
+    if (!trackedOnly && IsSteadyYamatoGuard()) {
         bool inSteadyBand = projOk && clipW >= 0.08f && clipW <= 0.85f &&
                             ndcX >= -0.85f && ndcX <= 0.05f && ndcY >= -0.90f && ndcY <= -0.12f;
         if (!inSteadyBand) {
@@ -2556,6 +2556,11 @@ struct PinnedEnemyState {
 
 std::unordered_map<uintptr_t, PinnedEnemyState> g_pinnedEnemies;
 
+// JCE-only close-range escape: a JCE-pinned verified target within ~3m of the player stays
+// animation-frozen but may ease horizontally outward at this capped speed.
+constexpr float kJceCloseOutwardRadius = 3.0f;
+constexpr float kJceCloseOutwardSpeed  = 1.6f;
+
 void ApplyPinOrPull(void* enemy, double nowSec, float pinDuration, bool pull, const Vec3& pullDest,
                     bool jceOwned = false) {
     uintptr_t key = reinterpret_cast<uintptr_t>(enemy);
@@ -2650,15 +2655,47 @@ void UpdatePinnedEnemies(double nowSec, float dt) {
             if (st.animFrozen && g_fnSetDontApplyAnim) {
                 g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, true);
             }
+            // JCE-only point-blank escape: a pinned target close to the player must not stay
+            // glued in grab range. Keep its animation frozen, but let it ease HORIZONTALLY
+            // outward at a capped speed and move the anchor with it (never teleport it).
+            // All other pin owners (Heavy Rain / Void Slash) keep the original lock behaviour.
+            bool jceCloseOutward = false;
+            Vec3 jceOutDir{0.0f, 0.0f, 0.0f};
+            if (st.jceOwned && st.healthMod != 0) {
+                void* lp = GetLocalPlayer();
+                Vec3 pp{}, cur{};
+                if (lp && GetActorPos(lp, pp) && GetActorPos(liveEnemy, cur)) {
+                    float ox = cur.x - pp.x;
+                    float oz = cur.z - pp.z;
+                    const float limitSq = kJceCloseOutwardRadius * kJceCloseOutwardRadius;
+                    const float ax = st.pinnedPos.x - pp.x, az = st.pinnedPos.z - pp.z;
+                    if (ox * ox + oz * oz < limitSq) {
+                        jceCloseOutward = true;
+                        jceOutDir = VNorm(Vec3{ox, 0.0f, oz}, Vec3{1.0f, 0.0f, 0.0f});
+                    }
+                    // Keep the first safe position instead of snapping back inside on crossing.
+                    if (jceCloseOutward || (st.hasPinnedPos && ax * ax + az * az < limitSq)) {
+                        st.pinnedPos    = cur;
+                        st.hasPinnedPos = true;
+                    }
+                }
+            }
             void* pw = GetActorPhysicsWalk(liveEnemy);
             if (IsReadablePtr(pw, 0x3A8)) {
                 auto* desired = reinterpret_cast<Vec3*>(reinterpret_cast<uint8_t*>(pw) + 0x370);
                 auto* impulse = reinterpret_cast<Vec3*>(reinterpret_cast<uint8_t*>(pw) + 0x394);
-                desired->x = 0.0f; desired->z = 0.0f;
+                if (jceCloseOutward) {
+                    // Write the desired velocity (not an impulse) each frame; the impulse stays
+                    // zeroed so repeated frames can never accumulate a push.
+                    desired->x = jceOutDir.x * kJceCloseOutwardSpeed;
+                    desired->z = jceOutDir.z * kJceCloseOutwardSpeed;
+                } else {
+                    desired->x = 0.0f; desired->z = 0.0f;
+                }
                 impulse->x = 0.0f; impulse->z = 0.0f;
                 if (impulse->y < -0.5f) impulse->y = -0.5f;
             }
-            if (st.hasPinnedPos && g_fnCtrlSetWorldPos) {
+            if (!jceCloseOutward && st.hasPinnedPos && g_fnCtrlSetWorldPos) {
                 Vec3 cur{};
                 if (GetActorPos(liveEnemy, cur) && std::hypot(cur.x - st.pinnedPos.x, cur.z - st.pinnedPos.z) > 0.04f) {
                     g_fnCtrlSetWorldPos(reinterpret_cast<uint8_t*>(liveEnemy) + 0x18, &st.pinnedPos);
@@ -2865,23 +2902,25 @@ struct JcePendingRestore {
     uint8_t   origVip      = 0;
     bool      needUnfreeze = false;
     double    deadline     = 0.0;
+    bool      restoreVip   = true;  // false for charge-guard pins: we never touched m_IsVIP
 };
 static std::vector<JcePendingRestore> g_jcePendingRestores;
 
 static void JceQueuePendingRestore(uintptr_t actorId, uintptr_t healthMod, uint8_t origVip,
-                                   bool needUnfreeze) {
+                                   bool needUnfreeze, bool restoreVip = true) {
     const double nowSec = GetNowSec();
     for (JcePendingRestore& p : g_jcePendingRestores) {
         if (p.actorId == actorId && p.healthMod == healthMod) {
-            p.origVip      = origVip;
+            if (restoreVip) p.origVip = origVip;
             p.needUnfreeze = p.needUnfreeze || needUnfreeze;
+            p.restoreVip   = p.restoreVip || restoreVip;
             p.deadline     = nowSec + kJcePendingRestoreSec;
             return;
         }
     }
     if (g_jcePendingRestores.size() >= 128) return;
     g_jcePendingRestores.push_back({actorId, healthMod, origVip, needUnfreeze,
-                                     nowSec + kJcePendingRestoreSec});
+                                     nowSec + kJcePendingRestoreSec, restoreVip});
 }
 
 static void JceFlushPendingRestores(double nowSec) {
@@ -2893,7 +2932,9 @@ static void JceFlushPendingRestores(double nowSec) {
             if (it->needUnfreeze && g_fnSetDontApplyAnim) {
                 g_fnSetDontApplyAnim(reinterpret_cast<uint8_t*>(e) + 0x18, false);
             }
-            *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(e) + 0x15DD) = it->origVip;
+            if (it->restoreVip) {
+                *reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(e) + 0x15DD) = it->origVip;
+            }
             it = g_jcePendingRestores.erase(it);
             continue;
         }
@@ -2962,7 +3003,24 @@ static void JceClearCapturedEnemies(bool restoreLiveActors) {
 static void JceReleaseChargeShieldPins(bool restoreLiveActors = true) {
     if (restoreLiveActors) {
         for (const JcePinnedRef& ref : g_jce.chargeShieldPinned) {
-            JceUnfreezeEnemyById(ref.actorId, ref.healthMod);
+            // A target still owned by the JCE settlement list must stay frozen: its own
+            // release path (JceClearCapturedEnemies / shatter settlement) handles it.
+            bool inSettlement = false;
+            for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
+                if (ent.actorId == ref.actorId && ent.healthMod == ref.healthMod) { inSettlement = true; break; }
+            }
+            if (inSettlement) continue;
+
+            const auto pin = g_pinnedEnemies.find(ref.actorId);
+            if (pin != g_pinnedEnemies.end() &&
+                (!pin->second.jceOwned || pin->second.healthMod != ref.healthMod)) continue;
+            const bool unfrozen = JceUnfreezeEnemyById(ref.actorId, ref.healthMod);
+            if (!unfrozen) {
+                // Lost contact (temporary AIManager eviction): reuse the existing deferred
+                // restore queue. A charge-guard pin never touched m_IsVIP -> restoreVip=false.
+                JceQueuePendingRestore(ref.actorId, ref.healthMod, 0, /*needUnfreeze=*/true,
+                                       /*restoreVip=*/false);
+            }
         }
     }
     g_jce.chargeShieldPinned.clear();
@@ -3129,8 +3187,10 @@ static void JceChargeKnockbackPulse(void* player) {
     TtlPtrVec hits{};
     g_fnSpatialSphere(sm, 0, sph, &hits);
 
-    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 1024) {
-        for (uint32_t i = 0; i < hits.count; ++i) {
+    // Never discard the whole query on a large result set: cap the iteration instead.
+    if (IsValidPtr(hits.data) && hits.count > 0) {
+        const uint32_t n = std::min<uint32_t>(hits.count, 4096u);
+        for (uint32_t i = 0; i < n; ++i) {
             void* e = ResolveLiveRegisteredHumanAi(reinterpret_cast<uintptr_t>(hits.data[i]));
             if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
                 continue;
@@ -3148,18 +3208,23 @@ static void JceChargeKnockbackPulse(void* player) {
     FreeTtlVec(hits);
 }
 
-// Continuous close-range anti-grab/anti-interrupt aura while holding Z during ChargeDomain ("You shall die")
+// Continuous anti-grab/anti-pounce aura for the whole JCE timeline (ChargeDomain through Recover).
+// Radius 7m: a Night Walker pounce can start from up to 6m away. It only installs a short
+// 0.30s stasis pin (chargeShieldPinned is an independent list): it never pre-captures, never
+// touches m_IsVIP and never joins the Phase 5 damage/settlement list.
 static void JceChargeProximityGuard(void* player, double nowSec) {
     void* sm = GetSpatialMgr();
     if (!sm || !g_fnSpatialSphere || !IsValidPtr(player)) return;
 
-    constexpr float kGuardR = 2.8f;
+    constexpr float kGuardR = 7.0f;
     float sph[4] = {g_jce.originWorld.x, g_jce.originWorld.y + 1.0f, g_jce.originWorld.z, kGuardR * kGuardR};
     TtlPtrVec hits{};
     g_fnSpatialSphere(sm, 0, sph, &hits);
 
-    if (IsValidPtr(hits.data) && hits.count > 0 && hits.count < 1024) {
-        for (uint32_t i = 0; i < hits.count; ++i) {
+    // Never discard the whole query on a large result set: cap the iteration instead.
+    if (IsValidPtr(hits.data) && hits.count > 0) {
+        const uint32_t n = std::min<uint32_t>(hits.count, 4096u);
+        for (uint32_t i = 0; i < n; ++i) {
             const uintptr_t eid = reinterpret_cast<uintptr_t>(hits.data[i]);
             void* e = ResolveLiveRegisteredHumanAi(eid);
             if (!e || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) {
@@ -3173,15 +3238,27 @@ static void JceChargeProximityGuard(void* player, double nowSec) {
             if ((dx * dx + dz * dz) > (kGuardR * kGuardR) || std::fabs(dy) > 3.0f) continue;
 
             const uintptr_t hm = SafeReadHealthModPtr(e);
+            if (!hm || ResolveLiveRegisteredHumanAi(eid, hm) != e) continue; // keep the identity check
+            // A target already owned by the JCE settlement list (captured/settled) is never
+            // re-frozen here: the settlement pin is authoritative and the damage list stays untouched.
+            bool inSettlement = false;
+            for (const JceCapturedEntry& ent : g_jce.capturedEnemies) {
+                if (ent.actorId == eid && ent.healthMod == hm) { inSettlement = true; break; }
+            }
+            if (inSettlement) continue;
+
             bool already = false;
             for (const JcePinnedRef& prev : g_jce.chargeShieldPinned) {
                 if (prev.actorId == eid && prev.healthMod == hm) { already = true; break; }
             }
+            const auto pin = g_pinnedEnemies.find(eid);
+            if (pin != g_pinnedEnemies.end() &&
+                (!already || !pin->second.jceOwned || pin->second.healthMod != hm)) continue;
             if (!already) {
                 g_jce.chargeShieldPinned.push_back({eid, hm});
             }
             // Brief 0.30s stasis barrier prevents zombie Grab QTE & melee interruption without permanently freezing
-            ApplyPinOrPull(e, nowSec, 0.30f, false, {});
+            ApplyPinOrPull(e, nowSec, 0.30f, false, {}, /*jceOwned=*/true);
         }
     }
     FreeTtlVec(hits);
@@ -3404,10 +3481,8 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             }
         }
         double el = nowSec - g_jce.phaseStartSec;
-        // Let the initial 0.18s knockback wave shove close zombies outward before activating the 2.8m stasis barrier
-        if (el >= 0.18) {
-            JceChargeProximityGuard(player, nowSec);
-        }
+        // No 0.18s gap: the guard is active from the very first frame after the KnockbackPulse.
+        JceChargeProximityGuard(player, nowSec);
         if (el >= static_cast<double>(g_cfg.jceChargeSec)) {
             // Auto-release into locked Phase 2..6 cinematic! Consume full 10 DT runes.
             g_state.dtCurrentRunes = 0.0f;
@@ -3415,7 +3490,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_audio.StopByTag(kTagJceCharge);
 
             JceClearCapturedEnemies(true);
-            g_jce.chargeShieldPinned.clear();
+            JceReleaseChargeShieldPins(true);
             g_jce.phase             = JcePhase::BurstVoid;
             g_jce.phaseStartSec     = nowSec;
             g_jce.stormHitsDone     = 0;
@@ -3505,6 +3580,8 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         // Anchor player movement immediately and repel nearby zombies upon starting voice/charge!
         JceEnforcePlayerMoveLock(player);
         JceChargeKnockbackPulse(player);
+        // First frame: immediately follow the pulse with the 7m guard (no 0.18s window).
+        JceChargeProximityGuard(player, nowSec);
 
         PlaySfx(g_sfx.jceChargeStart,   1.0f, 1.0f, kTagJceCharge);
         PlaySfx(g_sfx.jceChargeLoop,    0.78f, 1.0f, kTagJceCharge);
@@ -3583,7 +3660,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.firstStrikeMissed  = 0;
             g_jce.lastPhase5RecaptureSec = nowSec;
             g_jce.clickFlash        = 1.0f;
-            g_state.jcClickFlashAlpha = 1.0f;
+            // JCE draws its own glint. Do not stack the ordinary JC lens ring.
             PlaySfx(g_sfx.jceSheathClick, 1.0f);
             // FINAL capture sweep at the very instant Phase 5 starts: everything that walked
             // into the domain during Phase 4 (or was just re-activated in the 28-AI pool) is
@@ -3644,8 +3721,15 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
     } else if (g_jce.phase == JcePhase::Recover) {
         if (el >= kDurP6) {
             g_jce.phase = JcePhase::Idle;
+            JceReleaseChargeShieldPins(true);
             JceClearCapturedEnemies(true);
         }
+    }
+
+    // P2..Recover: keep the 7m anti-grab/anti-pounce guard live every frame (includes
+    // BurstVoid and ShatterFin; it stays on through Recover until the phase is back to Idle).
+    if (g_jce.phase != JcePhase::Idle && g_jce.phase != JcePhase::ChargeDomain) {
+        JceChargeProximityGuard(player, nowSec);
     }
 }
 
@@ -7486,8 +7570,10 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
     Vec3 cPos{}, cFwd{}, cRight{};
     if (!QueryActiveCamera(vp, cPos, cFwd, cRight)) return;
 
+    const bool jceHilt = g_jce.phase == JcePhase::FreezeSheath || g_jce.clickFlash > 0.001f;
     const bool needHiltSync = (g_state.sheathFlashAlpha > 0.001f ||
                                g_state.jcClickFlashAlpha > 0.001f ||
+                               jceHilt ||
                                g_ymt.lmbHeld ||
                                g_ymt.move != YamatoMove::None);
     const bool wantHiltProbeLog = (g_ymt.pendingHiltLogCount > 0);
@@ -7512,7 +7598,7 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
             syncLockOn = true;
         }
         if (needHiltSync || wantHiltProbeLog) {
-            hiltOk = TryGetYamatoHiltWorldPos(player, vp, cPos, cFwd, cRight, hiltW, &hiltNdc);
+            hiltOk = TryGetYamatoHiltWorldPos(player, vp, cPos, cFwd, cRight, hiltW, &hiltNdc, jceHilt);
         }
         if (wantHiltProbeLog) {
             for (int i = 0; i < g_ymt.pendingHiltLogCount; ++i) {
