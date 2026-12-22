@@ -19,6 +19,7 @@
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1095,6 +1096,13 @@ struct DepthFrameTrace {
     UINT width = 0, height = 0, format = 0;
 };
 DepthFrameTrace g_depthTrace{};
+// Lifetime counters survive Present, skipped overlay frames and ResizeBuffers.
+// Keep other contexts out of the per-frame state (including deferred contexts).
+struct DepthAudit {
+    std::atomic<unsigned> other{0};
+    unsigned own = 0, external = 0, clears = 0, resets = 0, frames = 0;
+};
+DepthAudit g_depthAudit;
 bool                      g_dsvDrawnSinceClear = false;
 bool                      g_inOurRender        = false;
 bool                      g_hasCompositedDepth = false;
@@ -1236,6 +1244,7 @@ FnD3DCompile ResolveD3DCompile() {
 }
 
 void ResetFrameDepthTracking() {
+    ++g_depthAudit.resets;
     for (int i = 0; i < MAX_DEPTH_SNAPS; ++i) {
         g_hasDepthSnap[i] = false;
         g_depthSnapMeta[i] = DepthSnapMeta{};
@@ -1614,6 +1623,9 @@ void STDMETHODCALLTYPE Hook_DrawInstanced(ID3D11DeviceContext* ctx, UINT vtxCnt,
 
 void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
     ID3D11DeviceContext* ctx, UINT numViews, ID3D11RenderTargetView* const* ppRTVs, ID3D11DepthStencilView* pDSV) {
+    if (ctx != g_ctx) g_depthAudit.other.fetch_add(1, std::memory_order_relaxed);
+    else if (g_inOurRender) ++g_depthAudit.own;
+    else ++g_depthAudit.external;
     if (!g_inOurRender && ctx == g_ctx) {
         bool isBB = (numViews >= 1 && ppRTVs && ppRTVs[0] && IsBackBufferRTV(ppRTVs[0]));
         ++g_depthTrace.binds;
@@ -1680,6 +1692,7 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
 void STDMETHODCALLTYPE Hook_ClearDepthStencilView(
     ID3D11DeviceContext* ctx, ID3D11DepthStencilView* pDSV, UINT flags, FLOAT depth, UINT8 stencil) {
     if (!g_inOurRender && ctx == g_ctx && pDSV && (flags & D3D11_CLEAR_DEPTH)) {
+        ++g_depthAudit.clears;
         if (pDSV == g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
             CaptureDepthSnapshot(pDSV, g_lastBoundNumViews, g_dsvDrawCount);
         }
@@ -4586,6 +4599,19 @@ void RenderFrame(IDXGISwapChain* sc) {
         return;
     }
 
+    auto& audit = g_depthAudit;
+    ++audit.frames;
+    if (audit.frames <= 4 || audit.frames == 30 || audit.frames == 120 ||
+        audit.frames == 480 || audit.frames == 1200 || (audit.frames % 3600) == 0) {
+        auto live = *reinterpret_cast<void***>(g_ctx);
+        LogMsg("DepthAudit frame=%u resets=%u table=%d om=%d draw=%d clear=%d guard=%d outside=%u own=%u other=%u clears=%u frameBinds=%u candidates=%u attempts=%u",
+               audit.frames, audit.resets, int(live == g_ctxVtbl),
+               int(live[33] == reinterpret_cast<void*>(&Hook_OMSetRenderTargets)),
+               int(live[12] == reinterpret_cast<void*>(&Hook_DrawIndexed)),
+               int(live[53] == reinterpret_cast<void*>(&Hook_ClearDepthStencilView)),
+               int(g_inOurRender), audit.external, audit.own, audit.other.load(std::memory_order_relaxed),
+               audit.clears, g_depthTrace.binds, g_depthTrace.candidates, g_depthTrace.attempts);
+    }
     g_inOurRender = true;
     // Capture any still-bound scene DSV before saving/modifying DX11 state
     if (g_lastSceneDSV && g_dsvDrawnSinceClear && !g_lastWasBackBuffer) {
