@@ -70,6 +70,8 @@ struct alignas(16) JcePostCB {
     float hiltUvFlag[4];      // xy = hilt uv, z = valid anchor, w = valid fracture projection
     float cutPlane[8][4];
     float cutSlip[8][4];
+    float eclipse[4];         // xyz = fixed world centre, w = corona opacity
+    float wave[4];            // xyz = world normal to the active sweep, w = pulse
 };
 
 // =========================================================================
@@ -363,10 +365,15 @@ float4 PS_JceRibbon(PS_IN i) : SV_TARGET {
         // Mode 0: True-3D Spatial Slash Beam Ribbon
         float dCross = abs(i.uv.y - 0.5f) * 2.0f;
         float lenFade = smoothstep(0.0f, 0.08f, i.uv.x) * smoothstep(1.0f, 0.88f, i.uv.x);
-        float core    = exp(-dCross * dCross * (uModeParams.z > 0.5f ? 19.0f : 18.0f));
+        // Grain follows the parent stroke across cut boundaries.
+        float grain = frac(sin(floor(i.uv.x*174.0f)+i.col.g*39.0f)*215.13f);
+        float core    = exp(-dCross * dCross * (14.0f+10.0f*grain));
         float halo    = exp(-dCross * dCross * 3.2f) * (1.0f - smoothstep(0.72f, 1.0f, dCross));
+        if (uModeParams.z < -0.5f)
+            return float4(cLin*(0.6f + 0.6f*grain), halo * lenFade * i.col.a);
         float3 rgb    = cLin * (halo * 1.45f) + float3(1.0f, 1.0f, 1.0f) * (core * 2.45f);
-        float a       = saturate(max(core, halo * 0.82f) * lenFade * i.col.a);
+        float chipped = uModeParams.z > 0.5f ? lerp(0.32f,1.0f,smoothstep(0.03f,0.25f,grain)) : 1.0f;
+        float a       = saturate(max(core, halo * 0.82f) * lenFade * i.col.a * chipped);
         return float4(rgb, a);
     } else if (mode < 1.5f) {
         // Mode 1: True-3D Indigo-Black Spatial Tear Backing / Shadow Plane
@@ -529,9 +536,14 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
 
     float rim = saturate(isBevel + edgeLip);
     // Transmitted scene, dark grazing face and a narrow travelling reflection.
-    float3 face = envRefr * lerp(0.48f, 0.16f, fres) * albMod;
+    float3 reflected = reflect(-V,N);
+    float3 tint = lerp(float3(0.19f,0.12f,0.47f),float3(0.22f,0.60f,0.94f),
+                       smoothstep(-0.1f,0.65f,reflected.y));
+    float3 face = envRefr * lerp(0.42f, 0.13f, fres) * albMod;
+    face += MaybeLinM(tint)*(0.16f+0.34f*fres)*smoothstep(-0.48f,0.26f,reflected.y);
     float glint = spec * (0.34f + 0.56f * rim) + rim * (0.10f + 0.28f * fres);
-    float3 col = face + MaybeLinM(float3(0.81f,0.90f,1.0f)) * glint;
+    float3 col = face + MaybeLinM(lerp(float3(0.68f,0.86f,1.0f),float3(1,0.81f,0.56f),
+                                  smoothstep(0.18f,0.91f,reflected.x))) * glint;
     float a = saturate((0.82f + 0.18f*fres) * uCamPosAlpha.w);
     return float4(col, a * (1.0f - 0.86f * prot));
 }
@@ -540,10 +552,10 @@ float4 PS_JceMirror(PS_IN i) : SV_TARGET {
 // =========================================================================
 // Shader 4: Fullscreen Optical Post-Process
 //   - Phase 1: Radial 6-tap zoom blur + cyan/magenta aurora dispersion pulse from player center (F011-F028!)
-//   - Phase 2: Clean ice-white center starburst + cool indigo-cyan vortex pull -> midnight void (NO muddy red/green RGB blocks!)
+//   - Phase 2: draw beat, paired streaks and residual ignition
 //   - Phase 3: Deep midnight indigo void (ready for true-3D spatial slashes on top!)
 //   - Phase 4: narrow world-space refraction at the cuts only.
-//   - Phase 5: 0..0.060s 3D world fracture tremble + triple-ghost + razor Noto hilt flash -> instant natural world release!
+//   - Phase 5: tracked glint, then independent fracture, exposure and sky fades
 // =========================================================================
 const char* const kShaderJcePostSrc = R"(
 cbuffer JcePostCB : register(b0) {
@@ -558,6 +570,8 @@ cbuffer JcePostCB : register(b0) {
     float4 uHiltUvFlag;   // xy = hilt uv, z = valid anchor, w = valid fracture projection
     float4 uCutPlane[8];
     float4 uCutSlip[8];
+    float4 uEclipse;
+    float4 uWave;
 };
 Texture2D g_sceneTex      : register(t0);
 Texture2D g_fractalTex    : register(t1);
@@ -639,6 +653,16 @@ void ReconstructWorldPos(float2 uv, out float3 wp, out float3 rayDir, out float 
     }
 }
 
+// Reject samples that would pull a foreground hand into a distant cell.
+bool JceNearSource(float2 uv) {
+    if (uFxParams.w<0.5f) return false;
+    uv=clamp(uv,0.001f,0.999f);
+    float z=g_sceneDepthTex.Load(int3(uv/uScreenParams.xy,0)).r;
+    float4 h=mul(uInvViewProj,float4(uv*float2(2,-2)+float2(-1,1),z,1));
+    float3 v=h.xyz-h.w*uCamPosOriginU.xyz;
+    return z>=0 && z<1 && h.w>0 && dot(v,v)<1.15f*1.15f*h.w*h.w;
+}
+
 // Same signed half-spaces and displacements as the CPU ribbon pass.
 // Inverse of the rigid motion used by TraceCut. Sample the whole cell.
 float3 InverseCell(float3 wp) {
@@ -677,6 +701,33 @@ float3 JceMidnight(float3 scene, float2 uv, float radius) {
     return shade * lerp(1.10f,0.74f,smoothstep(0.28f,0.96f,radius));
 }
 
+// Project the cast-locked corona along the same refracted ray as the sky.
+float3 JceEclipse(float3 sky, float3 ray, float mask) {
+    if (uEclipse.w <= 0) return sky;
+    float3 axis = uEclipse.xyz-uCamPosOriginU.xyz;
+    float len = max(length(axis),0.01f);
+    axis /= len;
+    float facing = dot(ray,axis);
+    if (facing<=0.0f) return sky;
+    float3 p = (ray-axis*facing)*(len/(4.6f*max(facing,0.001f)));
+    float r=length(p);
+    if (r>=1) return sky;
+    float3 side=normalize(cross(float3(0,1,0),axis)+float3(0.00001f,0,0));
+    float a=atan2(dot(p,cross(axis,side)),dot(p,side)+0.00001f);
+    float t=uPhaseParams.w;
+    float wind=sin(a*3+t*1.3f)+0.5f*sin(a*7-t*2.1f);
+    float strand=0.5f+0.5f*sin(a*17+2.8f*wind-9*r+t);
+    float flare=saturate(0.41f+0.32f*wind+0.27f*strand);
+    float d=r-0.395f-0.009f*wind;
+    float rim=exp(-abs(d-0.013f)*48);
+    float veil=exp(-max(d,0)/(0.055f+0.22f*flare*flare))*(1-smoothstep(0.72f,1,r));
+    float core=1-smoothstep(-0.024f,0.01f,d);
+    float3 hot=lerp(float3(0.44f,0.27f,0.89f),float3(1.0f,0.34f,0.23f),saturate(0.54f+0.42f*wind));
+    float3 light=MaybeLinP(hot)*(0.56f+0.54f*flare)+MaybeLinP(float3(1,0.78f,0.68f))*rim;
+    float3 c=lerp(light,MaybeLinP(float3(0.023f,0.011f,0.044f)),core);
+    return lerp(sky,c,mask*uEclipse.w*saturate(max(core,rim+veil*(0.37f+0.61f*flare))));
+}
+
 // Sample the upper hemisphere in world space. Use the displaced scene UV
 // so that a cut carries its own sky and its own building silhouette.
 float3 JceSky(float3 scene, float2 uv, float strength, bool opening) {
@@ -696,6 +747,7 @@ float3 JceSky(float3 scene, float2 uv, float strength, bool opening) {
         float az = atan2(ray.z,ray.x+1e-7f)*0.159154943f;
         float2 silk = SampleFracTop(float2(12*az+0.12f*t,0.10f+0.51f*ray.y+0.28f*cloud.r));
         float front = 0.08f + 0.86f*saturate((uPhaseParams.z-0.06f)/0.48f);
+        if (uPhaseParams.z>0.6f) front=0.20f+0.24f*cloud.r+0.11f*sin(5*t+6*p.x);
         float wave = exp2(-14*(ray.y-front)*(ray.y-front));
         float rays = smoothstep(0.15f,0.85f,silk.g+0.22f*cloud.g);
         float3 glow = lerp(float3(0.48f,0.34f,0.94f),float3(0.36f,0.92f,1),silk.r);
@@ -706,7 +758,8 @@ float3 JceSky(float3 scene, float2 uv, float strength, bool opening) {
     float mist = exp2(-28*band*band)*(0.22f+0.78f*detail.g);
     float3 sky = lerp(float3(0.055f,0.085f,0.23f),float3(0.16f,0.31f,0.58f),cloud.r);
     sky += float3(0.06f,0.29f,0.36f)*mist;
-    return lerp(scene,MaybeLinP(sky),mask*strength);
+    sky += float3(0.18f,0.035f,0.12f)*smoothstep(0.36f,0.75f,detail.r)*mist;
+    return JceEclipse(lerp(scene,MaybeLinP(sky),mask*strength),ray,mask);
 }
 
 float4 PS_JcePost(VS_OUT i) : SV_TARGET {
@@ -730,6 +783,8 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
     float2 rDir   = (rDist > 1e-4f) ? normalize(fromC) : float2(1.0f, 0.0f);
 
     float2 skyUv = uv;
+    float3 stormRay=0;
+    float lightWeight=0;
     float3 col = SampleScene(uv);
     // A read-only DSV cannot occlude a fullscreen post pass. Restore the
     // original near geometry before the charge/burst optics touch it.
@@ -743,23 +798,36 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
                 return float4(g_beforeDomain.Load(pixel).rgb,1);
         }
     }
-    // Keep a single sample per pixel. Fade the displacement at the lens and
-    // frame boundaries rather than blending two copies of a shifted object.
-    if (phase>2.5f && phase<4.5f && uHiltUvFlag.w>0.5f) {
+    // Fade the displacement at the lens and frame boundaries.
+    if (phase>2.5f && phase<5.5f && uHiltUvFlag.w>0.5f && (phase<4.5f || pEl<0.26f)) {
         float3 wp, ray;
         float dist, raw;
         bool sky;
         ReconstructWorldPos(uv,wp,ray,dist,sky,raw);
         float protect=JceProtectWeight(uv,burstCenter,uHiltUvFlag.xy,aspect);
-        float w=JceScreenEdgeFade(uv,aspect)*smoothstep(1.10f,2.15f,dist)*(1.0f-0.85f*protect);
-        float4 pos=mul(uViewProj,float4(InverseCell(wp),1));
+        float w=JceScreenEdgeFade(uv,aspect)*smoothstep(1.15f,2.15f,dist)*(1.0f-0.85f*protect);
+        stormRay=ray;
+        lightWeight=smoothstep(1.1f,2.15f,dist)*(1-0.64f*protect);
+        float release=phase>4.5f ? 1-smoothstep(0.06f,0.24f,pEl) : 1;
+        float tremble=phase>4.5f ? 1+0.12f*sin(pEl*340)*release : 1;
+        w*=release*tremble;
+        float4 pos=0;
+        [branch] if (uCutSlip[0].w>0 && release>0)
+            pos=mul(uViewProj,float4(InverseCell(wp),1));
         if(pos.w>0.05f && w>0.001f) {
             float2 delta=pos.xy/pos.w*float2(0.5f,-0.5f)+0.5f-uv;
             float magnitude=length(delta*float2(aspect,1));
-            float limit=sky ? 0.040f : 0.065f;
+            float limit=sky ? 0.059f : 0.069f;
             delta*=min(1.0f,limit/max(magnitude,1e-6f))*w;
+            if (JceNearSource(uv+delta)) delta=0;
             skyUv=uv+delta;
             col=SampleScene(skyUv);
+            if (phase>3.5f && !JceNearSource(uv+delta*0.38f)) {
+                // A faint second facet inside displaced cells. It retreats with
+                // the displacement and cannot duplicate the near hands.
+                float ghost=(0.14f+0.13f*smoothstep(0.0f,0.055f,pEl)*(phase>4.5f ? 1:0));
+                col=lerp(col,SampleScene(uv+delta*0.38f),ghost*w*smoothstep(0.006f,0.034f,magnitude));
+            }
         }
     }
 
@@ -787,10 +855,30 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
 
             // Soft aurora halo bloom concentrated near burst origin -> magenta outer rim
             float coreGlow = exp(-rBurst * 3.1f) * burstEnv;
-            float ringGlow = exp(-pow((rBurst - 0.45f * saturate(pEl / 0.45f) - 0.12f) * 4.5f, 2.0f)) * burstEnv;
+            float ringD = (rBurst - 0.45f * saturate(pEl / 0.45f) - 0.12f) * 4.5f;
+            float ringGlow = exp(-ringD*ringD) * burstEnv;
             col += MaybeLinP(float3(0.42f, 0.90f, 1.00f)) * (coreGlow * 0.27f);
             col += MaybeLinP(float3(0.76f, 0.32f, 0.88f)) * (ringGlow * 0.18f);
             col = JceSky(col,uv,burstEnv,true);
+        }
+
+        // A brief faceted lens precedes the long radial wake.
+        if (pEl<0.16f) {
+            float angle=atan2(fromB.y,fromB.x*aspect+0.00001f);
+            float crest=0.065f+2.9f*pEl+0.014f*sin(17*angle)+0.009f*sin(39*angle);
+            float d=rBurst-crest;
+            float lens=exp2(-580*d*d)*(1-smoothstep(0.06f,0.16f,pEl));
+            col=lerp(col,SampleScene(uv-fromB*0.17f),0.65f*lens)
+                +MaybeLinP(float3(0.31f,0.81f,1))*0.30f*lens;
+        }
+        // Two breaths above the existing terrain-projected ring.
+        float breath=0.66f*exp2(-120*(phaseT-0.57f)*(phaseT-0.57f))
+                    +exp2(-195*(phaseT-0.91f)*(phaseT-0.91f));
+        if (breath>0.003f) {
+            float flow=SampleFracTop(uv*float2(1.6f,1.1f)+float2(-0.16f*pEl,0.27f*pEl)).g;
+            float haze=(0.28f+0.72f*flow)*(1-smoothstep(0.12f,1.05f,rBurst));
+            col+=MaybeLinP(float3(0.22f,0.69f,1))*breath*(0.036f+0.18f*haze);
+            col=JceSky(col,uv,0.52f*breath,true);
         }
 
         // Cool blue pressure vignette as domain stabilizes (F048-F095)
@@ -798,9 +886,9 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         col = lerp(col, col * MaybeLinP(float3(0.68f, 0.86f, 1.12f)), vig * 0.58f);
         col += MaybeLinP(float3(0.32f, 0.85f, 1.00f)) * (uFxParams.x * 0.18f);
     } else if (phase < 2.5f) {
-        // Phase 2: Crisp Single-Center Ice-White Anamorphic Flash + Silky Cool Indigo-Cyan Suction Vortex -> Midnight Void!
-        // (Zero muddy red/green RGB blotches, zero dead double horizontal bars!)
-        float flashEnv = exp(-phaseT * 6.5f);
+        // Timed in seconds, independent of the number of frames rendered.
+        if (pEl<0.016f) return float4(col*0.72f,1);
+        float flashEnv = 1-smoothstep(0.065f,0.090f,pEl);
         float vortexEnv = sin(saturate(phaseT * 1.35f) * 3.1415926f);
 
         float2 fA = SampleFracTop(uv * 2.4f + float2(pEl * 0.55f, -pEl * 0.35f));
@@ -817,88 +905,68 @@ float4 PS_JcePost(VS_OUT i) : SV_TARGET {
         col += MaybeLinP(float3(0.18f, 0.45f, 0.98f)) * (vortexGlow * 0.22f);
 
         // Smooth transition into deep midnight indigo void (F122 -> F144)
-        float darkAmt = smoothstep(0.18f, 0.90f, phaseT);
+        float darkAmt = smoothstep(0.13f, 0.84f, phaseT);
         col = lerp(col, JceMidnight(col,uv,rDist), darkAmt);
         col = JceSky(col,uv,0.32f*darkAmt,false);
 
-        // Single sharp horizontal + radial ice-white center draw-flash (exact F112!)
-        float2 dB = uv - burstCenter;
-        float hFlare = exp(-abs(dB.y) * 95.0f) * exp(-abs(dB.x) * 1.25f) * flashEnv;
-        float cBloom = exp(-rBurst * 4.5f) * flashEnv;
-        col += MaybeLinP(float3(0.74f, 0.95f, 1.00f)) * (hFlare * 1.55f + cBloom * 0.75f);
-        col += MaybeLinP(float3(0.84f, 0.97f, 1.00f)) * (uFxParams.x * 0.22f);
+        float bars=smoothstep(0.032f,0.075f,pEl)*(1-smoothstep(0.115f,0.185f,pEl));
+        float gap=0.008f+0.18f*pEl;
+        float hFlare=exp(-abs(fromB.y+gap)*185-abs(fromB.x)*2.3f)
+                    +0.70f*exp(-abs(fromB.y-gap)*245-abs(fromB.x+0.09f)*3.1f);
+        col+=MaybeLinP(float3(0.74f,0.95f,1))*(bars*hFlare+flashEnv*(0.32f*exp(-rBurst*5)+0.13f));
+        float first=exp2(-1550*(pEl-0.184f)*(pEl-0.184f));
+        float second=exp2(-870*(pEl-0.394f)*(pEl-0.394f));
+        float2 base=fromB*float2(aspect,1)-float2(0,0.065f+0.075f*second);
+        float ignition=(first+0.78f*second)*exp(-length(base)*13);
+        col+=MaybeLinP(float3(1,0.71f,0.40f))*ignition*1.72f;
     } else if (phase < 3.5f) {
         // Phase 3: Deep midnight void backdrop (true-3D spatial slashes render right on top!)
         float protect = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
-        col = lerp(JceMidnight(col,uv,rDist), JceHold(col,protect), smoothstep(0.83f,1.0f,phaseT));
+        col = lerp(JceMidnight(col,skyUv,rDist), JceHold(col,protect), smoothstep(0.83f,1.0f,phaseT));
         col = JceSky(col,skyUv,lerp(0.32f,0.78f,smoothstep(0.83f,1.0f,phaseT)),false);
+        float sweep=dot(stormRay,uWave.xyz);
+        float light=lightWeight*uWave.w*(0.28f+0.72f*exp2(-4.2f*sweep*sweep));
+        col=col*(1+0.62f*light)+MaybeLinP(float3(0.13f,0.32f,0.75f))*light*0.42f;
     } else if (phase < 4.5f) {
         float protect = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
         col = JceHold(col,protect);
         col = JceSky(col,skyUv,0.78f,false);
     } else if (phase < 5.5f) {
-        // Phase 5: 0..0.060s 3D world fracture critical tremble + triple-ghost (F310!) -> 0.060s+ instant release to natural world!
-        if (pEl < 0.060f) {
-            float3 wp, rayDir;
-            float camDist, rawDepth;
-            bool isSky;
-            ReconstructWorldPos(uv, wp, rayDir, camDist, isSky, rawDepth);
-
-            float3 shift3D = uHiltUvFlag.w>0.5f ? InverseCell(wp)-wp : float3(0,0,0);
-            float distWeight = isSky ? 1.0f : smoothstep(0.95f, 1.45f, camDist);
-            if (uFxParams.w > 0.5f && rawDepth < 0.014f) distWeight = 0.0f;
-
-            float jitter = sin(pEl * 360.0f) * 0.25f;
-            float edgeFade = JceScreenEdgeFade(uv, aspect);
-            float protect  = JceProtectWeight(uv, burstCenter, uHiltUvFlag.xy, aspect);
-            float refrW    = distWeight * edgeFade * (1.0f - 0.90f * protect);
-            float2 refrUv = uv;
-            float4 shiftedClip = mul(uViewProj, float4(wp + shift3D * (1.0f + jitter), 1.0f));
-            if (shiftedClip.w > 0.05f) {
-                float2 projUv = float2(shiftedClip.x / shiftedClip.w * 0.5f + 0.5f,
-                                       0.5f - shiftedClip.y / shiftedClip.w * 0.5f);
-                float2 deltaUv = clamp(projUv - uv, float2(-90.0f, -65.0f) * uScreenParams.xy, float2(90.0f, 65.0f) * uScreenParams.xy);
-                refrUv = uv + deltaUv * refrW;
-            }
-            // Crisp horizontal triple-image split at the exact Noto click frame (F310!)
-            float3 c0 = SampleScene(refrUv);
-            float3 c1 = SampleScene(refrUv + float2(24.0f, 0.0f) * uScreenParams.xy * refrW);
-            float3 c2 = SampleScene(refrUv - float2(24.0f, 0.0f) * uScreenParams.xy * refrW);
-            col = (c0 * 0.58f + c1 * 0.23f + c2 * 0.23f) * MaybeLinP(float3(0.86f, 0.93f, 1.05f));
-            col = JceSky(col,refrUv,0.78f,false);
-        } else {
-            // Instant shatter release shockwave fading rapidly to crisp natural DL1 world!
-            float shockT = saturate((pEl - 0.060f) / 0.22f);
-            float ca = (1.0f - shockT) * 0.011f * smoothstep(0.10f, 0.90f, rDist);
-            col.r = SampleScene(uv + rDir * ca).r;
-            col.b = SampleScene(uv - rDir * ca).b;
-            float coolFade = 1.0f - saturate((pEl - 0.060f) / 0.28f);
-            col = lerp(col, col * MaybeLinP(float3(0.90f, 0.95f, 1.03f)), coolFade * 0.35f);
+        // The click, glass release, exposure and sky have distinct envelopes.
+        float protect=JceProtectWeight(uv,burstCenter,uHiltUvFlag.xy,aspect);
+        float shock=smoothstep(0.06f,0.094f,pEl)*(1-smoothstep(0.094f,0.255f,pEl));
+        if (shock>0) {
+            float ca=shock*0.008f*smoothstep(0.1f,0.90f,rDist)*lightWeight;
+            col.r=SampleScene(skyUv+rDir*ca).r;
+            col.b=SampleScene(skyUv-rDir*ca).b;
         }
+        col=lerp(JceHold(col,protect),col,smoothstep(0.095f,0.50f,pEl));
+        col=JceSky(col,skyUv,0.78f*(1-smoothstep(0.18f,0.68f,pEl)),false);
+        col+=MaybeLinP(float3(0.70f,0.87f,1))*uFxParams.x*(0.052f*shock)*lightWeight;
 
-        // Razor Noto sheath-click starburst + sleek horizontal ice-white lens flare (exact F308-F310!)
-        float cf = uFxParams.y;
-        if (cf > 0.01f) {
-            float2 hiltUv = uHiltUvFlag.xy;   // M1b: 星芒锚在真实刀镡/刀柄投影上(此前硬编码会错位)
-            float2 dH = uv - hiltUv;
-            float hBar = exp(-abs(dH.y) * 154.0f) * exp(-abs(dH.x*aspect) * 5.2f);
-            float vBar = exp(-abs(dH.x * aspect) * 95.0f) * exp(-abs(dH.y) * 14.0f);
-            float core = exp(-length(float2(dH.x * aspect, dH.y)) * 28.0f);
-            col += MaybeLinP(float3(0.76f, 0.96f, 1.00f)) * ((hBar * 1.55f + vBar * 0.85f + core * 1.95f) * cf);
-            float2 local = dH * float2(aspect,1);
-            if (dot(local,local) < 0.012f && pEl < 0.16f) {
-                float age = saturate(pEl / 0.16f);
-                [unroll] for (int k=0; k<6; ++k) {
-                    float angle = 6.283185f*Hash11(seed*0.016f + k*7.13f);
-                    float2 dir = float2(cos(angle),sin(angle));
-                    float travel = (0.012f+0.083f*age)*(0.42f+0.56f*Hash11(k+seed*0.031f));
-                    float2 q = local - dir*travel;
-                    float2 st = float2(dot(q,dir)*185.0f,dot(q,float2(-dir.y,dir.x))*890.0f);
-                    col += MaybeLinP(float3(0.86f,0.95f,1.0f)) * (exp(-dot(st,st))*cf*(1.0f-age));
+        // Never render a glint at the fallback protection coordinates.
+        float cf=uFxParams.y;
+        if (cf>0.001f && uHiltUvFlag.z>0.5f) {
+            float2 local=(uv-uHiltUvFlag.xy)*float2(aspect,1);
+            float warm=1-smoothstep(0.035f,0.088f,pEl);
+            float streak=smoothstep(0.026f,0.052f,pEl);
+            float hBar=exp(-abs(local.y)*420-abs(local.x)*5.7f);
+            float vBar=exp(-abs(local.x)*355-abs(local.y)*36);
+            float core=exp(-length(local)*94);
+            float3 spark=lerp(float3(0.74f,0.92f,1),float3(1,0.72f,0.33f),warm);
+            col+=MaybeLinP(spark)*cf*(core*2.8f+vBar*0.84f+hBar*(0.14f+1.62f*streak));
+            if (dot(local,local)<0.016f && pEl>0.03f && pEl<0.21f) {
+                float age=saturate((pEl-0.03f)/0.18f);
+                [unroll] for (int k=0;k<8;++k) {
+                    float angle=6.283185f*Hash11(seed*0.016f+k*7.13f);
+                    float2 dir=float2(cos(angle),sin(angle));
+                    float travel=(0.01f+0.105f*age)*(0.42f+0.56f*Hash11(k+seed*0.031f));
+                    float2 q=local-dir*travel-float2(0,0.014f*age*age);
+                    float2 st=float2(dot(q,dir)*161,dot(q,float2(-dir.y,dir.x))*904);
+                    col+=MaybeLinP(float3(1,0.82f,0.52f))*(exp(-dot(st,st))*streak*cf*(1-age));
                 }
             }
         }
-        col += MaybeLinP(float3(0.80f, 0.95f, 1.00f)) * (uFxParams.x * 0.16f);
     } else {
         float fade = 1.0f - phaseT;
         col = lerp(col, col * MaybeLinP(float3(0.96f, 0.98f, 1.02f)), fade * 0.18f);
@@ -1026,7 +1094,7 @@ bool ProjectWorldToUV(const Mtx44& vp, const Vec3& wp, float& outU, float& outV)
 }
 
 // M1: shared screen-space protect anchors — 3P player torso centre + 1P hilt/tsuba.
-void ComputeJceProtectUv(const RenderFrameSnapshot& snap, float& outCU, float& outCV,
+bool ComputeJceProtectUv(const RenderFrameSnapshot& snap, float& outCU, float& outCV,
                          float& outHU, float& outHV) {
     outCU = 0.5f; outCV = 0.52f;
     if (snap.hasCamera) {
@@ -1036,12 +1104,16 @@ void ComputeJceProtectUv(const RenderFrameSnapshot& snap, float& outCU, float& o
             if (ProjectWorldToUV(snap.viewProj, pcW, ou, ov)) { outCU = ou; outCV = ov; }
         }
     }
-    outHU = 0.45f; outHV = 0.56f;   // 1P click-starburst anchor fallback
-    if (snap.hiltPosValid) {
+    outHU = 0.45f; outHV = 0.56f;   // Protection only, never a light source.
+    if (snap.hasCamera && snap.hiltPosValid) {
         float hu = 0.45f, hv = 0.56f;
         if (ProjectWorldToUV(snap.viewProj, snap.hiltWorldPos, hu, hv) &&
-            hu > 0.0f && hu < 1.0f && hv > 0.0f && hv < 1.0f) { outHU = hu; outHV = hv; }
+            hu > 0.0f && hu < 1.0f && hv > 0.0f && hv < 1.0f) {
+            outHU = hu; outHV = hv;
+            return true;
+        }
     }
+    return false;
 }
 
 // Build a wide, sharp-angled extruded 3D prism mirror plate (front + back + sleek beveled side edge!)
@@ -1287,13 +1359,19 @@ void EnsureEclipseWorldAnchor(const RenderFrameSnapshot& snap) {
     g_eclipseSeed = s;
     Vec3 fwdH = VNorm({snap.camFwd.x, 0.0f, snap.camFwd.z}, {0.0f, 0.0f, 1.0f});
     Vec3 rgtH = VNorm(VCross({0.0f, 1.0f, 0.0f}, fwdH), {1.0f, 0.0f, 0.0f});
-    // Place high in sky slightly right-forward of cast heading, then lock strictly in 3D world space!
+    // Keep the direction fixed across burst, storm, hold and glass.
     Vec3 dir = VNorm(VAdd(VMul(fwdH, 0.90f), VMul(rgtH, 0.36f)), fwdH);
     g_eclipseWorldPos = {
         snap.jce.originWorld.x + dir.x * 22.0f,
         snap.jce.originWorld.y + 11.5f,
         snap.jce.originWorld.z + dir.z * 22.0f
     };
+}
+
+Vec3 CastForward(Vec3 facing) {
+    facing=VNorm({facing.x,0,facing.z},{0,0,1});
+    const Vec3 right=VCross({0,1,0},facing);
+    return VSub(VMul(facing,0.92848f),VMul(right,0.37139f));
 }
 
 void RenderHighSkyEclipse3D(const RenderFrameSnapshot& snap, const SharedResources& r, float alpha) {
@@ -1332,33 +1410,53 @@ float Ramp(float x) {
     x = std::clamp(x,0.0f,1.0f);
     return x*x*(3.0f-2.0f*x);
 }
-Fracture MakeFracture(uint32_t seed, float atkR, float t) {
+// Normalized 1.23 s storm. All five sweeps reach full length before the snap.
+constexpr float kWaveSpacing = 0.072f;
+constexpr float kDrawTime = 0.072f;
+constexpr float kSnap = 0.396f;
+Fracture MakeFracture(uint32_t seed, float atkR, float t, Vec3 eclipseLocal) {
     Fracture field{};
     const float spin = Hash01(seed+307u,0)*6.283185f;
+    const Vec3 forward=CastForward(eclipseLocal);
+    const float heading=std::atan2(forward.z,forward.x);
     for (int i=0; i<60; ++i) {
         auto rnd = [&](uint32_t salt) { return Hash01(seed+salt,i); };
-        const float az = spin + 2.3999632f*i + 0.24f*rnd(359u);
-        const float y = -0.16f + 1.14f*((i*31)%60 + rnd(373u))/60.0f;
+        // Ten of the existing blades converge ahead of the cast. Distribute
+        // the remainder around the player so side and rear views still work.
+        const bool lead=i%6==2;
+        const float az = lead ? heading+1.16f*(rnd(359u)-0.5f)
+                              : spin+2.3999632f*i+0.24f*rnd(359u);
+        const float y = lead ? -0.14f+0.64f*rnd(373u)
+                             : -0.16f+1.14f*((i*31)%60+rnd(373u))/60.0f;
         const float h = std::sqrt(1.0f-y*y);
         const Vec3 radial{std::cos(az)*h,y,std::sin(az)*h};
         const Vec3 side{-std::sin(az),0,std::cos(az)};
         const float radius = std::min(atkR*0.53f,4.2f+7.4f*rnd(389u));
-        const float tilt = (i%3 == 0 ? 1.08f : -0.24f) + (rnd(401u)-0.5f)*0.93f;
+        const float tilt = lead ? 2.44f*(rnd(401u)-0.5f)
+                                : (i%3==0 ? 1.08f:-0.24f)+(rnd(401u)-0.5f)*0.93f;
         const Vec3 axis = VAdd(VMul(side,std::cos(tilt)),VMul(VCross(side,radial),std::sin(tilt)));
         field.strikes[i] = {VAdd({0,1.45f,0},VMul(radial,radius)),axis,radial,
-                            radius*(0.55f+0.58f*rnd(419u)),radius,(i%5)*0.088f+rnd(317u)*0.065f};
+                            radius*(0.55f+0.58f*rnd(419u)),radius,(i%5)*kWaveSpacing+rnd(317u)*0.035f};
     }
     // The last two waves cleave the earlier strokes. Each plane contains
     // its driving blade; the two half-spaces slide in opposite directions.
-    constexpr int drivers[kCuts] = {3,18,33,48,9,24,39,54};
+    constexpr int drivers[kCuts] = {3,13,28,48,9,24,44,59};
     for (int k=0; k<kCuts; ++k) {
         const auto& blade = field.strikes[drivers[k]];
-        const float lean = Hash01(seed+701u,k)<0.5f ? -0.88f : 0.88f;
-        const Vec3 n = VNorm(VAdd(VMul(VCross(blade.radial,blade.axis),0.48f),VMul(blade.radial,lean)));
-        // Stagger the cleaves within a short impact window after the final wave.
-        const float open = Ramp((t-0.506f-0.36f*(blade.birth-0.264f))/0.048f);
-        const float step = (0.080f+0.085f*Hash01(seed+719u,k))*open;
-        field.planes[k] = {n,VMul(VAdd(blade.axis,VMul(n,0.32f)),step),VDot(n,blade.mid)};
+        const float lean = (Hash01(seed+701u,k)-0.5f)*0.85f;
+        Vec3 n = VNorm(VAdd(VCross(blade.radial,blade.axis),VMul(blade.radial,lean)));
+        // Two strike planes also cross the corona on the 26 m sky shell.
+        if (k==0 || k==5) {
+            const Vec3 eye{0,1.65f,0};
+            Vec3 target=VAdd(eye,VMul(VNorm(VSub(eclipseLocal,eye)),26.0f));
+            target.y += k==0 ? -0.42f : 0.95f;
+            n=VNorm(VCross(blade.axis,VSub(target,blade.mid)),n);
+        }
+        const float dt=t-kSnap;
+        const float open=k<4 ? Ramp(dt/0.012f) : Ramp((dt-0.009f*(k-3))/0.028f);
+        const float recoil=1.0f+0.18f*(1.0f-Ramp((dt-0.055f)/0.085f));
+        const float step = (0.102f+0.083f*Hash01(seed+719u,k))*open*recoil;
+        field.planes[k] = {n,VMul(VAdd(blade.axis,VMul(n,0.44f)),step),VDot(n,blade.mid)};
     }
     return field;
 }
@@ -1466,76 +1564,49 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     // jce.fieldRadius (40m).
     const float atkR = std::max(8.0f, jce.attackRadius);
 
-    // ---- M2 (连斩密度 / 刀光材质): Phase-3-only visual constants; combat timing is untouched. ----
-    constexpr float kM2CoreScale = 0.34f;
-    constexpr float kM2HaloScale = 0.27f;
-
-    // High-sky 3D dimensional eclipse anchor (exact F132-F166!)
-    RenderHighSkyEclipse3D(snap, r, 0.88f);
-
-    std::vector<RibbonVertex3D> darkPlanes;
-    std::vector<RibbonVertex3D> wideHalos;
-    std::vector<RibbonVertex3D> razorCores;
-    std::vector<RibbonVertex3D> elecVerts;
+    std::vector<RibbonVertex3D> darkPlanes, wideHalos, razorCores, elecVerts;
     darkPlanes.reserve(4096);
-    wideHalos.reserve(16384);
-    razorCores.reserve(24576);
-    elecVerts.reserve(2048);
+    wideHalos.reserve(4096);
+    razorCores.reserve(6144);
+    elecVerts.reserve(64);
 
-    // 1. 12 Giant 3D Indigo-Black Spatial Tear Shadow Planes slicing the midnight void
-    for (int i = 0; i < 12; ++i) {
-        float spT = Hash01(seed + 13u, static_cast<uint32_t>(i)) * 0.65f;
-        float age = (t - spT) / 0.36f;
-        if (age < 0.0f || age > 1.0f) continue;
-        float env = std::sin(age * kPi);
-        float yaw = Hash01(seed + 29u, static_cast<uint32_t>(i)) * 6.283185f;
-        float dist = 3.5f + Hash01(seed + 41u, static_cast<uint32_t>(i)) * (atkR * 0.75f);
-        float h = 1.0f + Hash01(seed + 59u, static_cast<uint32_t>(i)) * 6.5f;
-        Vec3 c = {orig.x + std::cos(yaw) * dist, orig.y + h, orig.z + std::sin(yaw) * dist};
-        Vec3 d1 = VNorm({Hash01(seed + 71u, i) - 0.5f, Hash01(seed + 83u, i) - 0.5f, Hash01(seed + 97u, i) - 0.5f});
-        Vec3 d2 = VNorm(VCross(d1, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
-        Push3DPlaneQuad(darkPlanes, c, VMul(d1, 4.5f), VMul(d2, 2.2f), 0, 0, 1, 1, 0.03f, 0.05f, 0.16f, 0.42f * env);
-    }
-
-    // 2. M2: 4 Giant 3D Curved Crescent Spatial Arcs (少量弧形起笔, exact F144/F156)
-    for (int i = 0; i < 4; ++i) {
-        float spT = Hash01(seed + 131u, static_cast<uint32_t>(i)) * 0.52f;
-        float life = 0.24f + 0.14f * Hash01(seed + 149u, static_cast<uint32_t>(i));
-        float age = (t - spT) / life;
-        if (age < 0.0f || age > 1.0f) continue;
-        float env = std::sin(age * kPi);
-        float sweep = std::min(1.0f, age * 3.2f);
-
-        float az  = Hash01(seed + 167u, i) * 6.283185f;
-        float rad = 4.2f + Hash01(seed + 179u, i) * 6.8f;
-        float cy  = 1.2f + Hash01(seed + 191u, i) * 4.5f;
-        Vec3 arcC = {orig.x + std::cos(az) * 2.2f, orig.y + cy, orig.z + std::sin(az) * 2.2f};
-
-        Vec3 axA = VNorm({Hash01(seed + 211u, i) - 0.5f, (Hash01(seed + 223u, i) - 0.5f) * 0.7f, Hash01(seed + 227u, i) - 0.5f});
-        Vec3 tmp = VNorm({Hash01(seed + 239u, i) - 0.5f, 1.0f, Hash01(seed + 251u, i) - 0.5f});
-        Vec3 axB = VNorm(VCross(axA, tmp), {0.0f, 1.0f, 0.0f});
-
-        float arcSpan = 1.65f + 0.85f * Hash01(seed + 263u, i);
-        float aStart  = Hash01(seed + 271u, i) * 6.283185f;
-        constexpr int kSegs = 16;
-        Vec3 prevPt{};
-        for (int s = 0; s <= kSegs; ++s) {
-            float u = static_cast<float>(s) / static_cast<float>(kSegs);
-            if (u > sweep) break;
-            float th = aStart + u * arcSpan;
-            Vec3 pt = VAdd(arcC, VAdd(VMul(axA, std::cos(th) * rad), VMul(axB, std::sin(th) * rad)));
-            if (s > 0) {
-                float taper = std::sin(u * kPi);
-                float uPrev = static_cast<float>(s - 1) / static_cast<float>(kSegs);
-                bool violet = (i % 2 == 0);
-                Push3DRibbonSegment(wideHalos, prevPt, pt, snap.camPos,
-                                    0.32f * kM2HaloScale * taper * env, 0.32f * kM2HaloScale * taper * env, uPrev, u,
-                                    violet ? 0.68f : 0.25f, violet ? 0.42f : 0.85f, 1.0f, 0.78f * env);
-                Push3DRibbonSegment(razorCores, prevPt, pt, snap.camPos,
-                                    0.075f * kM2CoreScale * taper * env, 0.075f * kM2CoreScale * taper * env, uPrev, u,
-                                    0.98f, 0.99f, 1.0f, 0.98f * env);
-            }
-            prevPt = pt;
+    // Curved lead strokes live in the cast's frame. Turning the camera
+    // reveals their depth instead of carrying the arc along with the view.
+    const Vec3 forward=CastForward(VSub(g_eclipseWorldPos,orig));
+    const Vec3 across=VCross({0,1,0},forward);
+    for (int i=0; i<4; ++i) {
+        const float age=(t-i*kWaveSpacing)/(0.26f+0.048f*i);
+        if (age<=0 || age>=1) continue;
+        const float env=Ramp(age/0.15f)*(1-Ramp((age-0.40f)/0.6f));
+        const float sweep=Ramp(age/0.27f);
+        const float distance=std::min(atkR*0.48f,5.0f+1.45f*i);
+        const float tilt=(i==1 ? -0.96f : i==3 ? -0.18f:0.48f)+0.55f*(Hash01(seed+211u,i)-0.5f);
+        const Vec3 tangent=VAdd(VMul(across,std::cos(tilt)),{0,std::sin(tilt),0});
+        const Vec3 normal=VCross(forward,tangent);
+        const Vec3 centre=VAdd(VMul(forward,distance),{0,1.85f+1.4f*Hash01(seed+191u,i),0});
+        const float bendScale=(i==0 ? 0.69f : i==2 ? -0.44f : 0.23f);
+        const float skew=0.58f*(Hash01(seed+223u,i)-0.5f);
+        auto point=[&](float u) {
+            float x=(2*u-1)*(i%2 ? -1.0f:1.0f);
+            float bend=bendScale*(0.18f-(x-skew)*(x-skew));
+            return VAdd(centre,VMul(VAdd(VMul(tangent,1.46f*x),VAdd(VMul(normal,bend),
+                        VMul(forward,-0.24f*x*x))),distance));
+        };
+        constexpr int segments=32;
+        for (int s=0; s<segments; ++s) {
+            const float a=float(s)/segments, b=std::min(sweep,float(s+1)/segments);
+            if (a>=b) break;
+            TraceCut(field,point(a),point(b),[&](float u,float v,Vec3 p,Vec3 q) {
+                const float l=a+(b-a)*u, h=a+(b-a)*v;
+                const float w0=distance*std::sin(kPi*l)*env, w1=distance*std::sin(kPi*h)*env;
+                Vec3 from=VAdd(orig,p), to=VAdd(orig,q);
+                Push3DRibbonSegment(darkPlanes,from,to,snap.camPos,0.064f*w0,0.064f*w1,l,h,
+                                    0.035f,0.021f,0.12f,0.64f*env);
+                Push3DRibbonSegment(wideHalos,from,to,snap.camPos,0.043f*w0,0.043f*w1,l,h,
+                                    i%2 ? 0.14f:0.48f,0.34f,1.0f,0.64f*env);
+                Push3DRibbonSegment(razorCores,from,to,snap.camPos,0.0038f*w0,0.0038f*w1,l,h,
+                                    0.75f,0.74f,1.0f,0.72f*env);
+            });
         }
     }
 
@@ -1545,35 +1616,56 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
         if (age<=0) continue;
         const float fade = 1.0f-Ramp((t-0.69f-0.14f*Hash01(seed+347u,i))/0.17f);
         if (fade<=0) continue;
-        const float head = Ramp(age/0.093f);
+        const float head = Ramp(age/kDrawTime);
         const float flash = 1.0f-Ramp(age/0.17f);
-        const float impact=Ramp((t-0.48f)/0.044f)*(1-Ramp((t-0.56f)/0.10f));
+        const float impact=Ramp((t-kSnap)/0.014f)*(1-Ramp((t-kSnap-0.08f)/0.16f));
         const float energy = fade*Ramp(age/0.018f)*(0.60f+0.40f*Hash01(seed+431u,i));
-        const float width = blade.radius*(0.0021f+0.0010f*Hash01(seed+443u,i));
+        const float width = blade.radius*(0.0017f+0.0022f*Hash01(seed+443u,i))*(i%6==2 ? 1.50f:1.0f);
+        const float wake=(i%4==0 ? 1.0f : 0.24f)*(0.34f+0.66f*flash+0.42f*impact);
         const Vec3 start = VSub(blade.mid,VMul(blade.axis,blade.half));
         const Vec3 end = VAdd(start,VMul(blade.axis,2*blade.half*head));
         TraceCut(field,start,end,[&](float u,float v,Vec3 p,Vec3 q) {
             const Vec3 a=VAdd(orig,p), b=VAdd(orig,q);
             Push3DRibbonSegment(darkPlanes,a,b,snap.camPos,
-                width*(4+5*u),width*(4+5*v),u,v,0.025f,0.035f,0.09f,0.60f*energy);
-            if (flash>0 || impact>0)
-                Push3DRibbonSegment(wideHalos,a,b,snap.camPos,
-                    width*(2+3*u),width*(2+3*v),u,v,0.20f,0.36f,0.91f,energy*(0.23f*flash+0.12f*impact));
+                width*(3+22*wake*u),width*(3+22*wake*v),u,v,0.016f,0.018f,0.085f,0.78f*energy);
+            Push3DRibbonSegment(wideHalos,a,b,snap.camPos,
+                width*(2+16*wake*u),width*(2+16*wake*v),u,v,0.16f,0.30f,0.97f,energy*wake*0.63f);
+            const bool broken=u>0.0f || v<1.0f;
+            const float edge=broken ? impact : 0.0f;
+            // Short, bright facets are the actual severed ends of the parent
+            // stroke. Leave the uninterrupted strokes visible behind them.
+            const float facet=1.0f+edge*(1.0f-Ramp((v-u)/0.26f))*0.86f;
             Push3DRibbonSegment(razorCores,a,b,snap.camPos,
-                width*(0.55f+(0.41f+flash)*u),width*(0.55f+(0.41f+flash)*v),u,v,
-                0.71f,0.87f,1.0f,energy*(0.72f+0.27f*flash+0.24f*impact));
+                width*facet*(0.36f+(1.12f+flash)*u),width*facet*(0.36f+(1.12f+flash)*v),u,v,
+                0.71f,0.77f+0.16f*Hash01(seed+101u,i),1.0f,energy*(0.59f+0.31f*flash+0.29f*edge));
         });
-        if (age<0.093f) {
+        if (age<kDrawTime) {
             const Vec3 trail=VSub(end,VMul(blade.axis,blade.half*std::min(0.44f,2*head)));
             TraceCut(field,trail,end,[&](float u,float v,Vec3 p,Vec3 q) {
                 Push3DRibbonSegment(razorCores,VAdd(orig,p),VAdd(orig,q),snap.camPos,
                     width*(0.35f+1.95f*u),width*(0.35f+1.95f*v),u,v,
-                    0.85f,0.96f,1.0f,energy*std::sin(kPi*age/0.093f));
+                    0.85f,0.96f,1.0f,energy*std::sin(kPi*age/kDrawTime));
             });
         }
     }
 
-    // 5. M2: sparse 3D electric arcs — 4 arcs, each two bent quads (F200-F212)
+    // The dash returns low across the cast footprint just before the landing cue.
+    if (el>0.92f) {
+        float u=Ramp((el-0.92f)/0.14f);
+        float shine=Ramp((el-0.92f)/0.065f)*(1-Ramp((el-1.06f)/0.17f));
+        for (int i=0;i<9;++i) {
+            float reach=2.6f+3.5f*Hash01(seed+901u,i);
+            Vec3 finish=VAdd(orig,VAdd(VMul(forward,0.65f+1.6f*Hash01(seed+921u,i)),
+                                     {0,0.08f+0.68f*Hash01(seed+911u,i),0}));
+            Vec3 path=VAdd(VMul(across,-reach),{0,0.24f+0.06f*i,0});
+            Vec3 a=VAdd(finish,VMul(path,1.0f-0.51f*u));
+            Vec3 b=VAdd(finish,VMul(path,1.0f-u));
+            Push3DRibbonSegment(wideHalos,a,b,snap.camPos,0.025f,0.19f,0,1,0.18f,0.61f,1.0f,0.42f*shine);
+            Push3DRibbonSegment(razorCores,a,b,snap.camPos,0.004f,0.014f,0,1,0.72f,0.94f,1.0f,0.59f*shine);
+        }
+    }
+
+    // Landing electricity.
     if (r.srvElec0001 && t > 0.65f) {
         float eEnv = std::sin(((t - 0.65f) / 0.35f) * kPi);
         int baseFrame = static_cast<int>(el * 28.0f);
@@ -1598,7 +1690,7 @@ void RenderPhase3SpatialSlashes3D(const RenderFrameSnapshot& snap, const SharedR
     }
 
     FlushRibbons3D(r, snap.viewProj, darkPlanes, 1, 0.0f, false, true, nullptr, jce.totalElSec);
-    FlushRibbons3D(r, snap.viewProj, wideHalos,  0, 0.0f, true,  true, nullptr, jce.totalElSec);
+    FlushRibbons3D(r, snap.viewProj, wideHalos,  0,-1.0f, true,  true, nullptr, jce.totalElSec);
     FlushRibbons3D(r, snap.viewProj, razorCores, 0, 1.0f, true,  true, nullptr, jce.totalElSec);
     if (!elecVerts.empty() && r.srvElec0001) {
         FlushRibbons3D(r, snap.viewProj, elecVerts, 2, 1.0f, true, true, r.srvElec0001, jce.totalElSec);
@@ -1694,11 +1786,6 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     if (!isP4 && !isP5Pre && !isP5Fly) return;
     if (!g_vsMirror || !g_psMirror || !g_cbMirror || !r.sceneCopySRV) return;
 
-    // Keep the 3D high-sky dimensional eclipse hanging above the frozen fractured world during Phase 4 & pre-shatter!
-    if (isP4 || isP5Pre) {
-        RenderHighSkyEclipse3D(snap, r, isP5Pre ? 0.95f : 0.86f);
-    }
-
     ID3D11ShaderResourceView* nrmSrv   = r.srvGlassNrm ? r.srvGlassNrm : r.sceneCopySRV;
     ID3D11ShaderResourceView* albSrv   = r.srvDebrisAlb ? r.srvDebrisAlb : r.sceneCopySRV;
     ID3D11ShaderResourceView* depthSrv = (r.hasSceneDepth && r.sceneDepthSRV) ? r.sceneDepthSRV
@@ -1724,8 +1811,8 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     const Vec3 camR = snap.camRight;
     const Vec3 camU = VNorm(VCross(camF, camR), {0.0f, 1.0f, 0.0f});
 
-    const float blastT = isP5Fly ? std::max(0.0f, std::min(1.0f, (jce.phaseElSec - 0.060f) / 0.72f)) : 0.0f;
-    const float flyAlpha = (1.0f - blastT * blastT) * std::min(1.0f, blastT * 28.0f);
+    const float blastT = isP5Fly ? std::clamp((jce.phaseElSec-0.060f)/0.69f,0.0f,1.0f) : 0.0f;
+    const float flyAlpha = (1.0f - blastT * blastT) * Ramp(blastT * 21.0f);
     std::vector<ShardDrawItem> worldItems;
     // Hold all geometry until the hilt flash has passed.
     if (isP5Fly) worldItems.reserve(98);
@@ -1862,8 +1949,8 @@ void RenderPhase4And5MirrorShards3D(const RenderFrameSnapshot& snap, const Share
     crystalVerts.reserve(1024);
     sparkVerts.reserve(512);
 
-    float p5T = isP5Fly ? std::min(1.0f, (jce.phaseElSec - 0.060f) / 0.72f) : 0.0f;
-    float cAlpha = isP5Fly ? (1.0f - p5T * p5T) * 0.88f : 0.48f;
+    float p5T = blastT;
+    float cAlpha = (0.48f+0.40f*Ramp(blastT*12.0f))*(1.0f-blastT*blastT);
     for (int i = 0; i < 72; ++i) {
         float az   = Hash01(seed + 701u, i) * 6.283185f;
         float dist = 1.6f + Hash01(seed + 719u, i) * 9.5f;
@@ -2053,7 +2140,7 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
         const float expandP = std::min(1.0f, el / 0.48f);
         const float easeOut = 1.0f - (1.0f - expandP) * (1.0f - expandP) * (1.0f - expandP);
         const float curR = 1.2f + (fieldR - 1.2f) * easeOut;
-        // Layer 1 (0.00..0.46s): Smooth ground-skimming rolling ice-mist wave ring (exact F004-F008, NO zigzag!)
+        // Layer 1 (0.00..0.46s): smooth ground-skimming ice-mist wave ring.
         if (el < 0.46f) {
             float wt = el / 0.46f;
             float wEase = wt * (0.64f + 0.36f * wt);
@@ -2075,14 +2162,15 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
             DrawDomainPass(r, snap, 1, orig, coneOut, coneIn, 0.16f, bEnv * 0.72f,
                            0.86f, 0.96f, 1.0f, 1.35f, true);
 
-            // Low radial streamers break away from the wake, never from the torso.
+            // A subset of the streamers lifts away from the ground wave.
             if (r.srvFractal) {
                 std::vector<RibbonVertex3D> rays;
                 rays.reserve(44 * 6);
                 Vec3 burstOrig = {orig.x, orig.y + 0.055f, orig.z};
                 for (int i = 0; i < 44; ++i) {
                     float az   = (static_cast<float>(i) / 44.0f) * 6.283185f + (Hash01(jce.seed + 31u, i) - 0.5f) * 0.14f;
-                    float elev = 0.006f + Hash01(jce.seed + 47u, i) * 0.026f;
+                    float elev = i%3==0 ? 0.28f+0.67f*Hash01(jce.seed+47u,i)
+                                        : 0.006f+0.026f*Hash01(jce.seed+47u,i);
                     Vec3 dir   = {std::cos(az) * std::cos(elev), std::sin(elev), std::sin(az) * std::cos(elev)};
                     float r0   = 0.55f + 2.8f * bt * Hash01(jce.seed + 59u, i);
                     float r1   = r0 + (2.7f + 7.5f * bEase) * (0.65f + 0.55f * Hash01(jce.seed + 71u, i));
@@ -2163,6 +2251,24 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
             FlushRibbons3D(r, snap.viewProj, motes, 0, 0.0f, true, true, nullptr, jce.totalElSec);
         }
     } else if (jce.phase == JcePhase::BurstVoid) {
+        EnsureEclipseWorldAnchor(snap);
+        const float el=jce.phaseElSec;
+        if (el>0.055f && el<0.34f) {
+            const Vec3 fwd=CastForward(VSub(g_eclipseWorldPos,orig));
+            const Vec3 left=VCross(fwd,{0,1,0});
+            const float u=Ramp((el-0.055f)/0.147f);
+            const float fade=Ramp((el-0.055f)/0.05f)*(1-Ramp((el-0.18f)/0.16f));
+            std::vector<RibbonVertex3D> trails;
+            for (int k=0;k<10;++k) {
+                Vec3 foot=VAdd(orig,VAdd(VMul(fwd,0.45f+0.86f*Hash01(jce.seed+229u,k)),
+                                         {0,0.20f+1.45f*Hash01(jce.seed+243u,k),0}));
+                Vec3 step=VAdd(VMul(left,4.0f+2.3f*Hash01(jce.seed+249u,k)),VMul(fwd,2.25f));
+                Vec3 tail=VAdd(foot,VMul(step,Ramp((el-0.13f)/0.24f)));
+                Push3DRibbonSegment(trails,tail,VAdd(foot,VMul(step,u)),snap.camPos,
+                                    0.028f,0.082f+0.014f*k,0,1,0.14f,0.54f,1,fade*0.55f);
+            }
+            FlushRibbons3D(r,snap.viewProj,trails,0,-1.0f,true,true,nullptr,jce.totalElSec);
+        }
         // Phase 2: Crisp concentric spinning cyan magic rings + hot cold-white core burst cloud + emerging sky eclipse!
         float fade = 1.0f - jce.phaseT;
         Vec3 gPos = {orig.x, orig.y + 0.025f, orig.z};
@@ -2190,9 +2296,6 @@ void RenderWorldPrePost(const RenderFrameSnapshot& snap, const SharedResources& 
                             0.95f, 0.94f, 0.86f, 0.85f * bEnv);
             FlushRibbons3D(r, snap.viewProj, burstCloud, 2, 0.0f, true, true, r.srvSmoke, jce.totalElSec);
         }
-        if (jce.phaseT > 0.35f) {
-            RenderHighSkyEclipse3D(snap, r, std::min(1.0f, (jce.phaseT - 0.35f) / 0.50f) * 0.88f);
-        }
     }
 }
 
@@ -2201,8 +2304,15 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
 
     const bool storm = snap.jce.phase == JcePhase::SlashStorm;
     const bool cuts = storm || snap.jce.phase == JcePhase::FreezeSheath || snap.jce.phase == JcePhase::ShatterFin;
+    if (snap.hasCamera && (cuts || snap.jce.phase==JcePhase::BurstVoid))
+        EnsureEclipseWorldAnchor(snap);
+    const Vec3 sun=VSub(g_eclipseWorldPos,snap.jce.originWorld);
     const Fracture field = cuts ? MakeFracture(snap.jce.seed,std::max(8.0f,snap.jce.attackRadius),
-                                               storm ? snap.jce.phaseT : 1.0f) : Fracture{};
+                                               storm ? snap.jce.phaseT : 1.0f,sun) : Fracture{};
+    float eclipse=cuts ? 0.91f:0.0f;
+    if (snap.jce.phase==JcePhase::BurstVoid) eclipse=0.91f*Ramp((snap.jce.phaseT-0.35f)/0.55f);
+    if (snap.jce.phase==JcePhase::ShatterFin) eclipse*=1-Ramp((snap.jce.phaseElSec-0.08f)/0.32f);
+    bool skyInPost=false;
     // 1. Fullscreen Optical Post-Process
     if (g_vsPost && g_psPost && g_cbPost) {
         ID3D11ShaderResourceView* fracSrv  = r.srvFractal ? r.srvFractal : r.sceneCopySRV;
@@ -2245,10 +2355,24 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
         cb.camFwdFlag[2]    = snap.camFwd.z;
         cb.camFwdFlag[3]    = origOnScr ? 1.0f : 0.0f;
         float pcU = 0.5f, pcV = 0.52f, hU = 0.45f, hV = 0.56f;
-        ComputeJceProtectUv(snap, pcU, pcV, hU, hV);
+        const bool hiltVisible=ComputeJceProtectUv(snap, pcU, pcV, hU, hV);
         cb.hiltUvFlag[0] = hU; cb.hiltUvFlag[1] = hV;
-        cb.hiltUvFlag[2] = snap.hiltPosValid ? 1.0f : 0.0f;
+        cb.hiltUvFlag[2] = hiltVisible ? 1.0f : 0.0f;
         cb.hiltUvFlag[3] = cuts && invOk ? 1.0f : 0.0f;
+        cb.eclipse[0]=g_eclipseWorldPos.x; cb.eclipse[1]=g_eclipseWorldPos.y;
+        cb.eclipse[2]=g_eclipseWorldPos.z; cb.eclipse[3]=eclipse;
+        if (storm) {
+            // Light sweeps the world in the plane of one actual stroke per wave.
+            const float t=snap.jce.phaseT;
+            const int wave=std::min(4,int(t/kWaveSpacing));
+            const auto& blade=field.strikes[wave];
+            const Vec3 n=VCross(blade.axis,blade.radial);
+            const float age=t-wave*kWaveSpacing;
+            const float pulse=Ramp(age/0.022f)*(1-Ramp((age-0.022f)/0.050f));
+            const float split=Ramp((t-kSnap)/0.016f)*(1-Ramp((t-kSnap-0.016f)/0.054f));
+            cb.wave[0]=n.x; cb.wave[1]=n.y; cb.wave[2]=n.z;
+            cb.wave[3]=pulse*(wave%2 ? 0.67f:1.0f)+0.54f*split;
+        }
         for (int k=0;k<kCuts;++k) {
             const auto& c=field.planes[k];
             float* p=cb.cutPlane[k]; float* s=cb.cutSlip[k];
@@ -2274,11 +2398,16 @@ void RenderPostAndSpatial3D(const RenderFrameSnapshot& snap, const SharedResourc
             r.ctx->OMSetDepthStencilState(r.dssNoDepth, 0);
             r.ctx->RSSetState(r.rsNoCull);
             r.ctx->Draw(3, 0);
+            skyInPost=cb.fxParams[3]>0.5f;
 
             ID3D11ShaderResourceView* nullSrvs[4] = {};
             r.ctx->PSSetShaderResources(0, 4, nullSrvs);
         }
     }
+
+    // Hardware-only depth can still occlude the legacy 3D fallback.
+    if (!skyInPost && snap.hasCamera && eclipse>0.01f)
+        RenderHighSkyEclipse3D(snap,r,eclipse);
 
     // 2. Phase 3: True-3D World-Space Spatial Slash Storm rendered ON TOP of the midnight void (with real REV_Z depth!)
     if (snap.jce.phase == JcePhase::SlashStorm && snap.hasCamera) {

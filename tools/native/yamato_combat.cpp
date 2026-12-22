@@ -1436,7 +1436,7 @@ bool ResolveFppHandHolderModel(void* player, void*& outModel, int& outElemId, bo
 
 bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
                                const Vec3& camFwd, const Vec3& camRight,
-                               Vec3& outHiltWorld, Vec3* outNdc = nullptr) {
+                               Vec3& outHiltWorld, Vec3* outNdc, bool trackedOnly) {
     if (outNdc) *outNdc = {0.0f, 0.0f, 0.0f};
     Vec3 worldPos{};
     bool gotWorld = false;
@@ -1482,7 +1482,7 @@ bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
     // During calm ground lower-left iaido guard (m_fpp_dmc5_yamato_idle solved in true M_eff space,
     // red-line +26.8 deg diagonal: baseline dtrailend1 NDC = (-0.473, -0.522), clipW = 0.177),
     // reject pre-camera/TPP bone outliers while passing normal 1P lower-left projections unmodified.
-    if (IsSteadyYamatoGuard()) {
+    if (!trackedOnly && IsSteadyYamatoGuard()) {
         bool inSteadyBand = projOk && clipW >= 0.08f && clipW <= 0.85f &&
                             ndcX >= -0.85f && ndcX <= 0.05f && ndcY >= -0.90f && ndcY <= -0.12f;
         if (!inSteadyBand) {
@@ -3659,7 +3659,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
             g_jce.firstStrikeMissed  = 0;
             g_jce.lastPhase5RecaptureSec = nowSec;
             g_jce.clickFlash        = 1.0f;
-            g_state.jcClickFlashAlpha = 1.0f;
+            // JCE draws its own glint. Do not stack the ordinary JC lens ring.
             PlaySfx(g_sfx.jceSheathClick, 1.0f);
             // FINAL capture sweep at the very instant Phase 5 starts: everything that walked
             // into the domain during Phase 4 (or was just re-activated in the 28-AI pool) is
@@ -7569,8 +7569,10 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
     Vec3 cPos{}, cFwd{}, cRight{};
     if (!QueryActiveCamera(vp, cPos, cFwd, cRight)) return;
 
+    const bool jceHilt = g_jce.phase == JcePhase::FreezeSheath || g_jce.clickFlash > 0.001f;
     const bool needHiltSync = (g_state.sheathFlashAlpha > 0.001f ||
                                g_state.jcClickFlashAlpha > 0.001f ||
+                               jceHilt ||
                                g_ymt.lmbHeld ||
                                g_ymt.move != YamatoMove::None);
     const bool wantHiltProbeLog = (g_ymt.pendingHiltLogCount > 0);
@@ -7595,7 +7597,7 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
             syncLockOn = true;
         }
         if (needHiltSync || wantHiltProbeLog) {
-            hiltOk = TryGetYamatoHiltWorldPos(player, vp, cPos, cFwd, cRight, hiltW, &hiltNdc);
+            hiltOk = TryGetYamatoHiltWorldPos(player, vp, cPos, cFwd, cRight, hiltW, &hiltNdc, jceHilt);
         }
         if (wantHiltProbeLog) {
             for (int i = 0; i < g_ymt.pendingHiltLogCount; ++i) {
