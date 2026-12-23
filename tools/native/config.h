@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "ui_language.h"
 
 struct YamatoConfig {
     // General & UI

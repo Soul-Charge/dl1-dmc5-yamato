@@ -762,10 +762,10 @@ void Tick(void* player,
                         SetSwordVisible(false);
                         outPromptActive = false;
                         if (onPickupSfx) onPickupSfx();
-                        SetStatusToast("YAMATO OBTAINED", 3200);
+                        SetStatusToast(UiText(u8"已获得阎魔刀", "YAMATO OBTAINED"), 3200);
                         LogMsg("[Shrine] Pickup SUCCESS: GiveItem('DMC5_Yamato', 1) -> item=%p", given);
                     } else {
-                        SetStatusToast("YAMATO PICKUP FAILED - CHECK MODS AND FREE SLOTS", 2600);
+                        SetStatusToast(UiText(u8"拾取阎魔刀失败，请检查模组和背包空位", "YAMATO PICKUP FAILED - CHECK MODS AND FREE SLOTS"), 2600);
                         LogMsg("[Shrine] Pickup FAILED: GiveItem('DMC5_Yamato', 1) returned no valid item; check inventory definitions, mount order and capacity");
                     }
                 }

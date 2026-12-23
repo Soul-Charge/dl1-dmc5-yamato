@@ -1,13 +1,15 @@
 ========================================================================
-  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.3.0)
+  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.9.0)
 ========================================================================
 
 [1. One-Click Installation & Lossless Coexistence]
 1. Extract ALL files from the ZIP archive into a folder first.
 2. (Recommended) Run Backup_Saves.bat to back up your Steam 239140 save files.
 3. Close Dying Light completely and run Install_Mod.bat.
-   - Choose your in-game text language and Purple Orb DT expansion preset
-     (0=Steady 55 / 1=Standard 80 [default] / 2=Hardcore 125).
+   - Choose your Red, Purple and Blue Orb cost presets.
+   - UI language follows the Steam game language. To override it, edit Language under [UI]
+     in dmc5_yamato.ini (Auto, English or Chinese), then restart the game.
+   - Video: https://youtu.be/Q4R2bqV3jTg
    - 100% Coexistence-Safe: yamato_patcher.exe creates *.backup-pre-yamato snapshots
      and dynamically merges prior DLMM paks in mods\mods.ini (including MGRR HF Blades,
      HP Damage Numbers, Safezone Weapons, etc.). Running Uninstall_Mod.bat removes ONLY
@@ -49,8 +51,8 @@
 - Independent Damage Sovereignty: Cancels vanilla Legend melee multipliers; defeating enemies awards Red Orbs
   (scaled 1.00x..12.00x by Survivor Level) and Demolishers drop Purple Orbs (saved in mods\DMC5_Yamato\yamato_progression.ini).
 - Open the ESC pause menu and select [Yamato Upgrade] to:
-  * Upgrade Yamato Body Damage across 12 tiers (35 .. 9,000) with live move-multiplier previews;
-  * Upgrade Mirage Blade base damage across 12 tiers (4 .. 750) and unlock the 4 advanced 1-DT formations;
+  * Upgrade Yamato Body Damage across 12 tiers (30 .. 10,000) with live move-multiplier previews;
+  * Upgrade Mirage Blade base damage across 12 tiers (3 .. 800) and unlock the 4 advanced 1-DT formations;
   * Spend Purple Orbs to expand the Vergil DT Gauge from 3 up to 10 runes (preset chosen at install/config, read-only in-game).
 
 [5. Configuration]
