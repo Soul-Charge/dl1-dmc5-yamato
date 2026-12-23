@@ -1,3 +1,4 @@
+#include "yamato_addresses.h"
 #include "yamato_shrine.h"
 #include "config.h"
 
@@ -9,13 +10,6 @@ namespace YamatoShrine {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-
-// Verified Dying Light 1 (Steam 1.55 x64) gamedll_x64_rwdi.dll RVAs
-constexpr uintptr_t kRvaModelObjectRtti = 0x01CC50C0; // CRTTI global for "ModelObject"
-constexpr uintptr_t kRvaGiveItem        = 0x00BAE930; // IPlayerCheat::GiveItem
-constexpr uintptr_t kRvaGameIatMalloc   = 0x0137A3D8; // gamedll CRT malloc
-constexpr uintptr_t kRvaGameIatFree     = 0x0137A3D0; // gamedll CRT free
-constexpr uintptr_t kRvaCtxGetName      = 0x0074AA60; // ItemDescWithContext::GetName (requires +0x8 non-null)
 
 // Engine exported function signatures (verified in engine_x64_rwdi.dll)
 using FnGetLevel           = void* (__fastcall*)(void* iGsObj);
@@ -197,7 +191,7 @@ const TtlString* ReadItemDescName(void* desc) {
     if (!IsReadablePtr(vtbl, 0x1A0)) return nullptr;
     void* fnPtr = vtbl[0x198 / 8];
     if (!IsValidPtr(fnPtr)) return nullptr;
-    if (g_api.gameBase && reinterpret_cast<uintptr_t>(fnPtr) == (g_api.gameBase + kRvaCtxGetName)) {
+    if (g_api.gameBase && reinterpret_cast<uintptr_t>(fnPtr) == (g_api.gameBase + YamatoProfile::RVA_GAME_CTX_GET_NAME.get())) {
         void* inner = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(desc) + 0x8);
         if (!IsValidPtr(inner)) return nullptr;
     }
@@ -533,19 +527,19 @@ void Init(uintptr_t engineBase, uintptr_t gameBase) {
     g_api.stopPhysics       = reinterpret_cast<FnStopPhysics>(bindEng("?StopPhysics@IPhysicsConfig@@QEAAXXZ"));
     g_api.getPhysics        = reinterpret_cast<FnGetPhysics>(bindEng("?GetPhysics@IPhysicsConfig@@QEBAPEAVIPhysics@@XZ"));
 
-    g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + kRvaModelObjectRtti);
-    g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + kRvaGameIatMalloc);
-    g_api.gameFree   = *reinterpret_cast<FnGameFree*>(gameBase + kRvaGameIatFree);
+    g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + YamatoProfile::kRvaModelObjectRtti.get());
+    g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + YamatoProfile::kRvaGameIatMalloc.get());
+    g_api.gameFree   = *reinterpret_cast<FnGameFree*>(gameBase + YamatoProfile::RVA_GAME_IAT_FREE.get());
 
     // Verify IPlayerCheat::GiveItem prologue bytes before binding
     static const uint8_t kSigGiveItem[24] = {
         0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,
         0x83,0xEC,0x30,0x48,0x8B,0x41,0x38,0x48,0x8D,0x59,0x38,0x45
     };
-    const uint8_t* giveAddr = reinterpret_cast<const uint8_t*>(gameBase + kRvaGiveItem);
+    const uint8_t* giveAddr = reinterpret_cast<const uint8_t*>(gameBase + YamatoProfile::kRvaGiveItem.get());
     if (IsReadablePtr(giveAddr, sizeof(kSigGiveItem)) &&
         std::memcmp(giveAddr, kSigGiveItem, sizeof(kSigGiveItem)) == 0) {
-        g_api.giveItem = reinterpret_cast<FnGiveItem>(gameBase + kRvaGiveItem);
+        g_api.giveItem = reinterpret_cast<FnGiveItem>(gameBase + YamatoProfile::kRvaGiveItem.get());
     }
 
     g_api.ready = (g_api.getLevel && g_api.getLevelName && g_api.isLoading &&

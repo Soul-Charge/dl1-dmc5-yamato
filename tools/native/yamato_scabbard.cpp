@@ -1,3 +1,4 @@
+#include "yamato_addresses.h"
 #include "yamato_scabbard.h"
 #include "config.h"
 
@@ -7,11 +8,6 @@
 
 namespace YamatoScabbard {
 namespace {
-
-// Verified Dying Light 1 (Steam 1.55 x64) gamedll_x64_rwdi.dll RVAs
-constexpr uintptr_t kRvaModelObjectRtti = 0x01CC50C0; // CRTTI global for "ModelObject"
-constexpr uintptr_t kRvaGameIatMalloc   = 0x0137A3D8; // gamedll CRT malloc
-constexpr uintptr_t kRvaGameIatFree     = 0x0137A3D0; // gamedll CRT free
 
 // Verified engine_x64_rwdi.dll exported signatures & x64 calling conventions
 using FnGetLevel           = void*        (__fastcall*)(void* iGsObj);
@@ -376,9 +372,9 @@ void Init(uintptr_t engineBase, uintptr_t gameBase) {
     g_api.setLocalPosition  = reinterpret_cast<FnSetLocalPosition>(bindEng("?SetLocalPosition@IControlObject@@QEAAXAEBVvec3@@@Z"));
     g_api.setLocalScale     = reinterpret_cast<FnSetLocalScale>(bindEng("?SetLocalScale@IControlObject@@QEAAXAEBVvec3@@@Z"));
 
-    g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + kRvaModelObjectRtti);
-    g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + kRvaGameIatMalloc);
-    g_api.gameFree   = *reinterpret_cast<FnGameFree*>(gameBase + kRvaGameIatFree);
+    g_api.modelRtti  = reinterpret_cast<const void*>(gameBase + YamatoProfile::kRvaModelObjectRtti.get());
+    g_api.gameMalloc = *reinterpret_cast<FnGameMalloc*>(gameBase + YamatoProfile::kRvaGameIatMalloc.get());
+    g_api.gameFree   = *reinterpret_cast<FnGameFree*>(gameBase + YamatoProfile::RVA_GAME_IAT_FREE.get());
 
     g_api.ready = (g_api.getLevel && g_api.isLoading && g_api.createObject &&
                    g_api.setSerializable && g_api.initObject && g_api.activateOnModule &&

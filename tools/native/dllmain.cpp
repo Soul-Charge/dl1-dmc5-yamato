@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "config.h"
+#include "yamato_profile.h"
 #include "yamato_combat.h"
 #include "yamato_progression.h"
 #include "yamato_renderer.h"
@@ -77,19 +78,33 @@ DWORD WINAPI InitThreadProc(LPVOID) {
 
     LogInit(gameDir);
     LogMsg("Loaded via msacm32.dll proxy in: %s", gameDir);
-    YamatoVfsCoexist::InstallEarlyHook(gameDir);
     LogMsg("YamatoBuild revision=" YAMATO_STRINGIFY(YAMATO_BUILD_REV));
-    LoadConfig();
-
-    // Wait for engine_x64_rwdi.dll, gamedll_x64_rwdi.dll, and rd3d11_x64_rwdi.dll
-    for (int i = 0; i < 160; ++i) {
-        if (GetModuleHandleA("engine_x64_rwdi.dll") &&
-            GetModuleHandleA("gamedll_x64_rwdi.dll") &&
-            GetModuleHandleA("rd3d11_x64_rwdi.dll")) {
-            break;
-        }
-        Sleep(100);
+    // Resolve before any fixed-address access. Do not wait for D3D here:
+    // the coexistence hook needs to precede InitializeGameScript.
+    HMODULE engine = nullptr, game = nullptr;
+    const auto deadline = GetTickCount64() + 16000;
+    do {
+        engine = GetModuleHandleW(L"engine_x64_rwdi.dll");
+        game = GetModuleHandleW(L"gamedll_x64_rwdi.dll");
+        if (engine && game) break;
+        Sleep(1);
+    } while (GetTickCount64() < deadline);
+    const auto engineHash = YamatoProfile::ModuleHash(engine);
+    const auto gameHash = YamatoProfile::ModuleHash(game);
+    const auto build = YamatoProfile::Identify(engineHash, gameHash);
+    LogMsg("YamatoProfile=%s engine=%.12s game=%.12s", YamatoProfile::Name(build),
+           engineHash.c_str(), gameHash.c_str());
+    if (build == YamatoProfile::Build::Unknown ||
+        engine != GetModuleHandleW(L"engine_x64_rwdi.dll") ||
+        game != GetModuleHandleW(L"gamedll_x64_rwdi.dll")) {
+        LogMsg("Unsupported or unreadable DLL pair; no Yamato hooks installed");
+        return 0;
     }
+    YamatoProfile::active = build;
+    YamatoVfsCoexist::InstallEarlyHook(gameDir);
+    LoadConfig();
+    while (!GetModuleHandleW(L"rd3d11_x64_rwdi.dll") && GetTickCount64() < deadline)
+        Sleep(100);
     // Wait 1350ms so avifil32.dll (500ms) and winmm.dll (800ms) finish installing prologues first,
     // enabling ChainDetour64 to chain onto shared functions with 100% determinism!
     Sleep(1350);
@@ -172,7 +187,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpvReserved) {
     } else if (reason == DLL_PROCESS_DETACH) {
         const bool isProcessTerm = (lpvReserved != nullptr);
         if (g_isGameProcess) {
-            if (!isProcessTerm) {
+            if (!isProcessTerm && YamatoProfile::active != YamatoProfile::Build::Unknown) {
                 YamatoRenderer::Uninstall();
                 YamatoCombat::Uninstall();
                 YamatoVfsCoexist::UninstallEarlyHook();

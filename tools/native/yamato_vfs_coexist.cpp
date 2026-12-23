@@ -1,6 +1,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "yamato_addresses.h"
 #include <windows.h>
 
 #include <atomic>
@@ -27,10 +28,9 @@ using FnFsClose        = void      (__fastcall*)(void* file);
 using FnInitGameScript = uintptr_t (__fastcall*)(const char* arg1, uint8_t arg2, uintptr_t arg3, uintptr_t arg4);
 
 constexpr uint32_t  kFsAddSourceFlagsTop = 0x9u;
-constexpr uintptr_t kRvaInitGameScript   = 0x229280ULL;
 constexpr size_t    kMaxScriptBytes      = 16ULL * 1024ULL * 1024ULL;
 
-// Verified 16-byte prologue of engine_x64_rwdi.dll!InitializeGameScript real body (+0x229280)
+// Shared 16-byte prologue of engine_x64_rwdi.dll!InitializeGameScript.
 const uint8_t kInitGameScriptSig[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81,
     0xEC, 0x50, 0x01, 0x00, 0x00, 0x0F, 0xB6, 0xFA
@@ -751,7 +751,7 @@ void InstallEarlyHook(const char* gameDir) {
     }
 
     if (!target) {
-        uint8_t* fallback = reinterpret_cast<uint8_t*>(hEngine) + kRvaInitGameScript;
+        uint8_t* fallback = reinterpret_cast<uint8_t*>(hEngine) + YamatoProfile::kRvaInitGameScript.get();
         if (IsAddrReadable(fallback, sizeof(kInitGameScriptSig)) &&
             std::memcmp(fallback, kInitGameScriptSig, sizeof(kInitGameScriptSig)) == 0) {
             target = fallback;

@@ -1,9 +1,9 @@
-// yamato_portal_engine.cpp — Steam DL1 1.55 only.
-// Offsets copied verbatim from mods/dl1-agent-debug/src/dl1_engine.{h,cpp}
-// and commands/world_commands.cpp (verified against Steam 1.55 gamedll).
+// yamato_portal_engine.cpp — DL1 1.55, Steam and Epic.
+// Object layouts are from the Steam 1.55 baseline. Module RVAs vary by build.
 // MinGW-w64 g++ has no MSVC SEH (__try/__except): memory access is guarded by
 // VirtualQuery page-protection checks (IsReadableMem / IsWritableMem) over
 // canonical user-mode pointers (0x10000 .. 0x7FFFFFFFFFFF), then called directly.
+#include "yamato_addresses.h"
 #include "yamato_portal_engine.h"
 
 #include <windows.h>
@@ -15,9 +15,6 @@
 namespace YamatoPortalEngine {
 namespace {
 
-// ---- Verified RVAs (gamedll_x64_rwdi.dll) ----
-constexpr uintptr_t RVA_GAME_GLOBAL_GAMEDI   = 0x01C16348; // GameDI* global
-constexpr uintptr_t RVA_GAME_PLAYER_TELEPORT = 0x00929440; // PlayerDI::TeleportToPosition(const Vec3*)
 // Chain offsets: GameDI+0x540=SessionDI; SessionDI+0x48=LogicalLevel, +0xB8=LocalClient;
 // LocalClient+0x50 sentinel / +0x58 player; LogicalLevel+0x9D8=LogicalPlayer;
 // LogicalPlayer+0x8C0=waypointVisible(u8), +0x8C4=waypointPos(Vec3);
@@ -122,7 +119,7 @@ bool CallTeleport(const Vec3& pos) {
 // ---- Pointer chains ----
 void* GetSessionDI() {
     void* game = nullptr; void* sess = nullptr;
-    if (!g_gameBase || !SafeReadRaw(g_gameBase + RVA_GAME_GLOBAL_GAMEDI, &game, sizeof(game)) || !IsPtr(game)) return nullptr;
+    if (!g_gameBase || !SafeReadRaw(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get(), &game, sizeof(game)) || !IsPtr(game)) return nullptr;
     if (!Rd(game, 0x540, sess) || !IsPtr(sess)) return nullptr;
     return sess;
 }
@@ -183,7 +180,7 @@ bool Init() {
     g_gameBase      = reinterpret_cast<uintptr_t>(hGame);
     g_fnRaytest     = reinterpret_cast<FnRaytest>(GetProcAddress(hEng, "?Raytest@IGSObject@@QEAA_NEAEBVvec3@@0GPEAVIControlObject@@IIH@Z"));
     g_fnPhysicsBind = reinterpret_cast<FnPhysicsBind>(GetProcAddress(hEng, "?PhysicsBind@IControlObject@@QEAAPEAVIPhysicsBind@@XZ"));
-    g_fnTeleport    = reinterpret_cast<FnTeleport>(g_gameBase + RVA_GAME_PLAYER_TELEPORT);
+    g_fnTeleport    = reinterpret_cast<FnTeleport>(g_gameBase + YamatoProfile::RVA_GAME_PLAYER_TELEPORT.get());
     g_inited = (g_fnRaytest && g_fnPhysicsBind);
     return g_inited;
 }
