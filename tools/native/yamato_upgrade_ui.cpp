@@ -1,3 +1,4 @@
+#include "yamato_addresses.h"
 #include "yamato_upgrade_ui.h"
 #include "config.h"
 #include "yamato_combat.h"
@@ -43,10 +44,6 @@ struct InputEvt {
 constexpr UINT       WM_YAMATO_MENU_SYNC     = WM_APP + 0x594D;
 constexpr UINT_PTR   kTimerKeepAliveBlockId  = 0x594D01;
 constexpr UINT_PTR   kTimerRestoreFailsafeId = 0x594D02;
-constexpr uintptr_t  RVA_GAME_GLOBAL_MENULEVEL     = 0x01C16470;
-constexpr uintptr_t  RVA_GAME_SCREENID_MENU_INGAME = 0x01BA7740;
-constexpr uintptr_t  RVA_GAME_SCREENID_MENU_MAIN   = 0x01BA76A4;
-constexpr uintptr_t  RVA_ENGINE_GLOBAL_RENDERER    = 0x00A3F3C0;
 
 using FnLevelEnableInputs      = void (__fastcall*)(void* iLevel, bool enable);
 using FnLevelClearUIMouseState = void (__fastcall*)(void* iLevel);
@@ -204,7 +201,7 @@ void GetEngineViewportDims(float screenW, float screenH, float& outVpW, float& o
     outVpH = screenH;
     uintptr_t eb = g_engineBase.load(std::memory_order_acquire);
     if (!eb) return;
-    void* const* rdrSlot = reinterpret_cast<void* const*>(eb + RVA_ENGINE_GLOBAL_RENDERER);
+    void* const* rdrSlot = reinterpret_cast<void* const*>(eb + YamatoProfile::RVA_ENGINE_GLOBAL_RENDERER.get());
     if (!IsReadableMem(rdrSlot, sizeof(void*))) return;
     const uint8_t* rdr = reinterpret_cast<const uint8_t*>(*rdrSlot);
     if (!IsReadableMem(rdr, 0xD0)) return;
@@ -222,7 +219,7 @@ bool TryReadEngineXuiCursor(float screenW, float screenH, float& outX, float& ou
     EnsureModuleBases();
     uintptr_t gb = g_gameDllBase.load(std::memory_order_acquire);
     if (!gb) return false;
-    void* const* mlSlot = reinterpret_cast<void* const*>(gb + RVA_GAME_GLOBAL_MENULEVEL);
+    void* const* mlSlot = reinterpret_cast<void* const*>(gb + YamatoProfile::RVA_GAME_GLOBAL_MENULEVEL.get());
     if (!IsReadableMem(mlSlot, sizeof(void*))) return false;
     const uint8_t* ml = reinterpret_cast<const uint8_t*>(*mlSlot);
     if (!IsReadableMem(ml, 0x10)) return false;
@@ -280,7 +277,7 @@ void SyncMenuInputBlockMainThread(bool wantBlock) {
 
     void* ml = nullptr;
     if (gb) {
-        void* const* mlSlot = reinterpret_cast<void* const*>(gb + RVA_GAME_GLOBAL_MENULEVEL);
+        void* const* mlSlot = reinterpret_cast<void* const*>(gb + YamatoProfile::RVA_GAME_GLOBAL_MENULEVEL.get());
         if (IsReadableMem(mlSlot, sizeof(void*))) {
             void* cand = *mlSlot;
             if (IsReadableMem(cand, 0xB80)) ml = cand;
@@ -972,8 +969,8 @@ void RenderEscPauseEntry(Ui2DRenderer& ui,
         int32_t inGameId = -1, mainId = -1;
         uintptr_t gb = g_gameDllBase.load(std::memory_order_acquire);
         if (gb) {
-            auto* pIn = reinterpret_cast<const int32_t*>(gb + RVA_GAME_SCREENID_MENU_INGAME);
-            auto* pMn = reinterpret_cast<const int32_t*>(gb + RVA_GAME_SCREENID_MENU_MAIN);
+            auto* pIn = reinterpret_cast<const int32_t*>(gb + YamatoProfile::RVA_GAME_SCREENID_INGAME.get());
+            auto* pMn = reinterpret_cast<const int32_t*>(gb + YamatoProfile::RVA_GAME_SCREENID_MAIN.get());
             if (IsReadableMem(pIn, 4)) inGameId = *pIn;
             if (IsReadableMem(pMn, 4)) mainId   = *pMn;
         }

@@ -1,13 +1,13 @@
 ========================================================================
-  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.9.0)
+  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.10.0)
 ========================================================================
 
 [1. One-Click Installation & Lossless Coexistence]
 1. Extract ALL files from the ZIP archive into a folder first.
-2. (Recommended) Run Backup_Saves.bat to back up your Steam 239140 save files.
+2. Back up saves with Backup_Saves.bat on Steam or manually on Epic.
 3. Close Dying Light completely and run Install_Mod.bat.
    - Choose your Red, Purple and Blue Orb cost presets.
-   - UI language follows the Steam game language. To override it, edit Language under [UI]
+   - Check the folder containing DyingLightGame.exe. The UI follows the Steam or Epic game language. To override it, edit Language under [UI]
      in dmc5_yamato.ini (Auto, English or Chinese), then restart the game.
    - Video: https://youtu.be/Q4R2bqV3jTg
    - 100% Coexistence-Safe: yamato_patcher.exe creates *.backup-pre-yamato snapshots

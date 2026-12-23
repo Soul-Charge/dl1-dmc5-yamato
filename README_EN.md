@@ -2,12 +2,12 @@
 
 [简体中文](README.md) · [Download the full installer](https://github.com/Soul-Charge/dl1-dmc5-yamato/releases/latest) · [Watch the release video on YouTube](https://youtu.be/Q4R2bqV3jTg)
 
-Bring Vergil’s Yamato, Mirage Blades and Devil Trigger gauge to **Dying Light 1** (Steam 1.55, Windows x64). Find the sword on the Tower roof, time your cuts and spend orbs to upgrade your moves.
+Bring Vergil’s Yamato, Mirage Blades and Devil Trigger gauge to **Dying Light 1** (Steam and Epic 1.55, Windows x64). Find the sword on the Tower roof, time your cuts and spend orbs to upgrade your moves.
 
-## Install v0.9.0
+## Install v0.10.0
 
 1. Close the game and extract the entire installer ZIP from **Assets** on the release page.
-2. Run `Backup_Saves.bat`, then `Install_Mod.bat`. Choose your orb cost presets.
+2. Back up saves with `Backup_Saves.bat` on Steam or manually on Epic. Run `Install_Mod.bat` and check the folder containing `DyingLightGame.exe`. Choose your orb cost presets.
 3. Play offline in single player with VAC Secure Game and invasions disabled.
 4. On the Tower roof in the Slums, look for a white plastic chair facing the yellow crane. Press **F** by the sword on its left. Open **Esc → Yamato Upgrade**.
 
@@ -15,7 +15,7 @@ Use `Configure_Mod.bat` to adjust settings and `Uninstall_Mod.bat` to remove the
 
 ## Interface language
 
-By default, the mod follows the game language set in Steam. Simplified and Traditional Chinese select the Simplified Chinese UI. Other languages use English. English is also the fallback while Steam is unavailable.
+The plugin recognizes supported Steam and Epic 1.55 DLL pairs and skips activation for mixed or unknown builds. Steam uses the game language set in Steam. Epic uses the game text language, falling back to the Windows display language while unavailable. Simplified and Traditional Chinese select the Simplified Chinese UI. Other languages use English. English is also the fallback while Steam is unavailable.
 
 To override this, close the game, edit the existing `[UI]` section in `dmc5_yamato.ini` next to the game executable, then restart the game.
 

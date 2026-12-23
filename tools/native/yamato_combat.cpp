@@ -6,6 +6,7 @@
 #define _WIN32_WINNT 0x0601
 #endif
 
+#include "yamato_addresses.h"
 #include "yamato_combat.h"
 #include "audio_mixer.h"
 #include "chain_detour.h"
@@ -32,57 +33,6 @@
 #include <vector>
 
 namespace {
-
-// =========================================================================
-// Verified RVAs in gamedll_x64_rwdi.dll & engine_x64_rwdi.dll (Steam 1.55 x64)
-// =========================================================================
-constexpr uintptr_t RVA_ENGINE_ANIM_UPDATE       = 0x000DF280; // AnimTrackInstance::Update(self, dt)
-constexpr uintptr_t RVA_ENGINE_TAKE_DAMAGE       = 0x0013E310; // IControlObject::TakeDamage(ctrlObj, dmgInfo)
-constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP      = 0x003C2450; // CODEPhysicsRagdoll::vtable[+0x270] bone loop (14B stolen)
-constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP_CONT = 0x003C245E; // mov edi, [rcx+rsi+0x90]
-constexpr uintptr_t RVA_ENGINE_RAGDOLL_LOOP_EXIT = 0x003C25A6; // restores r13, esi, r15 -> 0x3C25B3 NULL check + free(r15)
-constexpr uintptr_t RVA_GAME_GLOBAL_GAMEDI     = 0x01C16348; // CGame*
-constexpr uintptr_t RVA_GAME_GLOBAL_SAVEGAME   = 0x01C16378; // SaveGameManager*
-constexpr uintptr_t RVA_GAME_LOAD_SAVED_STATE  = 0x004BF430; // SessionDI::LoadSavedGameState(this, const ttl::string* saveName, ...)
-constexpr uintptr_t RVA_GAME_GLOBAL_MENULEVEL  = 0x01C16470; // CMenuLevel* (+0xA98 activeMenuScreenId, +0xAA0 overlayScreenId, +0xA8C EMenuState, +0xAA4 mode)
-constexpr uintptr_t RVA_GAME_GLOBAL_LOCAL_PROG = 0x01C122C8; // PlayerProgress* (g_LocalPlayerProgress)
-constexpr uintptr_t RVA_GAME_SCREENID_INGAME   = 0x01BA7740; // int32_t g_ScreenId_MenuInGame (ESC pause main page)
-constexpr uintptr_t RVA_GAME_SCREENID_MAIN     = 0x01BA76A4; // int32_t g_ScreenId_MenuMain (main title)
-constexpr uintptr_t RVA_GAME_IS_IN_CUTSCENE    = 0x0045CEB0; // bool __fastcall (CGameDI*)
-constexpr uintptr_t RVA_GAME_GLOBAL_ENGRES     = 0x01C11A70; // IEngine resource manager
-constexpr uintptr_t RVA_GAME_IAT_FREE          = 0x0137A3D0; // free()
-constexpr uintptr_t RVA_GAME_IAT_SET_VISIBLE   = 0x0137C500; // IUIControl::SetVisible
-constexpr uintptr_t RVA_GAME_SPATIAL_SPHERE    = 0x00121E90; // SpatialMgr::QuerySphere
-constexpr uintptr_t RVA_GAME_APPLY_SHOCKWAVE   = 0x00DC7190; // ApplyShockwaveHit(wmc, target, desc, mul, origin)
-constexpr uintptr_t RVA_GAME_START_STEP_MOVE   = 0x00D45B90; // PlayerMovement::StartStepMove
-
-constexpr uintptr_t RVA_GAME_WMC_ON_ACTION     = 0x00DB3720; // WeaponMeleeController::OnAction
-constexpr uintptr_t RVA_GAME_WMC_SET_CUR_ATK   = 0x00DBD5C0; // WeaponMeleeController::SetCurrentAttack
-constexpr uintptr_t RVA_GAME_WMC_ATTACK_DUR    = 0x00DB89F0; // WeaponMeleeController::GetAttackDuration
-constexpr uintptr_t RVA_GAME_WMC_SETUP_HITWIN  = 0x00DC9320; // WeaponMeleeController::SetupHitWindow
-constexpr uintptr_t RVA_GAME_WMC_UPD_THROW_AIM = 0x00DC04C0; // WeaponMeleeController::UpdateMeleeThrowAim (polls RMB 0x8B every frame!)
-constexpr uintptr_t RVA_GAME_WMC_EXEC_THROW    = 0x00DC6F30; // WeaponMeleeController::ExecuteMeleeThrow (spawns thrown weapon!)
-constexpr uintptr_t RVA_GAME_WTC_ON_ACTION     = 0x00DD1120; // WeaponThrowController::OnAction
-
-constexpr uintptr_t RVA_GAME_GET_MELEE_DMG     = 0x00BB8330; // PlayerDI::GetMeleeDamage
-constexpr uintptr_t RVA_GAME_DECREASE_COND     = 0x006EAEF0; // InventoryItem::DecreaseCondition
-constexpr uintptr_t RVA_GAME_DURABILITY_LOSS   = 0x00BB93A0; // PlayerDI::GetWeaponDurabilityLoss
-constexpr uintptr_t RVA_GAME_CRAFTING_SLOTS0   = 0x007472C0; // ItemDescWithContext::GetCraftingSlots0
-constexpr uintptr_t RVA_GAME_ITEM_GET_DAMAGE   = 0x00743EE0; // ItemDescWithContext::GetDamage
-constexpr uintptr_t RVA_GAME_CTX_VTABLE        = 0x01563750; // ItemDescWithContext vtable
-constexpr uintptr_t RVA_GAME_CTX_GET_NAME      = 0x0074AA60; // ItemDescWithContext::GetName
-constexpr uintptr_t RVA_GAME_GET_SKILL_MODS    = 0x004298A0; // GetItemSkillMultipliers
-constexpr uintptr_t RVA_GAME_GET_EQUIPPED_ITEM = 0x00BA7BF0; // PlayerDI::GetEquippedItem
-constexpr uintptr_t RVA_GAME_CRAFT_ITEM        = 0x0037BDC0; // CraftItem (7 args!)
-constexpr uintptr_t RVA_GAME_HUD_ENEMY_HP      = 0x005D0740; // CHudEnemyHpItem::Update
-constexpr uintptr_t RVA_GAME_FPP_CAM_UPDATE    = 0x003431D0; // CameraFPPDI::Update (14B prologue, chainable)
-constexpr uintptr_t RVA_GAME_CALC_FALL_DMG     = 0x00BD7C00; // PlayerDI::CalcFallDmg (20B non-RIP prologue)
-constexpr uintptr_t RVA_GAME_PLAYER_MAX_HEALTH = 0x00BA7170; // PlayerDI::GetMaxHealth(this, int32_t) (16B non-RIP prologue)
-constexpr uintptr_t RVA_GAME_NGPLUS_FLAG       = 0x01C11F8F; // uint8_t NG+ active flag (fallback probe)
-constexpr uintptr_t RVA_GAME_ARMOR_DAMAGE      = 0x00279AF0; // ArmorHealthModule::Damage (15B non-RIP prologue)
-
-constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP1 = 0x00BB5811;
-constexpr uintptr_t RVA_GAME_SLOT_BOUNDS_LOOP2 = 0x00BB5961;
 
 // Action IDs
 constexpr int ACT_WEAPON_THROW      = 0x12;
@@ -605,7 +555,7 @@ const TtlString* GetItemDescName(void* desc) {
     void* fnPtr = nullptr;
     if (!ReadValidEngineOrGameVfn(desc, 0x10, 0x198, fnPtr)) return nullptr;
     // Mandatory null guard on ItemDescWithContext->m_InnerDesc (+0x8) per MOD-12!
-    if (g_gameBase && reinterpret_cast<uintptr_t>(fnPtr) == (g_gameBase + RVA_GAME_CTX_GET_NAME)) {
+    if (g_gameBase && reinterpret_cast<uintptr_t>(fnPtr) == (g_gameBase + YamatoProfile::RVA_GAME_CTX_GET_NAME.get())) {
         void* inner = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(desc) + 0x8);
         if (!IsValidPtr(inner)) return nullptr;
     }
@@ -739,7 +689,7 @@ bool RefreshYamatoOwnedState(void* player, bool holding, double nowSec) {
 
 void* GetLocalPlayer() {
     if (!g_gameBase) return nullptr;
-    void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
     if (!IsReadablePtr(gGame, 0x548)) return nullptr;
     void* session = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
     if (!IsReadablePtr(session, 0xC0)) return nullptr;
@@ -916,9 +866,9 @@ bool IsNewGamePlusActiveSafe() {
     if (!g_gameBase) return false;
 
     void* gGame = nullptr;
-    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI),
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get()),
                       sizeof(void*))) {
-        gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+        gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
     }
     if (gGame && IsReadablePtr(reinterpret_cast<const uint8_t*>(gGame) + 0x540, sizeof(void*))) {
         void* sess = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
@@ -927,7 +877,7 @@ bool IsNewGamePlusActiveSafe() {
         }
     }
 
-    const void* flagAddr = reinterpret_cast<const void*>(g_gameBase + RVA_GAME_NGPLUS_FLAG);
+    const void* flagAddr = reinterpret_cast<const void*>(g_gameBase + YamatoProfile::RVA_GAME_NGPLUS_FLAG.get());
     if (IsReadablePtr(flagAddr, 1)) {
         return (*reinterpret_cast<const uint8_t*>(flagAddr) != 0);
     }
@@ -1121,7 +1071,7 @@ bool HasLineOfSight(void* player, const Vec3& from, const Vec3& to) {
 
 bool QueryActiveCamera(Mtx44& outVP, Vec3& outPos, Vec3& outFwd, Vec3& outRight) {
     if (!g_gameBase || !g_fnGetCombinedMtx) return false;
-    void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
     if (!IsReadablePtr(gGame, 0x548)) return false;
     // gGame + 0x540 is CSessionDI* (NOT ILevel*!): read view (+0xC0) -> IBaseCamera* (+0x50)
     void* sess = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
@@ -1505,7 +1455,7 @@ bool TryGetYamatoHiltWorldPos(void* player, const Mtx44& vp, const Vec3& camPos,
 
 void* GetSpatialMgr() {
     if (!g_gameBase) return nullptr;
-    void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
     if (!IsReadablePtr(gGame, 0x548)) return nullptr;
     void* sess = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540);
     void* fnWorld = nullptr;
@@ -1605,7 +1555,7 @@ void* ResolveJceCapturedEnemyFallback(uintptr_t actorId, uintptr_t expectedHealt
 
 void FreeTtlVec(TtlPtrVec& v) {
     if (!v.data || !g_gameBase) return;
-    auto fnFree = *reinterpret_cast<void(__cdecl**)(void*)>(g_gameBase + RVA_GAME_IAT_FREE);
+    auto fnFree = *reinterpret_cast<void(__cdecl**)(void*)>(g_gameBase + YamatoProfile::RVA_GAME_IAT_FREE.get());
     if (IsValidPtr(reinterpret_cast<void*>(fnFree))) {
         fnFree(v.data);
     }
@@ -1616,7 +1566,7 @@ void FreeTtlVec(TtlPtrVec& v) {
 uint32_t SpawnWorldFX(const char* fxShortName, const Vec3& pos, const Vec3& dir) {
     if (!g_gameBase || !g_fnGetFXManager || !fxShortName) return 0;
     void* player = GetLocalPlayer();
-    void* engRes = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_ENGRES);
+    void* engRes = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_ENGRES.get());
     if (!IsReadablePtr(player, 0x50) || !IsReadablePtr(engRes, 0x10)) return 0;
     // player + 0x28 is IGSObject* -> IGSObject::GetFXManager returns ILevelInternal + 0xB0 (IFXManager*)
     void* gsObj = reinterpret_cast<uint8_t*>(player) + 0x28;
@@ -1702,7 +1652,6 @@ struct HitOverrideScope {
 //   front : 0..1      (attack direction selector)
 //   bone  : 0..25     (body bone index)
 //   value : armor slot 0..12, or -1 when that bone carries no armor plate.
-constexpr uintptr_t RVA_GAME_ARMOR_BONE_TABLE  = 0x0139DBB0;
 constexpr int      kArmorBoneTableStride      = 26;
 constexpr int      kArmorSlotMin               = 0;
 constexpr int      kArmorSlotMax               = 12;
@@ -1775,7 +1724,7 @@ void* ResolvePlayerProgress(void* player) {
         }
     }
     void* prog = useGlobal
-        ? *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_LOCAL_PROG)
+        ? *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_LOCAL_PROG.get())
         : *reinterpret_cast<void**>(p + 0x0E58);
     return IsReadablePtr(prog, 0xD8) ? prog : nullptr;
 }
@@ -1794,7 +1743,7 @@ int32_t ReadSurvivorLevelSafe(void* player, uint16_t* outRaw = nullptr) {
 // Pure read-only fallback (zero vcalls) safe for DX11 Present thread while single-player is paused
 int32_t ReadSurvivorLevelPureReadOnly(int32_t fallbackLv) {
     if (!g_gameBase) return fallbackLv;
-    void* prog = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_LOCAL_PROG);
+    void* prog = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_LOCAL_PROG.get());
     if (!IsReadablePtr(prog, 0x48)) return fallbackLv;
     void* expTable = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(prog) + 0x40);
     if (!IsReadablePtr(expTable, 0x78)) return fallbackLv;
@@ -1896,14 +1845,6 @@ int32_t SafeReadEAIHudType(void* enemy) {
 // Verified gamedll_x64_rwdi.dll (Steam 1.55) AI::m_pLogicModule (+0x0D58) RTTI vtable RVAs:
 // NOTE: enemy + 0x0D58 is AI::m_pLogicModule (non-null on ALL HumanAI zombies, Demolishers, and humans!).
 // Distinguish real human enemies vs zombie/special logic families strictly by vtable RVA.
-inline constexpr uint32_t RVA_VTBL_ARMORED_LOGIC_MOD      = 0x01443F78; // .?AVArmoredLogicModule@@ (Demolisher)
-inline constexpr uint32_t RVA_VTBL_BTZ_SUICIDER_LOGIC_MOD = 0x01448430; // .?AVBtzSuiciderLogicModule@@
-inline constexpr uint32_t RVA_VTBL_HUMAN_LOGIC_MOD        = 0x01457C38; // .?AVHumanLogicModule@@ (Real Humans ONLY!)
-inline constexpr uint32_t RVA_VTBL_INFECTED_LOGIC_MOD     = 0x01459878; // .?AVInfectedLogicModule@@ (Viral/NightWalker/Screamer/RunningBomber)
-inline constexpr uint32_t RVA_VTBL_PRIME_LOGIC_MOD        = 0x0145ED18; // .?AVPrimeLogicModule@@ (Bolter)
-inline constexpr uint32_t RVA_VTBL_SPITTER_LOGIC_MOD      = 0x01461188; // .?AVSpitterLogicModule@@ (Toad)
-inline constexpr uint32_t RVA_VTBL_THUG_LOGIC_MOD         = 0x01464968; // .?AVThugLogicModule@@ (Goon)
-inline constexpr uint32_t RVA_VTBL_VOLATILE_MOD           = 0x01469DA8; // .?AVVolatileModule@@ (Volatile/Alpha/Mother)
 
 bool SafeHasAIModule(void* enemy, size_t cachedSlotOffset) {
     if (!IsReadablePtr(enemy, cachedSlotOffset + 8)) return false;
@@ -1930,8 +1871,8 @@ uintptr_t SafeReadHealthModPtr(void* enemy) {
 // Mirrors the family rules verified for gamedll_x64_rwdi.dll (Steam 1.55).
 bool IsDemolisherFamilyEnemy(void* enemy, uint32_t logicRva, int32_t hudType,
                               const char* preset, const char* modPreset) {
-    if (logicRva == RVA_VTBL_HUMAN_LOGIC_MOD) return false; // real humans never carry armor
-    if (logicRva == RVA_VTBL_ARMORED_LOGIC_MOD) return true;
+    if (logicRva == YamatoProfile::RVA_VTBL_HUMAN_LOGIC_MOD.get()) return false; // real humans never carry armor
+    if (logicRva == YamatoProfile::RVA_VTBL_ARMORED_LOGIC_MOD.get()) return true;
     if (hudType == 11) return true;
     if (StartsWithICase(preset, "armored")) return true;
     if (SafeHasAIModule(enemy, 0x0D90)) return true;
@@ -2017,7 +1958,7 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
 
     const uint32_t logicRva = rec.logicRva;
 
-    const bool isHumanAI = (logicRva == RVA_VTBL_HUMAN_LOGIC_MOD) ||
+    const bool isHumanAI = (logicRva == YamatoProfile::RVA_VTBL_HUMAN_LOGIC_MOD.get()) ||
         (logicRva == 0 &&
          (ContainsICase(rec.preset, "melee_fighter") || ContainsICase(rec.preset, "shooter") ||
           ContainsICase(rec.preset, "bandit") || ContainsICase(rec.preset, "rais") ||
@@ -2028,7 +1969,7 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
         IsDemolisherFamilyEnemy(enemy, rec.logicRva, rec.hudType, rec.preset, rec.modPreset);
 
     const bool isVolatileFamily = !isHumanAI &&
-        (logicRva == RVA_VTBL_VOLATILE_MOD || rec.hudType == 5 ||
+        (logicRva == YamatoProfile::RVA_VTBL_VOLATILE_MOD.get() || rec.hudType == 5 ||
          StartsWithICase(rec.preset, "volatile") || SafeHasAIModule(enemy, 0x0D80));
 
     using Cat = YamatoProgression::EnemyOrbCategory;
@@ -2068,12 +2009,12 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
         } else {
             cat = Cat::Volatile;          // 600 Red
         }
-    } else if (logicRva == RVA_VTBL_PRIME_LOGIC_MOD || StartsWithICase(rec.preset, "prime") ||
+    } else if (logicRva == YamatoProfile::RVA_VTBL_PRIME_LOGIC_MOD.get() || StartsWithICase(rec.preset, "prime") ||
                _stricmp(rec.modPreset, "prime") == 0 || ContainsICase(rec.mesh, "bolter") ||
                ContainsICase(rec.mesh, "prime")) {
         // DL1 internal name for Bolter is "prime*"
         cat = Cat::Bolter;                // 250 Red
-    } else if (logicRva == RVA_VTBL_THUG_LOGIC_MOD || rec.hudType == 1 || StartsWithICase(rec.preset, "thug")) {
+    } else if (logicRva == YamatoProfile::RVA_VTBL_THUG_LOGIC_MOD.get() || rec.hudType == 1 || StartsWithICase(rec.preset, "thug")) {
         if (ContainsICase(rec.preset, "hard") || ContainsICase(rec.preset, "gaas2") ||
             ContainsICase(rec.preset, "special") || ContainsICase(rec.skin, "fireman") ||
             ContainsICase(rec.skin, "military") || maxHP >= 3500.0f) {
@@ -2081,12 +2022,12 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
         } else {
             cat = Cat::GoonNormal;        // 350 Red
         }
-    } else if (logicRva == RVA_VTBL_SPITTER_LOGIC_MOD || rec.hudType == 12 ||
+    } else if (logicRva == YamatoProfile::RVA_VTBL_SPITTER_LOGIC_MOD.get() || rec.hudType == 12 ||
                StartsWithICase(rec.preset, "spitter") || std::strcmp(rec.modPreset, "8") == 0) {
         cat = Cat::Toad;                  // 100 Red
     } else if (rec.hudType == 14 || ContainsICase(rec.preset, "screamer") || std::strcmp(rec.modPreset, "10") == 0) {
         cat = Cat::Screamer;              // 80 Red (checked BEFORE InfectedLogicModule!)
-    } else if (logicRva == RVA_VTBL_BTZ_SUICIDER_LOGIC_MOD || rec.hudType == 3 || rec.hudType == 8 ||
+    } else if (logicRva == YamatoProfile::RVA_VTBL_BTZ_SUICIDER_LOGIC_MOD.get() || rec.hudType == 3 || rec.hudType == 8 ||
                ContainsICase(rec.preset, "suicider") || ContainsICase(rec.preset, "bomber") ||
                std::strcmp(rec.modPreset, "2") == 0 || std::strcmp(rec.modPreset, "4") == 0 ||
                std::strcmp(rec.modPreset, "11") == 0) {
@@ -2101,7 +2042,7 @@ YamatoHitAttribRecord BuildEnemyAttributionRecord(void* enemy, float maxHP, doub
         } else {
             cat = Cat::Human;             // 90 Red
         }
-    } else if (logicRva == RVA_VTBL_INFECTED_LOGIC_MOD || ContainsICase(rec.preset, "infected") ||
+    } else if (logicRva == YamatoProfile::RVA_VTBL_INFECTED_LOGIC_MOD.get() || ContainsICase(rec.preset, "infected") ||
                ContainsICase(rec.preset, "viral") || ContainsICase(rec.preset, "nightwalker") ||
                _stricmp(rec.modPreset, "infected_humanity") == 0 || _stricmp(rec.modPreset, "night_walker") == 0) {
         cat = Cat::Viral;                 // 75 Red (covers Viral_Man, infected_humanity_*, NightWalker_*)
@@ -2144,7 +2085,7 @@ void ProbeLiveGatePureReadOnly(bool& outHasLocalPlayer, bool& outFadeOrMovieActi
     outFadeOrMovieActive = true;
     if (!g_gameBase) return;
 
-    void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
     if (!IsReadablePtr(gGame, 0xC60)) return;
 
     void* player = GetLocalPlayer();
@@ -2352,7 +2293,7 @@ bool ResolveEnemyFromControlObj(void* controlObj, uintptr_t& outEnemy, float& ou
 
 bool ProbeCutsceneOrFreezeMainThread(void* localPlayer) {
     if (!g_gameBase) return true;
-    void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
     if (!IsReadablePtr(gGame, 0xC60)) return true;
 
     int32_t pState = 0;
@@ -2380,7 +2321,7 @@ bool ProbeCutsceneOrFreezeMainThread(void* localPlayer) {
     movieLen = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(sess) + 0x7D48);
 
     using FnIsInCutscene = bool(__fastcall*)(void*);
-    isCut = reinterpret_cast<FnIsInCutscene>(g_gameBase + RVA_GAME_IS_IN_CUTSCENE)(gGame);
+    isCut = reinterpret_cast<FnIsInCutscene>(g_gameBase + YamatoProfile::RVA_GAME_IS_IN_CUTSCENE.get())(gGame);
 
     void* fnHudBlk = nullptr;
     if (ReadValidEngineOrGameVfn(sess, 0x7D50, 0xD48, fnHudBlk)) {
@@ -5998,8 +5939,8 @@ bool QueryLiveGameMenuActive(int32_t* outScr = nullptr, int32_t* outSub = nullpt
     int32_t scr = -1, sub = -1, st = 0, md = 0;
     bool active = false;
     if (g_gameBase &&
-        IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_MENULEVEL), sizeof(void*))) {
-        void* menuLvl = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_MENULEVEL);
+        IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_MENULEVEL.get()), sizeof(void*))) {
+        void* menuLvl = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_MENULEVEL.get());
         if (IsReadablePtr(menuLvl, 0xAB0)) {
             const auto* b = reinterpret_cast<const uint8_t*>(menuLvl);
             st  = *reinterpret_cast<const int32_t*>(b + 0xA8C);
@@ -6084,8 +6025,8 @@ bool QueryActiveSaveSlotKey(char* outKey, size_t outCap, bool logSources = false
     ReleaseSRWLockShared(&g_hookedSaveLock);
 
     // Priority 2/3: SaveGameManager (g_SgManager) +0x10 then +0x48.
-    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME), sizeof(void*))) {
-        void* sgMgr = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_SAVEGAME);
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_SAVEGAME.get()), sizeof(void*))) {
+        void* sgMgr = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_SAVEGAME.get());
         if (IsReadablePtr(sgMgr, 0x50)) {
             ReadTtlStringKey(sgMgr, 0x10, sg10Key, sizeof(sg10Key));
             ReadTtlStringKey(sgMgr, 0x48, sg48Key, sizeof(sg48Key));
@@ -6093,8 +6034,8 @@ bool QueryActiveSaveSlotKey(char* outKey, size_t outCap, bool logSources = false
     }
 
     // Priority 4 (fallback only): CGame+0x50 profile -> profile+0x1C0 ttl::string.
-    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI), sizeof(void*))) {
-        void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+    if (IsReadablePtr(reinterpret_cast<const void*>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get()), sizeof(void*))) {
+        void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
         if (IsReadablePtr(gGame, 0x58)) {
             void* profile = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x50);
             ReadTtlStringKey(profile, 0x1C0, profKey, sizeof(profKey));
@@ -7557,7 +7498,7 @@ void __fastcall Hook_CameraFPPDI_Update(void* cam) {
     if (!g_state.holdingYamato || YamatoCombat::IsInAnyGameMenu()) return;
 
     if (g_gameBase) {
-        void* gGame = *reinterpret_cast<void**>(g_gameBase + RVA_GAME_GLOBAL_GAMEDI);
+        void* gGame = *reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_GLOBAL_GAMEDI.get());
         void* sess  = IsReadablePtr(gGame, 0x548) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gGame) + 0x540) : nullptr;
         void* view  = IsReadablePtr(sess, 0xC8) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(sess) + 0xC0) : nullptr;
         void* act   = IsReadablePtr(view, 0x58) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(view) + 0x50) : nullptr;
@@ -7725,7 +7666,7 @@ float __fastcall Hook_ArmorDamage(void* module, void* source, float damage, floa
     }
 
     // ---- Original bone -> armor slot ----------------------------------------
-    const auto* table = reinterpret_cast<const int*>(g_gameBase + RVA_GAME_ARMOR_BONE_TABLE);
+    const auto* table = reinterpret_cast<const int*>(g_gameBase + YamatoProfile::RVA_GAME_ARMOR_BONE_TABLE.get());
     if (!IsReadablePtr(table, kArmorBoneTableStride * 2 * sizeof(int))) {
         return passthrough(bone, flags);
     }
@@ -8006,7 +7947,7 @@ bool IsEscPauseMainPage() {
     QueryLiveGameMenuActive(&scr, &sub, &st, &md);
     if (!g_gameBase) return false;
 
-    int32_t menuInGameId = *reinterpret_cast<const int32_t*>(g_gameBase + RVA_GAME_SCREENID_INGAME);
+    int32_t menuInGameId = *reinterpret_cast<const int32_t*>(g_gameBase + YamatoProfile::RVA_GAME_SCREENID_INGAME.get());
     int32_t expectedId   = (g_cfg.escPauseMainScreenIdOverride >= 0)
         ? g_cfg.escPauseMainScreenIdOverride
         : menuInGameId;
@@ -8014,7 +7955,7 @@ bool IsEscPauseMainPage() {
     static int32_t s_prevSt = -99, s_prevScr = -99, s_prevSub = -99;
     if ((scr >= 0 || sub >= 0) && (st != s_prevSt || scr != s_prevScr || sub != s_prevSub)) {
         s_prevSt = st; s_prevScr = scr; s_prevSub = sub;
-        int32_t menuMainId = *reinterpret_cast<const int32_t*>(g_gameBase + RVA_GAME_SCREENID_MAIN);
+        int32_t menuMainId = *reinterpret_cast<const int32_t*>(g_gameBase + YamatoProfile::RVA_GAME_SCREENID_MAIN.get());
         LogMsg("EscMenuProbe: state=%d active=%d overlay=%d mode=%d menuInGameId=%d menuMainId=%d",
                static_cast<int>(st), static_cast<int>(scr), static_cast<int>(sub),
                static_cast<int>(md), static_cast<int>(menuInGameId), static_cast<int>(menuMainId));
@@ -8307,13 +8248,13 @@ bool Install() {
     g_fnGetPhysicsRagdoll= reinterpret_cast<FnGetPhysicsRagdoll>(GetProcAddress(hEng, "?GetPhysicsRagdoll@IPhysicsRagdollConfig@@QEAAPEAVIPhysicsRagdoll@@XZ"));
     g_fnSetDontApplyAnim = reinterpret_cast<FnSetDontApplyAnim>(GetProcAddress(hEng, "?SetDontApplyAnim@IModelObject@@QEAAX_N@Z"));
     g_fnRaytest          = reinterpret_cast<FnRaytest>(GetProcAddress(hEng, "?Raytest@IGSObject@@QEAA_NEAEBVvec3@@0GPEAVIControlObject@@IIH@Z"));
-    g_fnSetVisible       = *reinterpret_cast<FnSetVisible*>(g_gameBase + RVA_GAME_IAT_SET_VISIBLE);
+    g_fnSetVisible       = *reinterpret_cast<FnSetVisible*>(g_gameBase + YamatoProfile::RVA_GAME_IAT_SET_VISIBLE.get());
 
-    g_fnSpatialSphere    = reinterpret_cast<FnSpatialSphere>(g_gameBase + RVA_GAME_SPATIAL_SPHERE);
-    g_fnApplyShockwave   = reinterpret_cast<FnApplyShockwaveHit>(g_gameBase + RVA_GAME_APPLY_SHOCKWAVE);
-    g_fnStartStepMove    = reinterpret_cast<FnStartStepMove>(g_gameBase + RVA_GAME_START_STEP_MOVE);
-    g_fnSetCurrentAttack = reinterpret_cast<FnWmcSetCurrentAttack>(g_gameBase + RVA_GAME_WMC_SET_CUR_ATK);
-    g_fnGetEquippedItem  = reinterpret_cast<FnGetEquippedItem>(g_gameBase + RVA_GAME_GET_EQUIPPED_ITEM);
+    g_fnSpatialSphere    = reinterpret_cast<FnSpatialSphere>(g_gameBase + YamatoProfile::RVA_GAME_SPATIAL_SPHERE.get());
+    g_fnApplyShockwave   = reinterpret_cast<FnApplyShockwaveHit>(g_gameBase + YamatoProfile::RVA_GAME_APPLY_SHOCKWAVE.get());
+    g_fnStartStepMove    = reinterpret_cast<FnStartStepMove>(g_gameBase + YamatoProfile::RVA_GAME_START_STEP_MOVE.get());
+    g_fnSetCurrentAttack = reinterpret_cast<FnWmcSetCurrentAttack>(g_gameBase + YamatoProfile::RVA_GAME_WMC_SET_CUR_ATK.get());
+    g_fnGetEquippedItem  = reinterpret_cast<FnGetEquippedItem>(g_gameBase + YamatoProfile::RVA_GAME_GET_EQUIPPED_ITEM.get());
 
     // Verified prologues (and ChainDetour64 automatically chains if avifil32/winmm already detoured!)
     static const uint8_t sigWmcAct[16]      = {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x83,0xEC,0x30,0x80,0x79,0x10,0x00,0x8B,0xDA};
@@ -8332,64 +8273,64 @@ bool Install() {
     static const uint8_t sigCraft[19]    = {0x48,0x89,0x4C,0x24,0x08,0x55,0x56,0x41,0x54,0x41,0x56,0x48,0x8D,0xAC,0x24,0x68,0xFF,0xFF,0xFF};
 
     g_state.hookWmcActionOk = g_detWmcOnAction.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WMC_ON_ACTION),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WMC_ON_ACTION.get()),
         reinterpret_cast<void*>(&Hook_WMC_OnAction), 16, sigWmcAct, sizeof(sigWmcAct));
     g_state.hookWtcActionOk = g_detWtcOnAction.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WTC_ON_ACTION),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WTC_ON_ACTION.get()),
         reinterpret_cast<void*>(&Hook_WTC_OnAction), 16, sigWtcAct, sizeof(sigWtcAct));
 
     bool throwAimOk = g_detWmcThrowAim.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WMC_UPD_THROW_AIM),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WMC_UPD_THROW_AIM.get()),
         reinterpret_cast<void*>(&Hook_WMC_UpdateMeleeThrowAim), 17, sigWmcThrowAim, sizeof(sigWmcThrowAim));
     bool setAtkOk = g_detWmcSetCurAtk.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WMC_SET_CUR_ATK),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WMC_SET_CUR_ATK.get()),
         reinterpret_cast<void*>(&Hook_WMC_SetCurrentAttack), 15, sigWmcSetAtk, sizeof(sigWmcSetAtk));
     bool execThrowOk = g_detWmcExecThrow.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WMC_EXEC_THROW),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WMC_EXEC_THROW.get()),
         reinterpret_cast<void*>(&Hook_WMC_ExecuteMeleeThrow), 16, sigWmcExecThrow, sizeof(sigWmcExecThrow));
 
     g_state.hookAnimOk = g_detAnimUpdate.Install(
-        reinterpret_cast<void*>(g_engineBase + RVA_ENGINE_ANIM_UPDATE),
+        reinterpret_cast<void*>(g_engineBase + YamatoProfile::RVA_ENGINE_ANIM_UPDATE.get()),
         reinterpret_cast<void*>(&Hook_AnimTrackInstance_Update), 16, sigAnimUpd, sizeof(sigAnimUpd));
 
     bool durOk1 = g_detWmcAttackDur.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WMC_ATTACK_DUR),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WMC_ATTACK_DUR.get()),
         reinterpret_cast<void*>(&Hook_WMC_GetAttackDuration), 17, sigAtkDur, sizeof(sigAtkDur));
     bool hitOk1 = g_detWmcSetupHitWin.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_WMC_SETUP_HITWIN),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_WMC_SETUP_HITWIN.get()),
         reinterpret_cast<void*>(&Hook_WMC_SetupHitWindow), 15, sigSetupHit, sizeof(sigSetupHit));
 
     g_detMeleeDmg.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_GET_MELEE_DMG),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_GET_MELEE_DMG.get()),
         reinterpret_cast<void*>(&Hook_PlayerDI_GetMeleeDamage), 18, sigMeleeDmg, sizeof(sigMeleeDmg));
     bool c1 = g_detDecreaseCond.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_DECREASE_COND),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_DECREASE_COND.get()),
         reinterpret_cast<void*>(&Hook_DecreaseCondition), 17, sigDecCond, sizeof(sigDecCond));
     bool c2 = g_detDurabilityLoss.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_DURABILITY_LOSS),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_DURABILITY_LOSS.get()),
         reinterpret_cast<void*>(&Hook_DurabilityLoss), 19, sigDurLoss, sizeof(sigDurLoss));
     g_state.hookDurabilityOk = (c1 && c2);
 
     g_detCraftingSlots0.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_CRAFTING_SLOTS0),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_CRAFTING_SLOTS0.get()),
         reinterpret_cast<void*>(&Hook_GetCraftingSlots0), 16, sigSlots0, sizeof(sigSlots0));
     g_detItemGetDamage.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_ITEM_GET_DAMAGE),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_ITEM_GET_DAMAGE.get()),
         reinterpret_cast<void*>(&Hook_ItemDesc_GetDamage), 16, sigItemDmg, sizeof(sigItemDmg));
     g_detCraftItem.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_CRAFT_ITEM),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_CRAFT_ITEM.get()),
         reinterpret_cast<void*>(&Hook_CraftItem), 19, sigCraft, sizeof(sigCraft));
 
     // Hook CHudEnemyHpItem::Update (chains cleanly onto winmm.dll if installed!)
     g_detHudEnemyHp.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_HUD_ENEMY_HP),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_HUD_ENEMY_HP.get()),
         reinterpret_cast<void*>(&Hook_HudEnemyHp_Update), 15, nullptr, 0, true);
 
     // Hook IControlObject::TakeDamage (17B prologue; chains cleanly onto winmm.dll / dl1-hp-damage-numbers!)
     void* pTakeDmg = reinterpret_cast<void*>(
         GetProcAddress(hEng, "?TakeDamage@IControlObject@@UEAAXAEBUSDamageInfo@@@Z"));
     if (!IsValidPtr(pTakeDmg)) {
-        pTakeDmg = reinterpret_cast<void*>(g_engineBase + RVA_ENGINE_TAKE_DAMAGE);
+        pTakeDmg = reinterpret_cast<void*>(g_engineBase + YamatoProfile::RVA_ENGINE_TAKE_DAMAGE.get());
     }
     static const uint8_t sigTakeDmg[17] = {
         0x40,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x41,0x08,0x48,0x8B,0xF9,0x48,0x8B,0x48,0x40
@@ -8402,7 +8343,7 @@ bool Install() {
         0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0xF3,0x0F,0x11,0x50,0x18,0x55,0x56,0x57
     };
     bool armorDmgOk = g_detArmorDamage.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_ARMOR_DAMAGE),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_ARMOR_DAMAGE.get()),
         reinterpret_cast<void*>(&Hook_ArmorDamage), 15, sigArmorDamage, sizeof(sigArmorDamage), true);
     LogMsg("Hook ArmorHealthModule::Damage -> ok=%d chained=%d (gamedll+0x00279AF0)",
            armorDmgOk ? 1 : 0, g_detArmorDamage.IsChained() ? 1 : 0);
@@ -8413,7 +8354,7 @@ bool Install() {
     // Hook CameraFPPDI::Update (chainable so dl1-agent-debug if present coexists cleanly!)
     static const uint8_t sigFppCamUpd[14] = {0x48,0x8B,0xC4,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00,0x48,0x8B,0xF9};
     bool fppCamOk = g_detFppCamUpdate.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_FPP_CAM_UPDATE),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_FPP_CAM_UPDATE.get()),
         reinterpret_cast<void*>(&Hook_CameraFPPDI_Update), 14, sigFppCamUpd, sizeof(sigFppCamUpd), true);
 
     // Hook SessionDI::LoadSavedGameState (15B prologue, 0 RIP-relative insns) to capture exact active save slot name.
@@ -8421,7 +8362,7 @@ bool Install() {
         0x48,0x89,0x5C,0x24,0x10, 0x44,0x88,0x4C,0x24,0x20, 0x44,0x88,0x44,0x24,0x18
     };
     bool loadSaveOk = g_detLoadSavedState.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_LOAD_SAVED_STATE),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_LOAD_SAVED_STATE.get()),
         reinterpret_cast<void*>(&Hook_SessionLoadSavedState), 15, sigLoadSavedState, sizeof(sigLoadSavedState), true);
     LogMsg("Hook SessionDI::LoadSavedGameState -> ok=%d chained=%d", loadSaveOk ? 1 : 0, g_detLoadSavedState.IsChained() ? 1 : 0);
 
@@ -8432,7 +8373,7 @@ bool Install() {
         0x48,0x81,0xEC,0xD0,0x01,0x00,0x00
     };
     bool fallDmgOk = g_detCalcFallDmg.Install(
-        reinterpret_cast<void*>(g_gameBase + RVA_GAME_CALC_FALL_DMG),
+        reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_CALC_FALL_DMG.get()),
         reinterpret_cast<void*>(&Hook_Player_CalcFallDmg),
         20, sigCalcFallDmg, sizeof(sigCalcFallDmg), true);
     LogMsg("Hook PlayerDI::CalcFallDmg -> ok=%d chained=%d", fallDmgOk ? 1 : 0, g_detCalcFallDmg.IsChained() ? 1 : 0);
@@ -8444,17 +8385,17 @@ bool Install() {
     };
     bool maxHpOk = false;
     {
-        const uint8_t* target = reinterpret_cast<const uint8_t*>(g_gameBase + RVA_GAME_PLAYER_MAX_HEALTH);
+        const uint8_t* target = reinterpret_cast<const uint8_t*>(g_gameBase + YamatoProfile::RVA_GAME_PLAYER_MAX_HEALTH.get());
         if (!IsReadablePtr(target, sizeof(sigGetMaxHealth))) {
-            LogMsg("WARN: gamedll+0x00BA7170 (PlayerDI::GetMaxHealth) is not readable, max-HP hook skipped");
+            LogMsg("WARN: PlayerDI::GetMaxHealth is not readable, max-HP hook skipped");
         } else {
             // Another mod may already own this target with an absolute jump -> chain onto it instead of skipping.
             const bool alreadyDetoured = (target[0] == 0xFF && target[1] == 0x25);
             if (!alreadyDetoured && std::memcmp(target, sigGetMaxHealth, sizeof(sigGetMaxHealth)) != 0) {
-                LogMsg("WARN: gamedll+0x00BA7170 (PlayerDI::GetMaxHealth) signature mismatch, max-HP hook skipped");
+                LogMsg("WARN: PlayerDI::GetMaxHealth signature mismatch, max-HP hook skipped");
             } else {
                 maxHpOk = g_detGetMaxHealth.Install(
-                    reinterpret_cast<void*>(g_gameBase + RVA_GAME_PLAYER_MAX_HEALTH),
+                    reinterpret_cast<void*>(g_gameBase + YamatoProfile::RVA_GAME_PLAYER_MAX_HEALTH.get()),
                     reinterpret_cast<void*>(&Hook_PlayerDI_GetMaxHealth),
                     16, sigGetMaxHealth, sizeof(sigGetMaxHealth));
                 LogMsg("Hook PlayerDI::GetMaxHealth -> ok=%d chained=%d",
@@ -8464,7 +8405,7 @@ bool Install() {
     }
 
     // Chainable VTable hooks on ItemDescWithContext (+0x150 Color, +0x988 DmgType, +0x9D8 Force, +0xA18 UpLift)
-    g_ctxVtbl = reinterpret_cast<void**>(g_gameBase + RVA_GAME_CTX_VTABLE);
+    g_ctxVtbl = reinterpret_cast<void**>(g_gameBase + YamatoProfile::RVA_GAME_CTX_VTABLE.get());
     if (IsValidPtr(g_ctxVtbl)) {
         DWORD oldProt = 0;
         if (VirtualProtect(&g_ctxVtbl[0x150 / 8], (0xA18 - 0x150) + sizeof(void*), PAGE_READWRITE, &oldProt)) {
@@ -8482,16 +8423,16 @@ bool Install() {
     }
 
     // Save Quickslot OOB Guard (coexists cleanly with avifil32.dll)
-    ApplyBytesIfVanilla(g_gameBase + RVA_GAME_SLOT_BOUNDS_LOOP1, kOrigSlotBounds1, kPatchSlotBounds1,
+    ApplyBytesIfVanilla(g_gameBase + YamatoProfile::RVA_GAME_SLOT_BOUNDS_LOOP1.get(), kOrigSlotBounds1, kPatchSlotBounds1,
                         kPatchSlotBounds1, sizeof(kOrigSlotBounds1), g_slotLoop1PatchedByUs);
-    ApplyBytesIfVanilla(g_gameBase + RVA_GAME_SLOT_BOUNDS_LOOP2, kOrigSlotBounds2, kPatchSlotBounds2,
+    ApplyBytesIfVanilla(g_gameBase + YamatoProfile::RVA_GAME_SLOT_BOUNDS_LOOP2.get(), kOrigSlotBounds2, kPatchSlotBounds2,
                         kPatchSlotBounds2, sizeof(kOrigSlotBounds2), g_slotLoop2PatchedByUs);
 
     // Vanilla engine+0x003C2450 PABlender Ragdoll NULL-Guard (prevents NULL [rbx+0x1C0] / [rax+0xA8] AV
     // when CODEPhysicsRagdoll::vtable[+0x270] runs after ClearPABlendData; jumps to 0x3C25A6 preserving r13/esi/r15)
     if (!g_ragdollGuardInstalled && g_engineBase != 0) {
-        auto* ragTarget     = reinterpret_cast<uint8_t*>(g_engineBase + RVA_ENGINE_RAGDOLL_LOOP);
-        const auto* ragExit = reinterpret_cast<const uint8_t*>(g_engineBase + RVA_ENGINE_RAGDOLL_LOOP_EXIT);
+        auto* ragTarget     = reinterpret_cast<uint8_t*>(g_engineBase + YamatoProfile::RVA_ENGINE_RAGDOLL_LOOP.get());
+        const auto* ragExit = reinterpret_cast<const uint8_t*>(g_engineBase + YamatoProfile::RVA_ENGINE_RAGDOLL_LOOP_EXIT.get());
         if (IsReadablePtr(ragTarget, sizeof(kSigEngineRagdollLoop)) &&
             IsReadablePtr(ragExit, sizeof(kSigEngineRagdollExit)) &&
             std::memcmp(ragTarget, kSigEngineRagdollLoop, sizeof(kSigEngineRagdollLoop)) == 0 &&
@@ -8511,8 +8452,8 @@ bool Install() {
                     0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,       // 0x26: jmp  QWORD PTR [rip+0] -> exitAddr
                     0,0,0,0,0,0,0,0                           // 0x2C: exitAddr
                 };
-                uint64_t contAddr = static_cast<uint64_t>(g_engineBase + RVA_ENGINE_RAGDOLL_LOOP_CONT);
-                uint64_t exitAddr = static_cast<uint64_t>(g_engineBase + RVA_ENGINE_RAGDOLL_LOOP_EXIT);
+                uint64_t contAddr = static_cast<uint64_t>(g_engineBase + YamatoProfile::RVA_ENGINE_RAGDOLL_LOOP_CONT.get());
+                uint64_t exitAddr = static_cast<uint64_t>(g_engineBase + YamatoProfile::RVA_ENGINE_RAGDOLL_LOOP_EXIT.get());
                 std::memcpy(stub, kStubTemplate, sizeof(kStubTemplate));
                 std::memcpy(stub + 0x1E, &contAddr, sizeof(uint64_t));
                 std::memcpy(stub + 0x2C, &exitAddr, sizeof(uint64_t));
@@ -8534,7 +8475,7 @@ bool Install() {
                 }
             }
         } else {
-            LogMsg("WARN: engine+0x3C2450 signature mismatch, skipped ragdoll NULL guard");
+            LogMsg("WARN: Ragdoll loop signature mismatch, skipped ragdoll NULL guard");
         }
     }
 
@@ -8628,7 +8569,7 @@ void Uninstall() {
     g_audio.Shutdown();
 
     if (g_ragdollGuardInstalled && g_engineBase != 0) {
-        auto* ragTarget = reinterpret_cast<uint8_t*>(g_engineBase + RVA_ENGINE_RAGDOLL_LOOP);
+        auto* ragTarget = reinterpret_cast<uint8_t*>(g_engineBase + YamatoProfile::RVA_ENGINE_RAGDOLL_LOOP.get());
         DWORD oldProt = 0;
         if (VirtualProtect(ragTarget, 14, PAGE_EXECUTE_READWRITE, &oldProt)) {
             std::memcpy(ragTarget, g_ragdollGuardOrigBytes, 14);
