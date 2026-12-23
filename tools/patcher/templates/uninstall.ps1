@@ -193,6 +193,7 @@ Write-Host (Msg "[2/4] 正在从语言包与散装文本表中精准移除阎魔
 $modSubDir = Join-Path $GameRoot "mods\DMC5_Yamato"
 $manifestPath = Join-Path $modSubDir "install_manifest.json"
 
+$mObj = $null
 $manifestKeys  = @()
 $manifestPaks  = @()
 $manifestLoose = @()
@@ -253,12 +254,25 @@ try {
 Write-Host (Msg "[3/4] 正在移除脚本包挂载条目..." "[3/4] Restoring script loader configuration...") -ForegroundColor Cyan
 $data3Bk  = Join-Path $GameRoot "DW\Data3.pak.backup-pre-yamato"
 $data3Dst = Join-Path $GameRoot "DW\Data3.pak"
-if (Test-Path -LiteralPath $data3Bk) {
+$hadData3Backup = Test-Path -LiteralPath $data3Bk
+if ($hadData3Backup) {
     if (Test-Path -LiteralPath $data3Dst) {
         Move-Item -LiteralPath $data3Dst -Destination (Join-Path $quarantineDir "Data3.pak.yamato") -Force
     }
     Move-Item -LiteralPath $data3Bk -Destination $data3Dst -Force
     Write-Host (Msg "  [OK] 已还原安装前的 DW\Data3.pak" "  [OK] Restored previous DW\Data3.pak") -ForegroundColor Green
+}
+
+# Direct installation without a previous Data3.pak: archive only a byte-identical Yamato package.
+if (-not $hadData3Backup -and $mObj.mode -eq "Data3" -and (Test-Path -LiteralPath $data3Dst -PathType Leaf)) {
+    $referencePak = Join-Path $installerDir "files\DMC5_Yamato.pak"
+    if ((Test-Path -LiteralPath $referencePak -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $data3Dst -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $referencePak -Algorithm SHA256).Hash) {
+        Move-Item -LiteralPath $data3Dst -Destination (Join-Path $quarantineDir "Data3.pak.yamato")
+        Write-Host (Msg "  [OK] 已归档阎魔刀直装脚本包。" "  [OK] Archived the standalone Yamato script package.")
+    } else {
+        Write-Warning (Msg "保留已变更的 Data3.pak，请确认其他模组的挂载。" "Kept modified Data3.pak. Check other mods before changing it.")
+    }
 }
 
 $dlmmIni = Join-Path $GameRoot "mods\mods.ini"

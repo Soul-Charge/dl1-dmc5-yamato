@@ -3028,64 +3028,43 @@ void BuildHud2D(const RenderFrameSnapshot& snap, bool gameplayOk, bool holdingYa
     // 3. DMC5 Lock-On Ring is now rendered in Pass 2B-LockOn via dedicated procedural HLSL shader
     //    (UI/Mesh/ui1008/Enemy_HP_Target_V2 + Noise_ALP.tex, see DrawLockOnRing2D).
 
-    // 3b. Tower Rooftop Shrine (White Plastic Chair + Sheathed Yamato) [F] TAKE YAMATO Prompt
+}
+
+// Render both languages through the same atlas. The old bitmap font was ASCII only.
+void DrawLocalizedHud(const RenderFrameSnapshot& snap, bool gameplayOk) {
+    using YamatoHudDmc5::UiColor;
+    float s = g_screenH / 1080.0f;
     if (gameplayOk && snap.shrinePromptActive) {
-        char keyCh = 'F';
-        if ((g_cfg.shrineInteractKeyVK >= 'A' && g_cfg.shrineInteractKeyVK <= 'Z') ||
-            (g_cfg.shrineInteractKeyVK >= '0' && g_cfg.shrineInteractKeyVK <= '9')) {
-            keyCh = static_cast<char>(g_cfg.shrineInteractKeyVK);
-        }
-        char keyTag[8];
-        std::snprintf(keyTag, sizeof(keyTag), "[%c]", keyCh);
-        const char* actionTxt = "TAKE YAMATO";
-
-        float sc   = 2.15f * uiScale;
-        float gap  = 14.0f * uiScale;
-        float kw   = float(std::strlen(keyTag)) * 6.0f * sc;
-        float aw   = float(std::strlen(actionTxt)) * 6.0f * sc;
-        float totW = kw + gap + aw;
-        float textH = 7.0f * sc;
-        float padX = 18.0f * uiScale;
-        float padY = 10.0f * uiScale;
-
-        float bx = (g_screenW - (totW + padX * 2.0f)) * 0.5f;
-        float by = g_screenH * 0.585f;
-        float bw = totW + padX * 2.0f;
-        float bh = textH + padY * 2.0f;
-
-        // Vergil dark indigo translucent backing + ice-blue top/bottom hairline accent
-        PushSkewQuad2D(bx, by, bw, bh, 5.0f * uiScale, 0.04f, 0.06f, 0.13f, 0.84f);
-        PushSkewQuad2D(bx + 2.0f * uiScale, by, bw - 4.0f * uiScale, 2.0f * uiScale, 2.0f * uiScale, 0.30f, 0.82f, 1.00f, 0.92f);
-        PushSkewQuad2D(bx - 2.0f * uiScale, by + bh - 1.5f * uiScale, bw - 4.0f * uiScale, 1.5f * uiScale, 2.0f * uiScale, 0.22f, 0.66f, 0.96f, 0.65f);
-
-        float tx = bx + padX;
-        float ty = by + padY;
-        PushText2D(tx, ty, sc, keyTag, 0.42f, 0.88f, 1.00f, 1.00f);
-        PushText2D(tx + kw + gap, ty, sc, actionTxt, 0.92f, 0.96f, 1.00f, 1.00f);
+        int vk = g_cfg.shrineInteractKeyVK;
+        wchar_t key[] = L"[F]";
+        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) key[1] = wchar_t(vk);
+        const auto action = UiText(L"拾取阎魔刀", L"TAKE YAMATO");
+        float px = 21 * s;
+        float offset = g_ui2D.MeasureTextW(key, px, true, false) + 14 * s;
+        float width = offset + g_ui2D.MeasureTextW(action, px, true, false) + 36 * s;
+        float x = (g_screenW - width) * 0.5f, y = g_screenH * 0.585f;
+        g_ui2D.DrawAngularPanel(x, y, width, 42*s, 5*s, UiColor::FromHex(0x101A32, .94f),
+            UiColor::FromHex(0x081124, .94f), UiColor::FromHex(0x48CFFF, .9f), UiColor::FromHex(0x78E8FF, 1));
+        g_ui2D.DrawTextShadowW(x+18*s, y+9*s, px, key, UiColor::FromHex(0x68DEFF, 1), true, false);
+        g_ui2D.DrawTextShadowW(x+18*s+offset, y+9*s, px, action, UiColor::FromHex(0xEFF6FF, 1), true, false);
     }
-
-    // 4. Status toast is rendered in Pass 2C via g_ui2D (full CJK + English crisp UTF-8 rendering!)
-
-    // 5. Optional F9 Tuning Panel (only when EnableTuningMenu=1)
-    if (g_menuOpen) {
-        float px = 42.0f * uiScale, py = 120.0f * uiScale;
-        float pw = 460.0f * uiScale, ph = 250.0f * uiScale;
-        PushSkewQuad2D(px, py, pw, ph, 0.0f, 0.05f, 0.03f, 0.10f, 0.92f);
-        PushText2D(px + 14.0f, py + 12.0f, 1.8f * uiScale, "DMC5 YAMATO TUNING PANEL (F9)", 0.78f, 0.55f, 1.0f, 1.0f);
-
-        char lines[6][96];
-        std::snprintf(lines[0], 96, "%s RETICLE THEME: %s", g_menuRow == 0 ? ">" : " ", g_cfg.reticleBlueTheme ? "VERGIL DEEP BLUE" : "DMC5 ICE CYAN");
-        std::snprintf(lines[1], 96, "%s MIRAGE FIXED DMG: %.0f", g_menuRow == 1 ? ">" : " ", g_cfg.mirageFixedDamage);
-        std::snprintf(lines[2], 96, "%s JC CHARGE THRESHOLD: %.0f MS", g_menuRow == 2 ? ">" : " ", g_cfg.jcChargeThresholdMs);
-        std::snprintf(lines[3], 96, "%s SFX VOLUME: %.0f%%", g_menuRow == 3 ? ">" : " ", g_cfg.masterSfxVolume * 100.0f);
-        std::snprintf(lines[4], 96, "%s [ENTER] REFILL 10 DT RUNES NOW", g_menuRow == 4 ? ">" : " ");
-        std::snprintf(lines[5], 96, "%s [ENTER] SAVE CONFIG TO INI", g_menuRow == 5 ? ">" : " ");
-
-        for (int r = 0; r < 6; ++r) {
-            bool sel = (r == g_menuRow);
-            PushText2D(px + 16.0f, py + (48.0f + r * 30.0f) * uiScale, 1.55f * uiScale, lines[r],
-                       sel ? 0.45f : 0.85f, sel ? 0.95f : 0.85f, 1.0f, 1.0f);
-        }
+    if (!g_menuOpen) return;
+    float x = 42*s, y = 120*s;
+    g_ui2D.DrawRect(x, y, 460*s, 250*s, UiColor::FromHex(0x100B20, .94f));
+    g_ui2D.DrawTextShadowW(x+14*s, y+12*s, 21*s, UiText(L"阎魔刀参数设置 (F9)", L"YAMATO SETTINGS (F9)"),
+                           UiColor::FromHex(0xCB90FF, 1), true, false);
+    wchar_t lines[6][96];
+    std::swprintf(lines[0], 96, UiText(L"锁定环配色：%ls", L"Reticle: %ls"),
+        g_cfg.reticleBlueTheme ? UiText(L"维吉尔深蓝", L"Vergil blue") : UiText(L"冰青", L"Ice cyan"));
+    std::swprintf(lines[1], 96, UiText(L"幻影剑固定伤害：%.0f", L"Mirage Blade damage: %.0f"), g_cfg.mirageFixedDamage);
+    std::swprintf(lines[2], 96, UiText(L"次元斩蓄力：%.0f 毫秒", L"JC charge time: %.0f ms"), g_cfg.jcChargeThresholdMs);
+    std::swprintf(lines[3], 96, UiText(L"音效音量：%.0f%%", L"SFX volume: %.0f%%"), g_cfg.masterSfxVolume * 100);
+    std::wcscpy(lines[4], UiText(L"[Enter] 补满魔人槽", L"[Enter] Refill DT"));
+    std::wcscpy(lines[5], UiText(L"[Enter] 保存配置", L"[Enter] Save settings"));
+    for (int r = 0; r < 6; ++r) {
+        bool selected = r == g_menuRow;
+        g_ui2D.DrawTextShadowW(x+(selected ? 26 : 16)*s, y+(48+30*r)*s, 18*s, lines[r],
+            UiColor::FromHex(selected ? 0x66EEFF : 0xDDDDFF, 1), selected, false);
     }
 }
 
@@ -4370,7 +4349,7 @@ void HandleTuningMenuKeys() {
     }
     if (en && (!g_ltWas && !g_rtWas)) {
         if (g_menuRow == 4) YamatoCombat::RefillDevilTriggerFull();
-        else if (g_menuRow == 5) { SaveConfig(); SetStatusToast("SAVED TO DMC5_YAMATO.INI", 1600); }
+        else if (g_menuRow == 5) { SaveConfig(); SetStatusToast(UiText(u8"已保存至 dmc5_yamato.ini", "SAVED TO DMC5_YAMATO.INI"), 1600); }
     }
     g_upWas = up; g_dnWas = dn; g_ltWas = lt; g_rtWas = rt;
 }
@@ -4958,6 +4937,7 @@ void RenderFrame(IDXGISwapChain* sc) {
             Build2DVfxFlares(snap);
         }
     }
+    RefreshUiLanguage();
     BuildHud2D(snap, gameplayOk, holdingYam);
 
     // Compute monotonic frame dt for DMC5 DT Gauge shimmer, transient Orb HUD state machine, and Upgrade UI
@@ -4975,6 +4955,7 @@ void RenderFrame(IDXGISwapChain* sc) {
     // Pass 2C queuing: Authentic DMC5 Vergil DT Gauge + Top-Right Transient Orb HUD + ESC Pause Entry / DMC5 Upgrade UI
     if (g_ui2D.IsReady()) {
         g_ui2D.BeginFrame(g_screenW, g_screenH, g_rtvIsSrgb);
+        DrawLocalizedHud(snap, gameplayOk);
         YamatoHudDmc5::YfxTextureTable yfxTex{
             g_vfxAllSRVs.empty() ? nullptr : g_vfxAllSRVs.data(),
             g_vfxAllW.empty()    ? nullptr : g_vfxAllW.data(),
@@ -5067,14 +5048,14 @@ void RenderFrame(IDXGISwapChain* sc) {
             const float uiScale = g_screenH / 1080.0f;
             const wchar_t* line1 = nullptr;
             if (snap.vfsYamatoMissing && snap.vfsMgrrMissing) {
-                line1 = L"【防毁档警报】未检测到 阎魔刀 / 高频刀 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！";
+                line1 = UiText(L"【防毁档警报】未检测到 阎魔刀 / 高频刀 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！", L"SAVE WARNING: Yamato and HF Blades scripts are missing.");
             } else if (snap.vfsYamatoMissing) {
-                line1 = L"【防毁档警报】未检测到 阎魔刀 (DMC5_Yamato) 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！";
+                line1 = UiText(L"【防毁档警报】未检测到 阎魔刀 (DMC5_Yamato) 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！", L"SAVE WARNING: Yamato scripts are missing.");
             } else {
-                line1 = L"【防毁档警报】未检测到 高频刀 (MGRR_HF_Blades) 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！";
+                line1 = UiText(L"【防毁档警报】未检测到 高频刀 (MGRR_HF_Blades) 脚本挂载（可能被 Steam 验证覆盖或 DLMM 漏挂）！", L"SAVE WARNING: HF Blades scripts are missing.");
             }
             const wchar_t* line2 =
-                L"切勿读取或保存存档！请直接按 Alt+F4 退出游戏，并重新运行同步脚本 sync_native_data3.py 修复！";
+                UiText(L"切勿读取或保存存档！请直接按 Alt+F4 退出游戏，并重新运行同步脚本 sync_native_data3.py 修复！", L"Do not load or save. Exit with Alt+F4 and reinstall the affected mods.");
 
             float pxH1 = 21.0f * uiScale;
             float pxH2 = 17.5f * uiScale;
@@ -5466,9 +5447,9 @@ void RenderFrame(IDXGISwapChain* sc) {
         if (snap.portal.hudToastAlpha > 0.01f && snap.portal.hudToastId != 0 && g_ui2D.IsReady()) {
             const wchar_t* toastMsg = nullptr;
             switch (snap.portal.hudToastId) {
-                case 1:  toastMsg = L"未设置地图标记"; break;
-                case 2:  toastMsg = L"前方空间不足"; break;
-                case 3:  toastMsg = L"请在升级界面「其他」解锁空间传送门"; break;
+                case 1:  toastMsg = UiText(L"未设置地图标记", L"Set a waypoint on the map first"); break;
+                case 2:  toastMsg = UiText(L"前方空间不足", L"Not enough room ahead"); break;
+                case 3:  toastMsg = UiText(L"请在升级界面「其他」解锁空间传送门", L"Unlock Spatial Portal under Upgrades > Other"); break;
                 default: break;
             }
             if (toastMsg) {

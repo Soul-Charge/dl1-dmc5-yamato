@@ -510,11 +510,54 @@ void LogFlushAndShutdown(bool isProcessDetach) {
     }
 }
 
+namespace {
+std::atomic<bool> g_chineseUi{false};
+char g_uiLanguage[32] = "Auto";
+
+// Use the game's own Steam API instance. Never initialize or shut down Steam here.
+const char* SteamGameLanguage() {
+    HMODULE api = GetModuleHandleW(L"steam_api64.dll");
+    if (!api) return nullptr;
+    auto user = reinterpret_cast<int (*)()>(GetProcAddress(api, "SteamAPI_GetHSteamUser"));
+    auto apps = reinterpret_cast<void* (*)()>(GetProcAddress(api, "SteamAPI_SteamApps_v008"));
+    auto language = reinterpret_cast<const char* (*)(void*)>(
+        GetProcAddress(api, "SteamAPI_ISteamApps_GetCurrentGameLanguage"));
+    if (!user || !apps || !language || !user()) return nullptr;
+    void* instance = apps();
+    return instance ? language(instance) : nullptr;
+}
+}
+
+bool ShouldUseChineseUi() {
+    return g_chineseUi.load(std::memory_order_relaxed);
+}
+
+// Called on the render thread. Wait for Steam to be ready before caching.
+void RefreshUiLanguage() {
+    static bool resolved = false;
+    static ULONGLONG retryAt = 0;
+    if (resolved || GetTickCount64() < retryAt) return;
+    retryAt = GetTickCount64() + 1500;
+    bool manual = !_stricmp(g_uiLanguage, "Chinese") || !_stricmp(g_uiLanguage, "English");
+    const char* game = manual ? nullptr : SteamGameLanguage();
+    if (!manual && (!game || !*game)) return;
+    g_chineseUi.store(UseChineseFor(g_uiLanguage, game), std::memory_order_relaxed);
+    resolved = true;
+    LogMsg("[UI] Language=%s game=%s", ShouldUseChineseUi() ? "Chinese" : "English",
+           manual ? "manual" : game);
+}
+
 void LoadConfig() {
     if (!g_iniPath[0]) return;
     DWORD attr = GetFileAttributesA(g_iniPath);
     bool exists = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 
+    ReadIniString("UI", "Language", "", g_uiLanguage, sizeof(g_uiLanguage));
+    if (!*g_uiLanguage) {
+        std::strcpy(g_uiLanguage, "Auto");
+        WritePrivateProfileStringA("UI", "Language", "Auto", g_iniPath);
+    }
+    g_chineseUi.store(UseChineseFor(g_uiLanguage, nullptr));
     g_cfg.enableOverlay         = ReadIniInt("UI", "EnableOverlay", 1) != 0;
     g_cfg.showDtBar             = ReadIniInt("UI", "ShowDtBar", 1) != 0;
     g_cfg.showLockOnReticle     = ReadIniInt("UI", "ShowLockOnReticle", 1) != 0;

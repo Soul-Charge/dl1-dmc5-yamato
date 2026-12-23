@@ -1676,7 +1676,7 @@ void AddDevilTrigger(float baseRunes, bool isNotoClick = false) {
 
 bool TrySpendDevilTrigger(float costRunes) {
     if (g_state.dtCurrentRunes + 1e-4f < costRunes) {
-        SetStatusToast("NEED 1 DT RUNE (COMPLETE SHEATH CLICK TO RESTORE)", 1400);
+        SetStatusToast(UiText(u8"需要 1 格魔人槽，完整收刀后恢复", "NEED 1 DT RUNE (COMPLETE SHEATH CLICK TO RESTORE)"), 1400);
         return false;
     }
     g_state.dtCurrentRunes = std::max(0.0f, g_state.dtCurrentRunes - costRunes);
@@ -8257,7 +8257,7 @@ void RefillDevilTriggerFull() {
 
 void ResetResonanceDamage() {
     g_cfg.yamatoResonanceDmg = 0.0f;
-    SetStatusToast("UPGRADE YAMATO VIA ESC -> YAMATO UPGRADE", 2000);
+    SetStatusToast(UiText(u8"请在 ESC 菜单中选择「阎魔刀强化」", "UPGRADE YAMATO VIA ESC -> YAMATO UPGRADE"), 2000);
 }
 
 bool Install() {
