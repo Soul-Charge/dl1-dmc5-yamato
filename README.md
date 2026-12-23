@@ -81,3 +81,11 @@ python tools/patcher/make_release_bundle.py --version 0.9.0
 ```
 
 安装、卸载与参数说明见 [docs/INSTALL.md](docs/INSTALL.md)。早期设计和历史构建记录见 [v0.4.2 交接档案](docs/HANDOFF_AND_PLAN.md)。
+
+## 开源协议与游戏素材
+
+本项目的原创源码、原生插件代码、构建及安装脚本和文档采用 [MIT 许可证](LICENSE)。
+
+本模组是免费的非商业同人作品。《消逝的光芒》和《鬼泣 5》的商标、角色、模型、贴图、音频及其他游戏素材归 Techland、Capcom 等相应权利人所有。MIT 许可证不涵盖这些第三方内容，包括安装包中的相关素材。
+
+玩家请从 [Releases](https://github.com/Soul-Charge/dl1-dmc5-yamato/releases/latest) 下载 `DL1-DMC5-Yamato-v*.zip` 完整安装包。GitHub 自动生成的 `Source code` 压缩包仅供开发使用。

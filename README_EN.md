@@ -47,3 +47,11 @@ Spend Red Orbs on Yamato and Mirage Blade damage, four blade skills and the port
 Use **1–6** to choose a category, **Enter** to buy, **Backspace** to undo one purchase and **R** twice to reset all upgrades. Progress is stored in `mods\DMC5_Yamato\yamato_progression.ini`.
 
 For local builds, see the [build commands in the Chinese README](README.md#本地完整复现构建流水线). Game assets are required separately.
+
+## License and game assets
+
+The [MIT License](LICENSE) covers this project's original source code, including the native plugin, build and installation scripts, and documentation.
+
+This is a free, noncommercial fan mod. Techland, Capcom and the respective rights holders retain their rights to the trademarks, characters, models, textures, audio and other assets from *Dying Light* and *Devil May Cry 5*. The MIT License excludes these third-party materials, including those bundled with the installer.
+
+To play, download the full `DL1-DMC5-Yamato-v*.zip` installer from [Releases](https://github.com/Soul-Charge/dl1-dmc5-yamato/releases/latest). GitHub's automatic `Source code` archives are for developers.
