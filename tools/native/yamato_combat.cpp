@@ -4185,6 +4185,7 @@ struct YamatoSm {
     std::vector<DelayedSlashWake>   slashWakes;
     std::vector<DimensionalSphereVisual> activeSpheres;
 } g_ymt;
+bool g_jcStressActive = false;
 
 bool IsSteadyYamatoGuard() {
     if (GetNowSec() < g_ymt.lastWmcSwingUntilSec) return false;
@@ -4368,7 +4369,7 @@ void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect, bo
     g_ymt.jcPendingChain    = g_ymt.jjcChainCount;
 
     // Ground Normal JC: subtle DMC5 Mot=400 backstep windup at T_fire=0ms (sphere & draw fire at +796.7/+830ms!)
-    if (nextMove == YamatoMove::JC_Normal_Ground) {
+    if (nextMove == YamatoMove::JC_Normal_Ground && !g_jcStressActive) {
         Vec3 camPos{}, camFwd{0, 0, 1}, camRight{1, 0, 0};
         Mtx44 vp{};
         if (QueryActiveCamera(vp, camPos, camFwd, camRight)) {
@@ -4523,6 +4524,10 @@ void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
                    g_ymt.jcPendingChain, isFinisher ? " FINISHER" : "",
                    center.x, center.y, center.z, r, cw, nHits, g_state.dtCurrentRunes, fxH);
         }
+        static uint32_t serial = 0;
+        auto& created = g_ymt.activeSpheres.back();
+        created.auditId = ++serial;
+        LogMsg("JCCheck spawn id=%u step=%u test=%d", created.auditId, unsigned(created.chainStep), int(g_jcStressActive));
     }
 
     if (g_ymt.jcShatterPending && nowSec >= g_ymt.jcShatterAtSec) {
@@ -6112,6 +6117,59 @@ struct PresetPlayerState {
     }
 } g_presetPlayer;
 
+// One auto-reset event signal authorizes one T06 combo. Never hold the event
+// across frames: closing the controller stops virtual input even after a crash.
+void TickJcStress(double now, bool allowed, bool& down) {
+    static ULONGLONG pollAt = 0;
+    static double start = 0;
+    static int released = 0;
+    const auto tick = GetTickCount64();
+    if (!g_jcStressActive && tick < pollAt) return;
+    if (tick >= pollAt || !allowed) {
+        pollAt = tick + (g_jcStressActive ? 50 : 250);
+        wchar_t name[80];
+        std::swprintf(name, 80, L"Local\\YamatoJcT06_%lu", GetCurrentProcessId());
+        HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, name);
+        if (!g_jcStressActive && event && allowed && !g_prevWinLmb &&
+            !g_ymt.lmbHeld && g_ymt.move == YamatoMove::None && g_ymt.activeSpheres.empty() &&
+            WaitForSingleObject(event, 0) == WAIT_OBJECT_0) {
+            g_jcStressActive = true;
+            start = now;
+            released = 0;
+            pollAt = tick + 50;
+            LogMsg("JCCheck begin");
+        }
+        if (event) CloseHandle(event);
+        else allowed = false;
+    }
+    if (!g_jcStressActive) return;
+    if (!allowed || now - start > 7.0 || (GetAsyncKeyState(VK_F12) & 0x8000)) {
+        g_jcStressActive = false;
+        g_prevWinLmb = g_ymt.lmbHeld = false;
+        g_ymt.chargeAccumMs = 0;
+        down = false;
+        LogMsg("JCCheck abort released=%d", released);
+        return;
+    }
+    down = false;
+    if (released == 4) {
+        if (g_ymt.move == YamatoMove::None && g_ymt.activeSpheres.empty()) {
+            g_jcStressActive = false;
+            LogMsg("JCCheck end");
+        }
+        return;
+    }
+    // Measure from the real press/release edges, so frame rounding does not
+    // accumulate across the three Just Release windows.
+    const double target[] = {0.6833, 1.330, 0.582, 0.582};
+    if (!g_prevWinLmb || now - start < target[released]) {
+        down = true;
+    } else {
+        ++released;
+        start = now;
+    }
+}
+
 bool ParsePresetEventToken(const char* tok, PresetEvtType& outType) {
     if (!tok || !tok[0]) return false;
     if (_stricmp(tok, "LMB_DOWN")   == 0) { outType = PresetEvtType::LmbDown;   return true; }
@@ -6335,6 +6393,10 @@ void* g_lastTickLevel  = nullptr;
 // any potentially destroyed old-level objects (prevents UAF on Level OnDestroy / map teleport / respawn).
 void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newPlayer,
                                 void* prevLevel, void* newLevel) {
+    if (g_jcStressActive) {
+        bool unused = false;
+        TickJcStress(0, false, unused);
+    }
     g_ymt.lastWmc                = nullptr;
     g_ymt.move                   = YamatoMove::None;
     g_ymt.hit1Pending                = false;
@@ -6608,6 +6670,10 @@ void TickCombatFrame() {
         TryPollPresetQueue(nowSec);
     }
     bool appActive = (fgOk || (g_cfg.enableTestPresetPlayback && g_presetPlayer.active)) && !menuBlocked;
+    if (g_jcStressActive && !(holding && readOk && appActive && fgOk)) {
+        bool unused = false;
+        TickJcStress(nowSec, false, unused);
+    }
 
     // YamatoPortal drive: camPos doubles as the player eye position (pure 1P, never 3P).
     {
@@ -6729,6 +6795,10 @@ void TickCombatFrame() {
         bool sDown     = presetOverride ? g_presetPlayer.vS   : ((GetAsyncKeyState('S') & 0x8000) != 0);
         bool lmbDown   = presetOverride ? g_presetPlayer.vLmb : ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
         bool rmbDown   = presetOverride ? g_presetPlayer.vRmb : ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        TickJcStress(nowSec, fgOk && !presetOverride && onGndNow && !g_state.inCutsceneOrFreeze &&
+            !lmbDown && !rmbDown && !shiftDown && !wDown && !sDown && !spaceDown &&
+            !IsJceActionLocked() && g_jce.phase != JcePhase::ChargeDomain &&
+            !YamatoPortal::IsInputLocked() && g_cfg.jjcMaxChain == 3 && g_cfg.enableOverlay, lmbDown);
         bool swDown    = presetOverride ? false
                                         : (((GetAsyncKeyState(g_cfg.switchTargetKeyVK) & 0x8000) != 0) ||
                                            ((GetAsyncKeyState(g_cfg.switchTargetAltKeyVK) & 0x8000) != 0));
@@ -7151,6 +7221,8 @@ void TickCombatFrame() {
     for (size_t i = 0; i < g_ymt.activeSpheres.size();) {
         g_ymt.activeSpheres[i].ageSec += dt;
         if (g_ymt.activeSpheres[i].ageSec >= g_ymt.activeSpheres[i].durationSec) {
+            const auto& done = g_ymt.activeSpheres[i];
+            if (done.auditId) LogMsg("JCCheck expire id=%u age=%.3f", done.auditId, done.ageSec);
             g_ymt.activeSpheres.erase(g_ymt.activeSpheres.begin() + static_cast<ptrdiff_t>(i));
         } else {
             ++i;

@@ -72,6 +72,7 @@ struct DimensionalSphereVisual {
     int      tier; // 0 = Normal JC, 1 = JJC #1/#2, 2 = JJC #3 Finisher, 3 = Void Slash
     uint32_t seed; // Unique per-spawn deterministic seed for arcs/shards/smoke
     uint8_t  chainStep = 0; // 0 = Normal JC / Void Slash, 1 = JJC #1, 2 = JJC #2, 3 = JJC #3 Finisher
+    uint32_t auditId = 0; // independent of the two overlapping visual seed ranges
 };
 
 // Active Lock-On Reticle state sent to DX11 renderer (DMC5 ui1008 Enemy_HP_Target_V2)

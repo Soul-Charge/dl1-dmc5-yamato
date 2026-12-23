@@ -1263,7 +1263,9 @@ void ResetFrameDepthTracking() {
     SafeRelease(g_gbufDepthRes);
 }
 
+void ReleaseJcAudit();
 void ReleaseRenderTargets() {
+    ReleaseJcAudit();
     ResetFrameDepthTracking();
     g_depthProfileValid   = false;
     g_loggedSphereDiag    = false;
@@ -2038,13 +2040,13 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
     bool wantGameplayDiag = (!gameMenuOpen && !g_loggedGameplayDiag);
     // A cached non-inverted MRT can occlude every JC until JCE forces a probe.
     // Retry once per new cast in that case, never per frame on the normal path.
-    static uint32_t lastSphereSeed = 0;
-    const uint32_t sphereSeed = firstSphereCenter && !snap.spheres.empty() ? snap.spheres.back().seed : 0;
+    static uint32_t lastSphereId = 0;
+    const uint32_t sphereId = firstSphereCenter && !snap.spheres.empty() ? snap.spheres.back().auditId : 0;
     const bool suspectMrt = g_hasDepthSnap[0] && g_depthSnapMeta[0].numViews >= 2 &&
         g_depthSnapMeta[0].clearDepth < 0.0f && !g_depthSlotInvert[0];
-    const bool retrySphere = sphereSeed && sphereSeed != lastSphereSeed &&
+    const bool retrySphere = sphereId && sphereId != lastSphereId &&
         (suspectMrt || sig != g_lastDepthSig);
-    if (sphereSeed) lastSphereSeed = sphereSeed;
+    if (sphereId) lastSphereId = sphereId;
     bool wantSphereDiag   = !gameMenuOpen && firstSphereCenter && (!g_loggedSphereDiag || retrySphere);
     static uint32_t lastProbeCast = 0;
     const bool probeCast = !gameMenuOpen && snap.jce.phase == JcePhase::ChargeDomain &&
@@ -2247,6 +2249,9 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
         }
     }
 
+    if (retrySphere)
+        LogMsg("JCCheck retry id=%u suspect=%d corrected=%d", snap.spheres.back().auditId,
+               int(suspectMrt), int(suspectMrt && g_depthSlotUse[0] && g_depthSlotInvert[0]));
     g_hasCompositedDepth = true;
     return true;
 }
@@ -4023,6 +4028,99 @@ void BuildSphereLocalVfx(const RenderFrameSnapshot& snap, const Vec3& camR, cons
     }
 }
 
+// Render-thread only. Keep three independent GPU samples per cast; no spin,
+// Flush, readback texture or extra draw. A missing result is never a pass.
+struct JcAudit {
+    ID3D11Query* query[3]{};
+    uint32_t id = 0;
+    unsigned sent = 0, ready = 0, draws = 0, snapshots = 0;
+    unsigned onscreen = 0, composite = 0, inverted = 0;
+    UINT64 samples[3]{};
+    bool failed = false, closed = false;
+    ULONGLONG start = 0;
+};
+JcAudit jcAudit[8]{};
+unsigned jcPending = 0;
+
+void EndJcAudit(JcAudit& a, const char* reason) {
+    if (!a.id || a.closed) return;
+    LogMsg("JCCheck gpu id=%u status=%s snap=%u draws=%u sent=%u ready=%u screen=%u depth=%u inv=%u samples=%llu,%llu,%llu",
+        a.id, reason, a.snapshots, a.draws, a.sent, a.ready, a.onscreen,
+        a.composite, a.inverted, a.samples[0], a.samples[1], a.samples[2]);
+    a.closed = true;
+    --jcPending;
+    if (a.failed || a.ready != a.sent)
+        for (auto& q : a.query) SafeRelease(q);
+}
+
+void PollJcAudit(const RenderFrameSnapshot& snap) {
+    if (!jcPending && snap.spheres.empty()) return;
+    const auto tick = GetTickCount64();
+    for (const auto& sp : snap.spheres) {
+        if (!sp.auditId) continue;
+        auto& a = jcAudit[sp.auditId % 8];
+        if (a.id != sp.auditId) {
+            EndJcAudit(a, "overflow");
+            JcAudit fresh{};
+            for (int i=0; i<3; ++i) fresh.query[i] = a.query[i];
+            a = fresh;
+            a.id = sp.auditId;
+            a.start = tick;
+            ++jcPending;
+        }
+        if (!a.closed) ++a.snapshots;
+    }
+    for (auto& a : jcAudit) {
+        if (!a.id || a.closed) continue;
+        if (a.ready < a.sent && !a.failed) {
+            const HRESULT hr = g_ctx->GetData(a.query[a.ready], &a.samples[a.ready],
+                sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (hr == S_OK) ++a.ready;
+            else if (FAILED(hr)) a.failed = true;
+        }
+        if (a.failed) EndJcAudit(a, "query_error");
+        else if (a.ready == 3) EndJcAudit(a, "complete");
+        else if (tick - a.start > 2500) EndJcAudit(a, "timeout");
+        else if (a.ready == a.sent) {
+            bool visibleWindow = false;
+            for (const auto& sp : snap.spheres)
+                if (sp.auditId == a.id && sp.ageSec < 0.42f * sp.durationSec) visibleWindow = true;
+            if (!visibleWindow) EndJcAudit(a, a.draws ? "partial" : "no_draw");
+        }
+    }
+}
+
+ID3D11Query* BeginJcSample(const RenderFrameSnapshot& snap, const DimensionalSphereVisual& sp, float u) {
+    auto& a = jcAudit[sp.auditId % 8];
+    if (!sp.auditId || a.id != sp.auditId || a.closed || a.failed) return nullptr;
+    ++a.draws;
+    if (a.sent >= 3 || u < 0.08f + 0.12f * a.sent || u >= 0.42f) return nullptr;
+    auto& q = a.query[a.sent];
+    D3D11_QUERY_DESC desc{D3D11_QUERY_OCCLUSION, 0};
+    if (!q && FAILED(g_dev->CreateQuery(&desc, &q))) {
+        a.failed = true;
+        return nullptr;
+    }
+    float x=0, y=0;
+    if (ProjectWorldToScreen(snap.viewProj, sp.center, x, y) &&
+        x >= 0 && y >= 0 && x < g_screenW && y < g_screenH) ++a.onscreen;
+    if (g_hasCompositedDepth) {
+        ++a.composite;
+        if (g_depthSlotUse[0] && g_depthSlotInvert[0]) ++a.inverted;
+    }
+    ++a.sent;
+    g_ctx->Begin(q);
+    return q;
+}
+
+void ReleaseJcAudit() {
+    for (auto& a : jcAudit) {
+        EndJcAudit(a, "reset");
+        for (auto& q : a.query) SafeRelease(q);
+        a = {};
+    }
+}
+
 void DrawSingleJcRefractSphere(const RenderFrameSnapshot& snap, const Vec3& camR, const Vec3& camU,
                                const DimensionalSphereVisual& sp, float R, float u) {
     if (!g_vfxGpuReady || !g_sceneCopySRV || !g_vsJcSphere || !g_psJcSphere || !g_ilBlade ||
@@ -4143,7 +4241,9 @@ void DrawSingleJcRefractSphere(const RenderFrameSnapshot& snap, const Vec3& camR
     if (SUCCEEDED(g_ctx->Map(g_cbJcSphere, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
         std::memcpy(mp.pData, &cb, sizeof(cb));
         g_ctx->Unmap(g_cbJcSphere, 0);
+        auto* query = BeginJcSample(snap, sp, u);
         g_ctx->DrawIndexed(g_jcSphereIdx, 0, 0);
+        if (query) g_ctx->End(query);
     }
 }
 
@@ -4879,6 +4979,7 @@ void RenderFrame(IDXGISwapChain* sc) {
         ResetFrameDepthTracking();
         return;
     }
+    PollJcAudit(snap);
 
     auto& audit = g_depthAudit;
     ++audit.frames;
