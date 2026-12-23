@@ -2,11 +2,11 @@
 
 [English](README_EN.md) · [下载完整安装包](https://github.com/Soul-Charge/dl1-dmc5-yamato/releases/latest) · [哔哩哔哩发布视频](https://www.bilibili.com/video/BV1hiUCz7EsK/)
 
-为《消逝的光芒 1》(Dying Light 1, Steam 1.55 x64) 打造的《鬼泣 5》(Devil May Cry 5) 维吉尔专属武器与战斗系统模组。与工作区既有 `dl1-mgrr-hf-blades`（`avifil32.dll` 高频刀/村雨）、`dl1-hp-damage-numbers`（`winmm.dll`）、`dl1-safezone-weapons`（`msvfw32.dll`）及全部 DLMM `.pak` 模组实现 **100% 零冲突无损共存**。
+为《消逝的光芒 1》(Dying Light 1, Steam / Epic 1.55 x64) 打造的《鬼泣 5》(Devil May Cry 5) 维吉尔专属武器与战斗系统模组。与工作区既有 `dl1-mgrr-hf-blades`（`avifil32.dll` 高频刀/村雨）、`dl1-hp-damage-numbers`（`winmm.dll`）、`dl1-safezone-weapons`（`msvfw32.dll`）及全部 DLMM `.pak` 模组实现 **100% 零冲突无损共存**。
 
-## v0.9.0 · 界面语言
+## v0.10.0 · Epic 支持与界面语言
 
-默认跟随 Steam 为《消逝的光芒》设置的游戏语言。简体中文和繁体中文均显示简体中文，其他语言或暂时无法识别时显示英文。强化菜单、拾取和战斗提示、传送门、存档警告与 F9 设置共用此选项。
+插件自动识别已适配的 Steam 和 Epic 1.55 文件组合。遇到未知或混装版本时会停止加载模组功能。Steam 沿用平台游戏语言，Epic 优先读取游戏文本语言，暂时读不到时参考 Windows 显示语言。简繁中文均显示简体中文，其余语言显示英文。强化菜单、拾取和战斗提示、传送门、存档警告与 F9 设置共用此选项。
 
 如需单独指定模组语言，退出游戏后打开游戏根目录的 `dmc5_yamato.ini`，在已有的 `[UI]` 节修改 `Language`。保存并重启游戏即可，无需重装。
 
@@ -19,7 +19,7 @@ Language=Auto
 
 ## 安装与获取
 
-解压完整包，关闭游戏，运行 `Backup_Saves.bat` 备份存档，再运行 `Install_Mod.bat`。仅在关闭 VAC 和入侵的单人离线模式使用。在贫民窟塔楼屋顶找到白色塑料椅，靠近左侧的阎魔刀按 **F** 拾取，再按 **Esc** 选择「阎魔刀强化」。
+解压完整包，关闭游戏，Steam 玩家可运行 `Backup_Saves.bat`，Epic 玩家请自行备份存档。运行 `Install_Mod.bat`，确认目标是对应平台下含 `DyingLightGame.exe` 的目录。仅在关闭 VAC 和入侵的单人离线模式使用。在贫民窟塔楼屋顶找到白色塑料椅，靠近左侧的阎魔刀按 **F** 拾取，再按 **Esc** 选择「阎魔刀强化」。
 
 本版整合了次元斩·绝的场景切割与阎魔刀、高频刀的共存修复。启动时，插件通过 `runtime_coexist.mpak` 加载共存脚本，并在日志中分别报告两把武器的校验结果。天台神龛会校验拾取结果，取物失败时给出提示。
 
@@ -76,8 +76,8 @@ python tools/scripts/build_coexist_pak.py --game-root "<SteamLibrary>\steamapps\
 # 3. 打包 8 容器动态补丁总包 dist/dmc5_yamato_assets.ymtp 并跑共存沙盒自检（含 160B 顶点段对齐断言）
 python tools/patcher/build_ymtp_bundle.py --run-sandbox-test
 
-# 4. 组装免环境依赖一键安装发布包 release/DL1-DMC5-Yamato-v0.9.0.zip
-python tools/patcher/make_release_bundle.py --version 0.9.0
+# 4. 组装免环境依赖一键安装发布包 release/DL1-DMC5-Yamato-v0.10.0.zip
+python tools/patcher/make_release_bundle.py --version 0.10.0
 ```
 
 安装、卸载与参数说明见 [docs/INSTALL.md](docs/INSTALL.md)。早期设计和历史构建记录见 [v0.4.2 交接档案](docs/HANDOFF_AND_PLAN.md)。

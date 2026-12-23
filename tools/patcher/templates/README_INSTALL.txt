@@ -1,13 +1,13 @@
 ========================================================================
-  《消逝的光芒 1》×《鬼泣 5》维吉尔【阎魔刀 & 幻影剑】模组 (v0.9.0)
-  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Mod (v0.9.0)
+  《消逝的光芒 1》×《鬼泣 5》维吉尔【阎魔刀 & 幻影剑】模组 (v0.10.0)
+  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Mod (v0.10.0)
 ========================================================================
 
 【一、一键安装与无损卸载】
 1. 请先将压缩包完整解压到任意文件夹（不要直接在压缩包内双击）。
-2. 建议先双击 Backup_Saves.bat 一键备份 Steam 239140 存档。
+2. Steam 玩家可用 Backup_Saves.bat 备份存档。Epic 玩家请手动备份存档。
 3. 关闭游戏，双击 Install_Mod.bat，按提示选择红、紫、蓝魔魂石档位。
-   - 界面默认跟随 Steam 游戏语言。可修改 dmc5_yamato.ini 中 [UI] 下的 Language，
+   - 请确认安装目录包含对应平台的 DyingLightGame.exe。界面跟随 Steam 或 Epic 游戏语言。可修改 dmc5_yamato.ini 中 [UI] 下的 Language，
      选择 Auto、Chinese 或 English，保存后重启游戏。
    - 发布视频 https://www.bilibili.com/video/BV1hiUCz7EsK/
    - 多模组 100% 零冲突共存：内置 yamato_patcher.exe 采用 .backup-pre-yamato 增量快照，
