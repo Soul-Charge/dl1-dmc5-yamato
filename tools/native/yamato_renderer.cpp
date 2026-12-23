@@ -1266,6 +1266,7 @@ void ResetFrameDepthTracking() {
 void ReleaseRenderTargets() {
     ResetFrameDepthTracking();
     g_depthProfileValid   = false;
+    g_loggedSphereDiag    = false;
     g_lastDepthSig        = 0;
     g_probeCooldownFrames = 0;
     SafeRelease(g_rtv);
@@ -1946,9 +1947,11 @@ struct DepthGridStats {
 DepthGridStats AnalyzeDepthGrid(const float vals[144], const DepthSnapMeta& meta) {
     DepthGridStats st{};
     double topSum = 0.0;
+    int lowDepth = 0;
     for (int y = 0; y < 9; ++y) {
         for (int x = 0; x < 16; ++x) {
             float v = vals[y * 16 + x];
+            if (v < 0.5f) ++lowDepth;
             if (v < st.minV) st.minV = v;
             if (v > st.maxV) st.maxV = v;
             if (v <= 0.0001f) ++st.zeroCnt;
@@ -1971,6 +1974,12 @@ DepthGridStats AnalyzeDepthGrid(const float vals[144], const DepthSnapMeta& meta
         st.cls = DEPTH_CLS_EMPTY_ONE;
     } else if (st.midCnt < 2 && (st.zeroCnt + st.oneCnt >= 142)) {
         st.cls = DEPTH_CLS_UI_FLAT;
+    } else if (meta.numViews >= 2 && meta.clearDepth < 0.0f &&
+               st.midCnt >= 2 && lowDepth >= 108 && st.maxV - st.minV > 0.001f) {
+        // DL1's submitted G-buffer often has no clear event. Looking down removes
+        // the sky gradient and a few weapon pixels can exceed 0.45. Use the
+        // distribution of the scene instead of either extreme for this MRT.
+        st.cls = DEPTH_CLS_REV_Z;
     } else if ((meta.clearDepth >= 0.0f && meta.clearDepth <= 0.02f && st.midCnt >= 2 && st.maxV > 0.003f) ||
                (st.topMax <= 0.02f && st.maxV > 0.12f && st.zeroCnt >= 8 && st.midCnt >= 2)) {
         st.cls = DEPTH_CLS_REV_Z;
@@ -2027,7 +2036,16 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
 
     if (g_probeCooldownFrames > 0) --g_probeCooldownFrames;
     bool wantGameplayDiag = (!gameMenuOpen && !g_loggedGameplayDiag);
-    bool wantSphereDiag   = (!gameMenuOpen && firstSphereCenter && !g_loggedSphereDiag);
+    // A cached non-inverted MRT can occlude every JC until JCE forces a probe.
+    // Retry once per new cast in that case, never per frame on the normal path.
+    static uint32_t lastSphereSeed = 0;
+    const uint32_t sphereSeed = firstSphereCenter && !snap.spheres.empty() ? snap.spheres.back().seed : 0;
+    const bool suspectMrt = g_hasDepthSnap[0] && g_depthSnapMeta[0].numViews >= 2 &&
+        g_depthSnapMeta[0].clearDepth < 0.0f && !g_depthSlotInvert[0];
+    const bool retrySphere = sphereSeed && sphereSeed != lastSphereSeed &&
+        (suspectMrt || sig != g_lastDepthSig);
+    if (sphereSeed) lastSphereSeed = sphereSeed;
+    bool wantSphereDiag   = !gameMenuOpen && firstSphereCenter && (!g_loggedSphereDiag || retrySphere);
     static uint32_t lastProbeCast = 0;
     const bool probeCast = !gameMenuOpen && snap.jce.phase == JcePhase::ChargeDomain &&
                            lastProbeCast != snap.jce.seed;
