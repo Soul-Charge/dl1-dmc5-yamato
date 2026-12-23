@@ -1,4 +1,6 @@
 #include "config.h"
+#include "yamato_addresses.h"
+#include "epic_locale.h"
 #include "yamato_progression.h"
 #include <algorithm>
 #include <cmath>
@@ -532,13 +534,30 @@ bool ShouldUseChineseUi() {
     return g_chineseUi.load(std::memory_order_relaxed);
 }
 
-// Called on the render thread. Wait for Steam to be ready before caching.
+// Called on the render thread. Epic can populate its locale after the first frame.
 void RefreshUiLanguage() {
     static bool resolved = false;
     static ULONGLONG retryAt = 0;
     if (resolved || GetTickCount64() < retryAt) return;
     retryAt = GetTickCount64() + 1500;
     bool manual = !_stricmp(g_uiLanguage, "Chinese") || !_stricmp(g_uiLanguage, "English");
+    if (!manual && YamatoProfile::active == YamatoProfile::Build::Epic155) {
+        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"gamedll_x64_rwdi.dll"));
+        char locale[3] = {};
+        const auto source = EpicLocale::Read(base ? base + EpicLocale::GameSlot : 0, locale);
+        const bool chinese = EpicLocale::Chinese(locale, PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE);
+        g_chineseUi.store(chinese, std::memory_order_relaxed);
+        static auto previous = EpicLocale::Source::Windows;
+        static bool logged = false;
+        if (!logged || source != previous || source == EpicLocale::Source::Game) {
+            LogMsg("[UI] Language=%s game=%s source=%s", chinese ? "Chinese" : "English",
+                   *locale ? locale : "pending", EpicLocale::Name(source));
+            previous = source;
+            logged = true;
+        }
+        resolved = source == EpicLocale::Source::Game;
+        return;
+    }
     const char* game = manual ? nullptr : SteamGameLanguage();
     if (!manual && (!game || !*game)) return;
     g_chineseUi.store(UseChineseFor(g_uiLanguage, game), std::memory_order_relaxed);
