@@ -1,5 +1,5 @@
 ========================================================================
-  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.10.0)
+  Dying Light 1 x Devil May Cry 5: Vergil [Yamato & Mirage Blades] (v0.10.1)
 ========================================================================
 
 [1. One-Click Installation & Lossless Coexistence]
@@ -10,10 +10,10 @@
    - Check the folder containing DyingLightGame.exe. The UI follows the Steam or Epic game language. To override it, edit Language under [UI]
      in dmc5_yamato.ini (Auto, English or Chinese), then restart the game.
    - Video: https://youtu.be/Q4R2bqV3jTg
-   - 100% Coexistence-Safe: yamato_patcher.exe creates *.backup-pre-yamato snapshots
-     and dynamically merges prior DLMM paks in mods\mods.ini (including MGRR HF Blades,
-     HP Damage Numbers, Safezone Weapons, etc.). Running Uninstall_Mod.bat removes ONLY
-     Yamato while leaving all your other mods untouched!
+   - Install HF Blades first, then Yamato. This order works with or without DLMM.
+   - If an earlier installer overwrote HF Blades, keep DW\Data3.pak.backup-pre-yamato
+     and rerun this installer. If no usable HF scripts or backup remain, restore HF Blades
+     first and reinstall Yamato. If the warning persists, exit without loading or saving.
 4. Play in Single-Player / Offline mode with VAC Secure Game & Be the Zombie disabled.
 
 [2. How to Obtain & Save Compatibility]

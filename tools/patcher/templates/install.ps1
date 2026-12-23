@@ -96,7 +96,7 @@ function Set-IniVal([string]$Path, [string]$Section, [string]$Key, [string]$Valu
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host (Msg "  DL1 x DMC5 维吉尔【阎魔刀 & 幻影剑】一键安装程序 (v$ModVersion)" "  DL1 x DMC5 Vergil [Yamato & Mirage Blades] Installer (v$ModVersion)") -ForegroundColor Cyan
-Write-Host (Msg "  特性: 无损多模组叠注 (.backup-pre-yamato) + DLMM 动态合并共存" "  Features: Lossless Multi-Mod Stacking + Dynamic DLMM VFS Merge") -ForegroundColor Yellow
+Write-Host (Msg "  特性: 高频刀脚本合并（直装与 DLMM）" "  Features: HF Blades script merge (standalone and DLMM)") -ForegroundColor Yellow
 Write-Host (Msg "  本地化: 方案 A+ 语言包原地增量注入（纯脚本包不含任何文本表）" "  Localization: Plan A+ in-place language-pak injection (the script pak carries no text table)") -ForegroundColor Yellow
 Write-Host (Msg "  提示: 安装前建议先双击 Backup_Saves.bat 备份游戏存档" "  Tip: Run Backup_Saves.bat first to back up your saves!") -ForegroundColor Yellow
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -331,9 +331,315 @@ if ($BlueOrbPreset -lt 0) {
     }
 }
 
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Read-VfsEntryBytes([string[]]$pakPaths, [string]$targetRel) {
+    $normTarget = $targetRel.Replace('\', '/').TrimStart('/').ToLowerInvariant()
+    [byte[]]$result = $null
+    foreach ($pak in $pakPaths) {
+        if (-not (Test-Path -LiteralPath $pak)) { continue }
+        $za = [System.IO.Compression.ZipFile]::OpenRead($pak)
+        try {
+            foreach ($e in $za.Entries) {
+                if ($e.FullName.Replace('\', '/').TrimStart('/').ToLowerInvariant() -eq $normTarget) {
+                    $ms = New-Object System.IO.MemoryStream
+                    $s = $e.Open()
+                    try { $s.CopyTo($ms) } finally { $s.Dispose() }
+                    $result = $ms.ToArray()
+                    $ms.Dispose()
+                    break
+                }
+            }
+        } finally {
+            $za.Dispose()
+        }
+    }
+    return ,$result
+}
+
+function Test-YamatoOwnedPak([string]$pakPath) {
+    # 判断某个 pak 是否为“本模组自有包”（含阎魔刀脚本标记）：
+    # 只有自有包才允许剥离其中的文本表，避免误伤原版 DW\Data3.pak。
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($pakPath)
+        try {
+            $entry = $null
+            foreach ($e in $zip.Entries) {
+                $n = ($e.FullName -replace '\\', '/').ToLowerInvariant()
+                if ($n -eq "data/scripts/inventory/inventory_special.scr") { $entry = $e; break }
+            }
+            if ($null -eq $entry) { return $false }
+            $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+            try { $txt = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            return ($txt.IndexOf("DMC5_Yamato", [System.StringComparison]::Ordinal) -ge 0)
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Test-PakHasTextTable([string]$pakPath) {
+    # 该 pak 是否含 data/maps/common_texts_all.bin
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($pakPath)
+        try {
+            foreach ($e in $zip.Entries) {
+                $n = ($e.FullName -replace '\\', '/').ToLowerInvariant()
+                if ($n -eq "data/maps/common_texts_all.bin") { return $true }
+            }
+            return $false
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Write-DeterministicPak([string]$outPakPath, [hashtable]$entryMap, [string]$basePak) {
+    if (Test-Path -LiteralPath $outPakPath) {
+        [System.IO.File]::WriteAllBytes($outPakPath, @())
+    }
+    $fs = New-Object System.IO.FileStream($outPakPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+    try {
+        $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            # Direct installs replace Data3 itself. Stream through all untouched entries.
+            if ($basePak) {
+                $source = [IO.Compression.ZipFile]::OpenRead($basePak)
+                try {
+                    foreach ($entry in $source.Entries) {
+                        $path = $entry.FullName.Replace('\','/').TrimStart('/')
+                        if ($entryMap.ContainsKey($path) -or $path -eq 'data/maps/common_texts_all.bin') { continue }
+                        $inputStream = $entry.Open()
+                        try {
+                            $outputStream = $za.CreateEntry($path).Open()
+                            try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+                        } finally { $inputStream.Dispose() }
+                    }
+                } finally { $source.Dispose() }
+            }
+            foreach ($rel in ($entryMap.Keys | Sort-Object)) {
+                $ze = $za.CreateEntry($rel.Replace('\', '/'), [System.IO.Compression.CompressionLevel]::Optimal)
+                $es = $ze.Open()
+                try {
+                    [byte[]]$buf = $entryMap[$rel]
+                    $es.Write($buf, 0, $buf.Length)
+                } finally {
+                    $es.Dispose()
+                }
+            }
+        } finally {
+            $za.Dispose()
+        }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+$modsDir    = Join-Path $GameRoot "mods"
+$modSubDir  = Join-Path $modsDir "DMC5_Yamato"
+New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+# 纯脚本包（绝不含 common_texts_all.bin）：方案 A+ 的唯一挂载物
+$pureScriptPakSrc = Join-Path $filesDir "DMC5_Yamato.pak"
+if (-not (Test-Path -LiteralPath $pureScriptPakSrc)) {
+    Write-Host (Msg "[错误] 缺少纯脚本包: $pureScriptPakSrc" "[ERROR] Missing pure script pak: $pureScriptPakSrc") -ForegroundColor Red
+    exit 3
+}
+
+$dlmmIni = Join-Path $modsDir "mods.ini"
+$dlmmEnabled = Test-DlmmEnabled -GameRoot $GameRoot
+$mountMode = "Data3"
+
+$data3Dst = Join-Path $GameRoot "DW\Data3.pak"
+$data3Bk  = Join-Path $GameRoot "DW\Data3.pak.backup-pre-yamato"
+$hfAudio = 'data/scripts/audio/mgrr_snd_groups.scr'
+$hfInstalled = (Test-Path -LiteralPath (Join-Path $GameRoot 'avifil32.dll')) -and
+               (Test-Path -LiteralPath (Join-Path $modsDir 'MGRR_HF_Blades\hf_blades_manifest.json'))
+$hfEnabled = $false
+$priorPaks = New-Object System.Collections.Generic.List[string]
+$basePak = $null
+$dstMainPak = $data3Dst
+$iniLines = @()
+if ($dlmmEnabled) {
+    $mountMode = "DLMM"
+    $dstMainPak = Join-Path $modSubDir "DMC5_Yamato.pak"
+
+    $iniSnapshot = [IO.File]::ReadAllText($dlmmIni)
+    $iniLines = $iniSnapshot.TrimEnd([char[]]"`r`n") -split '\r?\n'
+    # HF 0.2.2 appended its mount at EOF, sometimes below a different section.
+    $hfMountPattern = '^\s*Data3\.pak\s*=\s*mods[\\/]MGRR_HF_Blades[\\/]MGRR_HF_Blades\.pak\s*$'
+    $misplacedHF = $null
+    $inMounts = $false
+    foreach ($rawLn in $iniLines) {
+        $ln = $rawLn.Trim()
+        if ($ln.StartsWith('[')) { $inMounts = $ln -eq '[PakMounts]' }
+        if (-not $inMounts) {
+            if ($hfInstalled -and $ln -match $hfMountPattern) { $misplacedHF = $rawLn }
+            continue
+        }
+        if ($ln -eq "" -or $ln.StartsWith("#") -or $ln.StartsWith(";")) { continue }
+        if ($ln -match '^Data3\.pak\s*=' -and $ln -notmatch 'DMC5_Yamato' -and $ln -notmatch '_text_') {
+            $rhs = ($ln -split '=', 2)[1].Trim().Trim('"').Replace('/', '\')
+            $cand = Join-Path $GameRoot $rhs
+            if ((Split-Path -Leaf $cand) -eq 'MGRR_HF_Blades.pak') {
+                if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { throw "Missing active HF pak: $cand" }
+                $hfEnabled = $true
+            }
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $priorPaks.Add($cand) }
+        }
+    }
+    if ($misplacedHF -and -not $hfEnabled) {
+        $cand = Join-Path $modsDir 'MGRR_HF_Blades\MGRR_HF_Blades.pak'
+        if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { throw "Missing active HF pak: $cand" }
+        $priorPaks.Add($cand)
+        $hfEnabled = $true
+    } else {
+        $misplacedHF = $null
+    }
+}
+
+# An earlier standalone installer could have replaced HF with the Yamato-only pak.
+# Recover only from its own pre-install snapshot, never from a disabled DLMM pack.
+$data3Hash = $null
+$isPureYamato = $false
+if (Test-Path -LiteralPath $data3Dst -PathType Leaf) {
+    $data3Hash = (Get-FileHash -LiteralPath $data3Dst -Algorithm SHA256).Hash
+    $isPureYamato = $data3Hash -eq (Get-FileHash -LiteralPath $pureScriptPakSrc -Algorithm SHA256).Hash
+    $basePak = $data3Dst
+    $directHF = (Read-VfsEntryBytes @($basePak) $hfAudio).Length -gt 0
+    if (-not $directHF -and -not $hfEnabled -and $hfInstalled -and
+        $isPureYamato -and (Test-Path -LiteralPath $data3Bk) -and
+        (Read-VfsEntryBytes @($data3Bk) $hfAudio).Length -gt 0) {
+        $basePak = $data3Bk
+        $directHF = $true
+    }
+    if ($directHF -or (-not $dlmmEnabled -and -not $isPureYamato)) {
+        $priorPaks.Insert(0, $basePak)
+        $hfEnabled = $hfEnabled -or $directHF
+    }
+    if ($dlmmEnabled) { $basePak = $null }
+}
+if ($hfInstalled -and -not $hfEnabled) {
+    throw (Msg "未找到已安装的高频刀脚本。请先恢复高频刀挂载，再运行阎魔刀安装器。" "HF Blades scripts missing. Restore HF Blades before installing Yamato.")
+}
+
+$stageMainPak = $pureScriptPakSrc
+if ($priorPaks.Count -gt 0) {
+    $data0Pak = Join-Path $GameRoot "DW\Data0.pak"
+    $snippetPath = Join-Path $filesDir "yamato_items_snippet.scr"
+    $sndGrpPath  = Join-Path $filesDir "dmc5_snd_groups.scr"
+
+    $latin1 = [System.Text.Encoding]::GetEncoding("ISO-8859-1")
+    $vfsChain = @($data0Pak) + $priorPaks.ToArray()
+    $snippetTxt = [System.IO.File]::ReadAllText($snippetPath, [System.Text.Encoding]::UTF8)
+
+    $pakEntries = @{}
+    $pakEntries["data/scripts/audio/dmc5_snd_groups.scr"] = [System.IO.File]::ReadAllBytes($sndGrpPath)
+
+    # 1) default_player_setup.scr (blueprints retired: strip any legacy Yamato craftplan grants)
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/default_player_setup.scr"))
+    $t = [regex]::Replace($t, '(?m)^[ \t]*Item\("Craftplan_DMC5_Yamato(?:_Resonance)?",\s*\d+\);\r?\n?', '')
+    $pakEntries["data/default_player_setup.scr"] = $latin1.GetBytes($t)
+
+    # 2) restclient.scr
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/restclient.scr"))
+    $t = [regex]::Replace($t, '\bEnablePLS\s*\(\s*1\s*\)', 'EnablePLS(0)')
+    $pakEntries["data/restclient.scr"] = $latin1.GetBytes($t)
+
+    # 3) playerblendparams.scr
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/characters/animations/animscripts/playerblendparams.scr"))
+    if ($t -notmatch '"DMCYamato"') {
+        $t = $t.Replace('"Stick2Close"', '"Stick2Close", "DMCYamato"')
+    }
+    $pakEntries["data/characters/animations/animscripts/playerblendparams.scr"] = $latin1.GetBytes($t)
+
+    # 4) audiodata.scr
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/audio/audiodata.scr"))
+    if ($t -notmatch 'LoadAudioBanks\("dmc5_yamato"\)') {
+        $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $t = $t.Replace('LoadAudioBanks("all_in_maps_persistant")', 'LoadAudioBanks("all_in_maps_persistant")' + $eol + '    LoadAudioBanks("dmc5_yamato")')
+    }
+    $pakEntries["data/scripts/audio/audiodata.scr"] = $latin1.GetBytes($t)
+
+    # 5) snd_groups.scr
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/audio/snd_groups.scr"))
+    if ($t -notmatch 'dmc5_snd_groups\.scr') {
+        $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $t = $t.TrimEnd("`r", "`n") + $eol + '!include("dmc5_snd_groups.scr")' + $eol
+    }
+    $pakEntries["data/scripts/audio/snd_groups.scr"] = $latin1.GetBytes($t)
+
+    # 6) inventory_special.scr
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/inventory/inventory_special.scr"))
+    if ($t -notmatch 'Item\("DMC5_Yamato"') {
+        $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $normSnip = $snippetTxt.Replace("`r`n", "`n").Replace("`n", $eol).Trim("`r", "`n")
+        $anchor = 'DamageAndForceSpreadCurve(Color_White, "wpn_melee_damage_spread_white");'
+        $aIdx = $t.IndexOf($anchor)
+        if ($aIdx -lt 0) { throw "Missing anchor in inventory_special.scr" }
+        $lnStart = $t.LastIndexOf("`n", $aIdx)
+        $insPos = if ($lnStart -lt 0) { 0 } else { $lnStart + 1 }
+        $t = $t.Substring(0, $insPos) + $normSnip + $eol + $eol + $t.Substring($insPos)
+    }
+    $pakEntries["data/scripts/inventory/inventory_special.scr"] = $latin1.GetBytes($t)
+
+    # 7) validitemids.scr
+    $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/inventory/validitemids.scr"))
+    if ($t -notmatch '"DMC5_Yamato"') {
+        $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $lb = $t.LastIndexOf("}")
+        $ins = "`tItem(3210, `"DMC5_Yamato`");$eol`tItem(3215, `"Craftplan_DMC5_Yamato`");$eol`tItem(3216, `"Craftplan_DMC5_Yamato_Resonance`");$eol"
+        $t = $t.Substring(0, $lb) + $ins + $t.Substring($lb)
+    }
+    $pakEntries["data/scripts/inventory/validitemids.scr"] = $latin1.GetBytes($t)
+
+    # A later full inventory replacement can drop HF even when the merge succeeds.
+    $expected = @{ DMC5_Yamato = 3210 }
+    if ($hfEnabled) {
+        $expected.MGR_HF_Blade = 3180
+        $expected.MGR_HF_Murasama = 3190
+    }
+    $defs = $latin1.GetString($pakEntries["data/scripts/inventory/inventory_special.scr"])
+    foreach ($name in $expected.Keys) {
+        $id = $expected[$name]
+        $definition = '(?m)^\s*Item\s*\(\s*"' + $name + '"\s*,'
+        $mapping = '(?m)^\s*Item\s*\(\s*' + $id + '\s*,\s*"' + $name + '"\s*\)'
+        $slot = '(?m)^\s*Item\s*\(\s*' + $id + '\s*,'
+        if ([regex]::Matches($defs, $definition).Count -ne 1 -or
+            [regex]::Matches($t, $mapping).Count -ne 1 -or
+            [regex]::Matches($t, $slot).Count -ne 1) {
+            throw "Missing or conflicting weapon definition: $name ($id)"
+        }
+    }
+
+    if ($hfEnabled) {
+        $hfBytes = Read-VfsEntryBytes $vfsChain $hfAudio
+        if (-not $hfBytes.Length -or
+            $latin1.GetString($pakEntries['data/scripts/audio/snd_groups.scr']) -notmatch '(?m)^\s*!include\("mgrr_snd_groups\.scr"\)' -or
+            $latin1.GetString($pakEntries['data/scripts/audio/audiodata.scr']) -notmatch '(?m)^\s*LoadAudioBanks\("mgrr_hf_blades"\)') {
+            throw "Missing HF Blades audio scripts. Restore HF Blades before installing Yamato."
+        }
+        $pakEntries[$hfAudio] = $hfBytes
+        # A recovered backup is not mounted by DLMM. Include its weapon behaviour too.
+        if ($dlmmEnabled -and $priorPaks.Contains($data3Bk)) {
+            $tricky = 'data/scripts/inventory/tricky_weapons.scr'
+            $pakEntries[$tricky] = Read-VfsEntryBytes $vfsChain $tricky
+            if (-not $pakEntries[$tricky].Length) { throw "Missing HF Blades tricky_weapons.scr" }
+        }
+    }
+    $stageMainPak = Join-Path $workDir "DMC5_Yamato.pak"
+    Write-DeterministicPak $stageMainPak $pakEntries $basePak
+}
+$stageHash = (Get-FileHash -LiteralPath $stageMainPak -Algorithm SHA256).Hash
+if (Test-PakHasTextTable $stageMainPak) { throw "Unexpected text table in script pak." }
+
 # 3. Incremental container injection (with local workDir staging so HIPS/Antivirus never blocks unsigned .exe writes to SteamLibrary!)
 Write-Host (Msg "[2/4] 正在增量注入阎魔刀高模、金丝柄材质、居合动画与空间裂隙特效..." "[2/4] Incrementally injecting Yamato meshes, materials, Iai anims & spatial FX...") -ForegroundColor Cyan
-Write-Host (Msg "      (自动建立 *.backup-pre-yamato 增量快照，100% 保留高频刀等已装模组！weapons_PC 约 3.2GB 需十余秒)" "      (Creates *.backup-pre-yamato snapshots so HF Blades & other mods stay 100% intact!)") -ForegroundColor Gray
+Write-Host (Msg "      (自动建立 *.backup-pre-yamato 增量快照，weapons_PC 约 3.2GB 需十余秒)" "      (Creates *.backup-pre-yamato snapshots before patching.)") -ForegroundColor Gray
 
 function Invoke-PatcherSafe([string[]]$argList) {
     $prev = $ErrorActionPreference
@@ -358,7 +664,6 @@ $patchItems = @(
     @{ Patch="wasteland_PC.rpack.ymtp";       Rel="DW_DLC17\Data\wasteland_PC.rpack";  Optional=$true;  DescCn="信徒乡村次元斩球特效";     DescEn="The Following Countryside FX" }
 )
 
-New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 $idx = 0
 $total = $patchItems.Count
 
@@ -448,8 +753,6 @@ foreach ($item in $patchItems) {
 Write-Host ""
 Write-Host (Msg "[3/4] 正在部署 msacm32.dll 链式插件、幻影剑 3D 网格与维吉尔多声道音效库..." "[3/4] Deploying msacm32.dll chained plugin, Mirage Blade 3D mesh & Vergil SFX...") -ForegroundColor Cyan
 
-$modsDir    = Join-Path $GameRoot "mods"
-$modSubDir  = Join-Path $modsDir "DMC5_Yamato"
 $modSfxDir  = Join-Path $modSubDir "sfx"
 New-Item -ItemType Directory -Force -Path $modSfxDir | Out-Null
 
@@ -502,97 +805,17 @@ Write-Host (Msg "  [OK] 已写入蓝魔魂石扩容档位 -> dmc5_yamato.ini [Pr
 Write-Host ""
 Write-Host (Msg "[4/4] 正在配置纯脚本包挂载与全语言包原地文本注入 (自动检测并融合已有模组)..." "[4/4] Configuring the pure script pak mount & in-place text injection for every language pack (with live multi-mod VFS merge)...") -ForegroundColor Cyan
 
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-function Read-VfsEntryBytes([string[]]$pakPaths, [string]$targetRel) {
-    $normTarget = $targetRel.Replace('\', '/').TrimStart('/').ToLowerInvariant()
-    [byte[]]$result = $null
-    foreach ($pak in $pakPaths) {
-        if (-not (Test-Path -LiteralPath $pak)) { continue }
-        $za = [System.IO.Compression.ZipFile]::OpenRead($pak)
-        try {
-            foreach ($e in $za.Entries) {
-                if ($e.FullName.Replace('\', '/').TrimStart('/').ToLowerInvariant() -eq $normTarget) {
-                    $ms = New-Object System.IO.MemoryStream
-                    $s = $e.Open()
-                    try { $s.CopyTo($ms) } finally { $s.Dispose() }
-                    $result = $ms.ToArray()
-                    $ms.Dispose()
-                    break
-                }
-            }
-        } finally {
-            $za.Dispose()
-        }
+# Commit only a verified, complete sibling file. A failed replace leaves the original intact.
+function Publish-ScriptPak {
+    $next = $dstMainPak + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    [IO.File]::Copy($stageMainPak, $next)
+    if ((Get-FileHash -LiteralPath $next -Algorithm SHA256).Hash -ne $stageHash) {
+        throw "Staged script pak changed. Retry installation."
     }
-    return ,$result
-}
-
-function Test-YamatoOwnedPak([string]$pakPath) {
-    # 判断某个 pak 是否为“本模组自有包”（含阎魔刀脚本标记）：
-    # 只有自有包才允许剥离其中的文本表，避免误伤原版 DW\Data3.pak。
-    try {
-        $zip = [System.IO.Compression.ZipFile]::OpenRead($pakPath)
-        try {
-            $entry = $null
-            foreach ($e in $zip.Entries) {
-                $n = ($e.FullName -replace '\\', '/').ToLowerInvariant()
-                if ($n -eq "data/scripts/inventory/inventory_special.scr") { $entry = $e; break }
-            }
-            if ($null -eq $entry) { return $false }
-            $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
-            try { $txt = $sr.ReadToEnd() } finally { $sr.Dispose() }
-            return ($txt.IndexOf("DMC5_Yamato", [System.StringComparison]::Ordinal) -ge 0)
-        } finally {
-            $zip.Dispose()
-        }
-    } catch {
-        return $false
-    }
-}
-
-function Test-PakHasTextTable([string]$pakPath) {
-    # 该 pak 是否含 data/maps/common_texts_all.bin
-    try {
-        $zip = [System.IO.Compression.ZipFile]::OpenRead($pakPath)
-        try {
-            foreach ($e in $zip.Entries) {
-                $n = ($e.FullName -replace '\\', '/').ToLowerInvariant()
-                if ($n -eq "data/maps/common_texts_all.bin") { return $true }
-            }
-            return $false
-        } finally {
-            $zip.Dispose()
-        }
-    } catch {
-        return $false
-    }
-}
-
-function Write-DeterministicPak([string]$outPakPath, [hashtable]$entryMap) {
-    if (Test-Path -LiteralPath $outPakPath) {
-        [System.IO.File]::WriteAllBytes($outPakPath, @())
-    }
-    $fs = New-Object System.IO.FileStream($outPakPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
-    try {
-        $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
-        try {
-            foreach ($rel in ($entryMap.Keys | Sort-Object)) {
-                $ze = $za.CreateEntry($rel.Replace('\', '/'), [System.IO.Compression.CompressionLevel]::Optimal)
-                $es = $ze.Open()
-                try {
-                    [byte[]]$buf = $entryMap[$rel]
-                    $es.Write($buf, 0, $buf.Length)
-                } finally {
-                    $es.Dispose()
-                }
-            }
-        } finally {
-            $za.Dispose()
-        }
-    } finally {
-        $fs.Dispose()
+    if (Test-Path -LiteralPath $dstMainPak) {
+        [IO.File]::Replace($next, $dstMainPak, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [IO.File]::Move($next, $dstMainPak)
     }
 }
 
@@ -611,179 +834,45 @@ foreach ($rp in @($retiredList)) {
     Write-Host (Msg "  [OK] 旧版独立语言包已退役（改名保留）: $rp" "  [OK] Legacy standalone text pak retired (renamed, kept): $rp") -ForegroundColor Gray
 }
 
-# 纯脚本包（绝不含 common_texts_all.bin）：方案 A+ 的唯一挂载物
-$pureScriptPakSrc = Join-Path $filesDir "DMC5_Yamato.pak"
-if (-not (Test-Path -LiteralPath $pureScriptPakSrc)) {
-    Write-Host (Msg "[错误] 缺少纯脚本包: $pureScriptPakSrc" "[ERROR] Missing pure script pak: $pureScriptPakSrc") -ForegroundColor Red
-    exit 3
+# Disabled DLMM can still retain old text mounts. Remove only those lines.
+if (-not $dlmmEnabled -and (Test-Path -LiteralPath $dlmmIni -PathType Leaf)) {
+    $disabledLines = [IO.File]::ReadAllLines($dlmmIni)
+    $cleanLines = @($disabledLines | Where-Object { $_ -notmatch '_text_[^\\/]*\.pak' })
+    if ($cleanLines.Count -ne $disabledLines.Count) {
+        $iniBk = Join-Path $modSubDir "mods.ini.backup-pre-yamato"
+        if (-not (Test-Path -LiteralPath $iniBk)) { [IO.File]::Copy($dlmmIni, $iniBk) }
+        [IO.File]::WriteAllLines($dlmmIni, [string[]]$cleanLines, [Text.UTF8Encoding]::new($false))
+    }
 }
-
-$dlmmIni = Join-Path $modsDir "mods.ini"
-$dlmmEnabled = Test-DlmmEnabled -GameRoot $GameRoot
-$mountMode = "Data3"
-
 if ($dlmmEnabled) {
-    $mountMode = "DLMM"
-    $dstMainPak = Join-Path $modSubDir "DMC5_Yamato.pak"
-
+    if ([IO.File]::ReadAllText($dlmmIni) -cne $iniSnapshot) { throw "mods.ini changed. Retry installation." }
     $iniBk = Join-Path $modSubDir "mods.ini.backup-pre-yamato"
     if (-not (Test-Path -LiteralPath $iniBk)) {
         Copy-Item -LiteralPath $dlmmIni -Destination $iniBk -Force
     }
-
-    $hfEnabled = $false
-    $priorPaks = New-Object System.Collections.Generic.List[string]
-    foreach ($rawLn in [System.IO.File]::ReadAllLines($dlmmIni, [System.Text.Encoding]::UTF8)) {
-        $ln = $rawLn.Trim()
-        if ($ln -eq "" -or $ln.StartsWith("#") -or $ln.StartsWith(";")) { continue }
-        if ($ln -match '^Data3\.pak\s*=' -and $ln -notmatch 'DMC5_Yamato' -and $ln -notmatch '_text_') {
-            $rhs = ($ln -split '=', 2)[1].Trim().Trim('"').Replace('/', '\')
-            $cand = Join-Path $GameRoot $rhs
-            if ((Split-Path -Leaf $cand) -eq 'MGRR_HF_Blades.pak') {
-                if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) { throw "Missing active HF pak: $cand" }
-                $hfEnabled = $true
-            }
-            if (Test-Path -LiteralPath $cand -PathType Leaf) { $priorPaks.Add($cand) }
-        }
-    }
-
-    $data0Pak = Join-Path $GameRoot "DW\Data0.pak"
-    $snippetPath = Join-Path $filesDir "yamato_items_snippet.scr"
-    $sndGrpPath  = Join-Path $filesDir "dmc5_snd_groups.scr"
-
-    $mergedDynamically = $false
-    if ((Test-Path -LiteralPath $data0Pak) -and (Test-Path -LiteralPath $snippetPath)) {
-        try {
-            $latin1 = [System.Text.Encoding]::GetEncoding("ISO-8859-1")
-            $vfsChain = @($data0Pak) + $priorPaks.ToArray()
-            $snippetTxt = [System.IO.File]::ReadAllText($snippetPath, [System.Text.Encoding]::UTF8)
-
-            $pakEntries = @{}
-            $pakEntries["data/scripts/audio/dmc5_snd_groups.scr"] = [System.IO.File]::ReadAllBytes($sndGrpPath)
-
-            # 1) default_player_setup.scr (blueprints retired: strip any legacy Yamato craftplan grants)
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/default_player_setup.scr"))
-            $t = [regex]::Replace($t, '(?m)^[ \t]*Item\("Craftplan_DMC5_Yamato(?:_Resonance)?",\s*\d+\);\r?\n?', '')
-            $pakEntries["data/default_player_setup.scr"] = $latin1.GetBytes($t)
-
-            # 2) restclient.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/restclient.scr"))
-            $t = [regex]::Replace($t, '\bEnablePLS\s*\(\s*1\s*\)', 'EnablePLS(0)')
-            $pakEntries["data/restclient.scr"] = $latin1.GetBytes($t)
-
-            # 3) playerblendparams.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/characters/animations/animscripts/playerblendparams.scr"))
-            if ($t -notmatch '"DMCYamato"') {
-                $t = $t.Replace('"Stick2Close"', '"Stick2Close", "DMCYamato"')
-            }
-            $pakEntries["data/characters/animations/animscripts/playerblendparams.scr"] = $latin1.GetBytes($t)
-
-            # 4) audiodata.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/audio/audiodata.scr"))
-            if ($t -notmatch 'LoadAudioBanks\("dmc5_yamato"\)') {
-                $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-                $t = $t.Replace('LoadAudioBanks("all_in_maps_persistant")', 'LoadAudioBanks("all_in_maps_persistant")' + $eol + '    LoadAudioBanks("dmc5_yamato")')
-            }
-            $pakEntries["data/scripts/audio/audiodata.scr"] = $latin1.GetBytes($t)
-
-            # 5) snd_groups.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/audio/snd_groups.scr"))
-            if ($t -notmatch 'dmc5_snd_groups\.scr') {
-                $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-                $t = $t.TrimEnd("`r", "`n") + $eol + '!include("dmc5_snd_groups.scr")' + $eol
-            }
-            $pakEntries["data/scripts/audio/snd_groups.scr"] = $latin1.GetBytes($t)
-
-            # 6) inventory_special.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/inventory/inventory_special.scr"))
-            if ($t -notmatch 'Item\("DMC5_Yamato"') {
-                $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-                $normSnip = $snippetTxt.Replace("`r`n", "`n").Replace("`n", $eol).Trim("`r", "`n")
-                $anchor = 'DamageAndForceSpreadCurve(Color_White, "wpn_melee_damage_spread_white");'
-                $aIdx = $t.IndexOf($anchor)
-                if ($aIdx -lt 0) { throw "Missing anchor in inventory_special.scr" }
-                $lnStart = $t.LastIndexOf("`n", $aIdx)
-                $insPos = if ($lnStart -lt 0) { 0 } else { $lnStart + 1 }
-                $t = $t.Substring(0, $insPos) + $normSnip + $eol + $eol + $t.Substring($insPos)
-            }
-            $pakEntries["data/scripts/inventory/inventory_special.scr"] = $latin1.GetBytes($t)
-
-            # 7) validitemids.scr
-            $t = $latin1.GetString((Read-VfsEntryBytes $vfsChain "data/scripts/inventory/validitemids.scr"))
-            if ($t -notmatch '"DMC5_Yamato"') {
-                $eol = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
-                $lb = $t.LastIndexOf("}")
-                $ins = "`tItem(3210, `"DMC5_Yamato`");$eol`tItem(3215, `"Craftplan_DMC5_Yamato`");$eol`tItem(3216, `"Craftplan_DMC5_Yamato_Resonance`");$eol"
-                $t = $t.Substring(0, $lb) + $ins + $t.Substring($lb)
-            }
-            $pakEntries["data/scripts/inventory/validitemids.scr"] = $latin1.GetBytes($t)
-
-            # A later full inventory replacement can drop HF even when the merge succeeds.
-            $expected = @{ DMC5_Yamato = 3210 }
-            if ($hfEnabled) {
-                $expected.MGR_HF_Blade = 3180
-                $expected.MGR_HF_Murasama = 3190
-            }
-            $defs = $latin1.GetString($pakEntries["data/scripts/inventory/inventory_special.scr"])
-            foreach ($name in $expected.Keys) {
-                $id = $expected[$name]
-                $definition = '(?m)^\s*Item\s*\(\s*"' + $name + '"\s*,'
-                $mapping = '(?m)^\s*Item\s*\(\s*' + $id + '\s*,\s*"' + $name + '"\s*\)'
-                $slot = '(?m)^\s*Item\s*\(\s*' + $id + '\s*,'
-                if ([regex]::Matches($defs, $definition).Count -ne 1 -or
-                    [regex]::Matches($t, $mapping).Count -ne 1 -or
-                    [regex]::Matches($t, $slot).Count -ne 1) {
-                    throw "Missing or conflicting weapon definition: $name ($id)"
-                }
-            }
-
-            # Note: tricky_weapons.scr intentionally omitted (no idle aura ForcePostHitFx spam; preserves MGRR/vanilla intact)
-
-            # Stage the generated PAK in $workDir first, then copy it to $modSubDir via signed PowerShell.
-            # NOTE (Plan A+): the script pak NEVER carries common_texts_all.bin any more.
-            $stageMainPak = Join-Path $workDir "DMC5_Yamato.pak"
-            Write-DeterministicPak $stageMainPak $pakEntries
-
-            if (Test-PakHasTextTable $stageMainPak) {
-                throw "Refusing to install a script pak that carries common_texts_all.bin (Plan A+ violation)."
-            }
-
-            [System.IO.File]::Copy($stageMainPak, $dstMainPak, $true)
-            [System.IO.File]::WriteAllBytes($stageMainPak, @())
-            $mergedDynamically = $true
-        } catch {
-            if ($priorPaks.Count -gt 0) { throw }
-            Write-Host ("  [WARN] Dynamic VFS merge fallback: " + $_.Exception.Message) -ForegroundColor DarkYellow
-        }
-    }
-
-    if (-not $mergedDynamically) {
-        if ($priorPaks.Count -gt 0) { throw "Missing dynamic merge inputs; refusing to overwrite active mods." }
-        Copy-Item -LiteralPath $pureScriptPakSrc -Destination $dstMainPak -Force
-    }
-    if (Test-PakHasTextTable $dstMainPak) {
-        Write-Host (Msg "  [错误] 纯脚本包意外含文本表，已中止安装！" "  [ERROR] The pure script pak unexpectedly carries a text table - aborting!") -ForegroundColor Red
-        exit 7
-    }
-
+    Publish-ScriptPak
     # mods.ini keeps exactly ONE mount line (the script pak carries no text at all).
     $lineMain = "Data3.pak = mods\DMC5_Yamato\DMC5_Yamato.pak"
 
-    $rawLines = [System.IO.File]::ReadAllLines($dlmmIni, [System.Text.Encoding]::UTF8)
     $outLines = New-Object System.Collections.Generic.List[string]
-    $hasHeader = $false
-    foreach ($l in $rawLines) {
-        if ($l.Trim() -eq "[PakMounts]") { $hasHeader = $true }
-        if ($l -notmatch 'DMC5_Yamato\.pak' -and $l -notmatch '_text_[^\\/]*\.pak') {
-            $outLines.Add($l)
-        }
+    $inMounts = $false
+    $insertAt = -1
+    foreach ($l in $iniLines) {
+        if ($l -match '^\s*Data3\.pak\s*=.*DMC5_Yamato\.pak' -or $l -match '_text_[^\\/]*\.pak') { continue }
+        if ($misplacedHF -and $l -eq $misplacedHF) { continue }
+        $outLines.Add($l)
+        if ($l.Trim().StartsWith('[')) { $inMounts = $l.Trim() -eq '[PakMounts]' }
+        if ($inMounts) { $insertAt = $outLines.Count }
     }
-    while ($outLines.Count -gt 0 -and $outLines[$outLines.Count - 1].Trim() -eq "") {
-        $outLines.RemoveAt($outLines.Count - 1)
+    if ($insertAt -lt 0) {
+        $outLines.Add('[PakMounts]')
+        $insertAt = $outLines.Count
     }
-    if (-not $hasHeader) { $outLines.Add("[PakMounts]") }
-    $outLines.Add($lineMain)
-    $outLines.Add("")
+    if ($misplacedHF) {
+        $outLines.Insert($insertAt, $misplacedHF)
+        $insertAt++
+    }
+    $outLines.Insert($insertAt, $lineMain)
     [System.IO.File]::WriteAllLines($dlmmIni, $outLines, (New-Object System.Text.UTF8Encoding($false)))
 
     Write-Host (Msg "  [OK] 已动态融合已有 DLMM 模组 (共 $($priorPaks.Count) 个前置包) 并挂载纯脚本包至 mods\mods.ini！" "  [OK] Dynamically merged $($priorPaks.Count) prior DLMM pak(s) and mounted the pure script pak in mods\mods.ini!") -ForegroundColor Green
@@ -807,16 +896,14 @@ if ($dlmmEnabled) {
         }
     }
 } else {
-    $mountMode = "Data3"
-    $data3Dst = Join-Path $GameRoot "DW\Data3.pak"
-    $data3Bk  = Join-Path $GameRoot "DW\Data3.pak.backup-pre-yamato"
-    if ((-not (Test-Path -LiteralPath $data3Bk)) -and (Test-Path -LiteralPath $data3Dst)) {
-        Copy-Item -LiteralPath $data3Dst -Destination $data3Bk -Force
+    $currentHash = $null
+    if (Test-Path -LiteralPath $data3Dst) { $currentHash = (Get-FileHash -LiteralPath $data3Dst -Algorithm SHA256).Hash }
+    if ($currentHash -ne $data3Hash) { throw "Data3.pak changed. Retry installation." }
+    if ($data3Hash -and -not $isPureYamato -and -not (Test-Path -LiteralPath $data3Bk)) {
+        [IO.File]::Copy($data3Dst, $data3Bk)
     }
-    # Pure script pak only: the legacy text-bearing Data3_cn.pak / Data3_en.pak
-    # are never mounted any more (they caused hollow squares on the EN client).
-    Copy-Item -LiteralPath $pureScriptPakSrc -Destination $data3Dst -Force
-    Write-Host (Msg "  [OK] 未检测到 DLMM，已采用纯净直装模式 -> DW\Data3.pak (纯脚本包，不含任何文本表，已备份原文件)" "  [OK] No DLMM found - installed the pure script package -> DW\Data3.pak (carries no text table, original backed up)") -ForegroundColor Green
+    Publish-ScriptPak
+    Write-Host (Msg "  [OK] 已安装纯脚本包 -> DW\Data3.pak" "  [OK] Installed scripts -> DW\Data3.pak") -ForegroundColor Green
 }
 
 # 5.2 统一语言包增量注入（DLMM 与非 DLMM 模式均执行）
