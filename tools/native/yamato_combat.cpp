@@ -6071,6 +6071,10 @@ double g_prevTickSec = 0.0;
 bool g_prevWinLmb = false;
 bool g_prevWinRmb = false;
 bool g_prevHoldingLog = false;
+bool  g_wmcHoldingSynced  = false;
+bool  g_wmcLastHolding    = false;
+void* g_wmcLastPtr        = nullptr;
+int   g_wmcRefreshLogLeft = 0;
 int  g_prevInputGateLog = -1;
 int  g_prevMenuLog = -1;
 
@@ -6389,6 +6393,37 @@ void ClearYamatoWmcThrowState(void* wmc, void* player) {
 void* g_lastTickPlayer = nullptr;
 void* g_lastTickLevel  = nullptr;
 
+// Force WeaponMeleeController::CheckWeaponChanged (Steam 0x00DC1450 / Epic 0x00DC08F0)
+// to rebuild its per-slot duration/begin/rest/event510 cache tables (+0x32C/+0x388/+0x3E4/+0x440).
+// The engine only compares cached ItemType (+0x138), so switching between DMC5_Yamato and any
+// other ItemType_TwoHandedCloseStick (0x10) weapon leaves Yamato's trimmed JC/swing durations live.
+void InvalidateWmcWeaponCache(void* wmc, const char* reason, bool resetActiveAttack) {
+    if (!IsReadablePtr(wmc, 0x400)) return;
+    auto* b = reinterpret_cast<uint8_t*>(wmc);
+    const int32_t prevType = *reinterpret_cast<const int32_t*>(b + 0x138);
+    const int32_t prevAtk  = *reinterpret_cast<const int32_t*>(b + 0x110);
+    const float   s0       = *reinterpret_cast<const float*>(b + 0x32C + 0 * sizeof(float));
+    const float   s1       = *reinterpret_cast<const float*>(b + 0x32C + 1 * sizeof(float));
+    const float   s10      = *reinterpret_cast<const float*>(b + 0x32C + 10 * sizeof(float));
+
+    if (resetActiveAttack) {
+        *reinterpret_cast<int32_t*>(b + 0x328) = 0;  // charge substate
+        *reinterpret_cast<int32_t*>(b + 0x278) = -1; // bounce state
+        *reinterpret_cast<int32_t*>(b + 0x11C) = -1; // queued attack
+        if (prevAtk != -1) {
+            if (g_detWmcSetCurAtk.Original<FnWmcSetCurrentAttack>()) {
+                g_detWmcSetCurAtk.Original<FnWmcSetCurrentAttack>()(wmc, -1, false);
+            } else if (g_fnSetCurrentAttack) {
+                g_fnSetCurrentAttack(wmc, -1, false);
+            }
+        }
+    }
+
+    *reinterpret_cast<int32_t*>(b + 0x138) = 0; // WMC ctor default; forces InitForWeapon on next check
+    LogMsg("WMC weapon cache invalidated (%s): prevType=0x%X prevAtk=%d prevDur(s0=%.3f s1=%.3f s10=%.3f)",
+           reason ? reason : "unknown", prevType, prevAtk, s0, s1, s10);
+}
+
 // Purges all cross-frame raw engine pointers & level-scoped combat state WITHOUT dereferencing
 // any potentially destroyed old-level objects (prevents UAF on Level OnDestroy / map teleport / respawn).
 void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newPlayer,
@@ -6398,6 +6433,10 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
         TickJcStress(0, false, unused);
     }
     g_ymt.lastWmc                = nullptr;
+    g_wmcHoldingSynced           = false;
+    g_wmcLastHolding             = false;
+    g_wmcLastPtr                 = nullptr;
+    g_wmcRefreshLogLeft          = 0;
     g_ymt.move                   = YamatoMove::None;
     g_ymt.hit1Pending                = false;
     g_ymt.rapidMidCutPending         = false;
@@ -6632,6 +6671,32 @@ void TickCombatFrame() {
         }
     }
     g_ymt.lastWmc = wmc;
+
+    if (IsValidPtr(wmc)) {
+        if (!g_wmcHoldingSynced || g_wmcLastPtr != wmc) {
+            g_wmcHoldingSynced = true;
+            g_wmcLastPtr       = wmc;
+            g_wmcLastHolding   = holding;
+        } else if (holding != g_wmcLastHolding) {
+            const bool wasHolding = g_wmcLastHolding;
+            g_wmcLastHolding      = holding;
+            InvalidateWmcWeaponCache(wmc, wasHolding ? "unequip_yamato" : "equip_yamato", wasHolding);
+            g_wmcRefreshLogLeft   = 4;
+        }
+        if (g_wmcRefreshLogLeft > 0 && !menuActive) {
+            --g_wmcRefreshLogLeft;
+            if (g_wmcRefreshLogLeft == 0 && IsReadablePtr(wmc, 0x400)) {
+                const auto* wb      = reinterpret_cast<const uint8_t*>(wmc);
+                const int32_t curT  = *reinterpret_cast<const int32_t*>(wb + 0x138);
+                const float   s0    = *reinterpret_cast<const float*>(wb + 0x32C + 0 * sizeof(float));
+                const float   s1    = *reinterpret_cast<const float*>(wb + 0x32C + 1 * sizeof(float));
+                const float   s10   = *reinterpret_cast<const float*>(wb + 0x32C + 10 * sizeof(float));
+                const float   chBeg = *reinterpret_cast<const float*>(wb + 0x388 + 10 * sizeof(float));
+                LogMsg("WMC weapon cache refreshed: holding=%d itemType=0x%X dur(s0=%.3f s1=%.3f s10=%.3f ch_begin=%.3f)",
+                       holding ? 1 : 0, curT, s0, s1, s10, chBeg);
+            }
+        }
+    }
 
     if (holding && IsValidPtr(wmc)) {
         ClearYamatoWmcThrowState(wmc, player);
