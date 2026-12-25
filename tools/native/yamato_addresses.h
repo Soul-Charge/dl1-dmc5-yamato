@@ -37,6 +37,7 @@ inline constexpr Address RVA_GAME_APPLY_SHOCKWAVE          {0x00DC7190, 0x00DC66
 inline constexpr Address RVA_GAME_START_STEP_MOVE          {0x00D45B90, 0x00D45030};
 inline constexpr Address RVA_GAME_WMC_ON_ACTION            {0x00DB3720, 0x00DB2BC0};
 inline constexpr Address RVA_GAME_WMC_SET_CUR_ATK          {0x00DBD5C0, 0x00DBCA60};
+inline constexpr Address RVA_GAME_WMC_CHECK_WPN_CHANGED    {0x00DC1450, 0x00DC08F0};
 inline constexpr Address RVA_GAME_WMC_ATTACK_DUR           {0x00DB89F0, 0x00DB7E90};
 inline constexpr Address RVA_GAME_WMC_SETUP_HITWIN         {0x00DC9320, 0x00DC87C0};
 inline constexpr Address RVA_GAME_WMC_UPD_THROW_AIM        {0x00DC04C0, 0x00DBF960};

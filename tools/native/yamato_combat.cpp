@@ -79,7 +79,8 @@ using FnSpatialSphere       = void        (__fastcall*)(void* spatialMgr, int ma
 using FnApplyShockwaveHit   = void        (__fastcall*)(void* wmc, void* target, void* desc, float dmgMul, const Vec3* origin);
 using FnStartStepMove       = void        (__fastcall*)(void* moveCtrl, const float spd[2], const float dist[2],
                                                         float dur, uint8_t forceRestart, const Vec3* dir);
-using FnWmcSetCurrentAttack = void        (__fastcall*)(void* wmc, int32_t attackType, bool flagR8);
+using FnWmcSetCurrentAttack   = void        (__fastcall*)(void* wmc, int32_t attackType, bool flagR8);
+using FnWmcCheckWeaponChanged = void        (__fastcall*)(void* wmc);
 using FnWmcUpdateThrowAim   = void        (__fastcall*)(void* wmc);
 using FnWmcExecuteThrow     = void        (__fastcall*)(void* wmc);
 using FnWmcOnAction         = void        (__fastcall*)(void* wmc, int actionId, float value);
@@ -198,7 +199,8 @@ FnSetVisible          g_fnSetVisible       = nullptr;
 FnSpatialSphere       g_fnSpatialSphere    = nullptr;
 FnApplyShockwaveHit   g_fnApplyShockwave   = nullptr;
 FnStartStepMove       g_fnStartStepMove    = nullptr;
-FnWmcSetCurrentAttack g_fnSetCurrentAttack = nullptr;
+FnWmcSetCurrentAttack   g_fnSetCurrentAttack      = nullptr;
+FnWmcCheckWeaponChanged g_fnWmcCheckWeaponChanged = nullptr;
 FnGetEquippedItem     g_fnGetEquippedItem  = nullptr;
 
 // Chainable detours
@@ -6071,6 +6073,9 @@ double g_prevTickSec = 0.0;
 bool g_prevWinLmb = false;
 bool g_prevWinRmb = false;
 bool g_prevHoldingLog = false;
+bool  g_wmcHoldingSynced  = false;
+bool  g_wmcLastHolding    = false;
+void* g_wmcLastPtr        = nullptr;
 int  g_prevInputGateLog = -1;
 int  g_prevMenuLog = -1;
 
@@ -6389,6 +6394,46 @@ void ClearYamatoWmcThrowState(void* wmc, void* player) {
 void* g_lastTickPlayer = nullptr;
 void* g_lastTickLevel  = nullptr;
 
+// Force WeaponMeleeController::CheckWeaponChanged (Steam 0x00DC1450 / Epic 0x00DC08F0)
+// to rebuild its per-slot duration/begin/rest/event510 cache tables (+0x32C/+0x388/+0x3E4/+0x440).
+// The engine only compares cached ItemType (+0x138), so switching between DMC5_Yamato and any
+// other ItemType_TwoHandedCloseStick (0x10) weapon leaves Yamato's trimmed JC/swing durations live.
+void InvalidateWmcWeaponCache(void* wmc, const char* reason, bool resetActiveAttack) {
+    if (!IsReadablePtr(wmc, 0x400)) return;
+    auto* b = reinterpret_cast<uint8_t*>(wmc);
+    const int32_t prevType = *reinterpret_cast<const int32_t*>(b + 0x138);
+    const int32_t prevAtk  = *reinterpret_cast<const int32_t*>(b + 0x110);
+    const float   s0       = *reinterpret_cast<const float*>(b + 0x32C + 0 * sizeof(float));
+    const float   s1       = *reinterpret_cast<const float*>(b + 0x32C + 1 * sizeof(float));
+    const float   s10      = *reinterpret_cast<const float*>(b + 0x32C + 10 * sizeof(float));
+
+    if (resetActiveAttack) {
+        *reinterpret_cast<int32_t*>(b + 0x328) = 0;  // charge substate
+        *reinterpret_cast<int32_t*>(b + 0x278) = -1; // bounce state
+        *reinterpret_cast<int32_t*>(b + 0x11C) = -1; // queued attack
+        if (prevAtk != -1) {
+            if (g_detWmcSetCurAtk.Original<FnWmcSetCurrentAttack>()) {
+                g_detWmcSetCurAtk.Original<FnWmcSetCurrentAttack>()(wmc, -1, false);
+            } else if (g_fnSetCurrentAttack) {
+                g_fnSetCurrentAttack(wmc, -1, false);
+            }
+        }
+    }
+
+    *reinterpret_cast<int32_t*>(b + 0x138) = 0; // WMC ctor default; forces InitForWeapon on check
+    if (g_fnWmcCheckWeaponChanged) {
+        g_fnWmcCheckWeaponChanged(wmc);
+    }
+    const int32_t newType  = *reinterpret_cast<const int32_t*>(b + 0x138);
+    const float   newS0    = *reinterpret_cast<const float*>(b + 0x32C + 0 * sizeof(float));
+    const float   newS1    = *reinterpret_cast<const float*>(b + 0x32C + 1 * sizeof(float));
+    const float   newS10   = *reinterpret_cast<const float*>(b + 0x32C + 10 * sizeof(float));
+    const float   newChBeg = *reinterpret_cast<const float*>(b + 0x388 + 10 * sizeof(float));
+    LogMsg("WMC weapon cache refreshed (%s): type 0x%X->0x%X prevAtk=%d dur(s0=%.3f->%.3f s1=%.3f->%.3f s10=%.3f->%.3f ch_begin=%.3f)",
+           reason ? reason : "unknown", prevType, newType, prevAtk,
+           s0, newS0, s1, newS1, s10, newS10, newChBeg);
+}
+
 // Purges all cross-frame raw engine pointers & level-scoped combat state WITHOUT dereferencing
 // any potentially destroyed old-level objects (prevents UAF on Level OnDestroy / map teleport / respawn).
 void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newPlayer,
@@ -6398,6 +6443,9 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
         TickJcStress(0, false, unused);
     }
     g_ymt.lastWmc                = nullptr;
+    g_wmcHoldingSynced           = false;
+    g_wmcLastHolding             = false;
+    g_wmcLastPtr                 = nullptr;
     g_ymt.move                   = YamatoMove::None;
     g_ymt.hit1Pending                = false;
     g_ymt.rapidMidCutPending         = false;
@@ -6632,6 +6680,18 @@ void TickCombatFrame() {
         }
     }
     g_ymt.lastWmc = wmc;
+
+    if (IsValidPtr(wmc)) {
+        if (!g_wmcHoldingSynced || g_wmcLastPtr != wmc) {
+            g_wmcHoldingSynced = true;
+            g_wmcLastPtr       = wmc;
+            g_wmcLastHolding   = holding;
+        } else if (holding != g_wmcLastHolding) {
+            const bool wasHolding = g_wmcLastHolding;
+            g_wmcLastHolding      = holding;
+            InvalidateWmcWeaponCache(wmc, wasHolding ? "unequip_yamato" : "equip_yamato", wasHolding);
+        }
+    }
 
     if (holding && IsValidPtr(wmc)) {
         ClearYamatoWmcThrowState(wmc, player);
@@ -8326,6 +8386,21 @@ bool Install() {
     g_fnApplyShockwave   = reinterpret_cast<FnApplyShockwaveHit>(g_gameBase + YamatoProfile::RVA_GAME_APPLY_SHOCKWAVE.get());
     g_fnStartStepMove    = reinterpret_cast<FnStartStepMove>(g_gameBase + YamatoProfile::RVA_GAME_START_STEP_MOVE.get());
     g_fnSetCurrentAttack = reinterpret_cast<FnWmcSetCurrentAttack>(g_gameBase + YamatoProfile::RVA_GAME_WMC_SET_CUR_ATK.get());
+    {
+        static const uint8_t sigWmcCheckWpn[15] = {
+            0x48,0x89,0x5C,0x24,0x10, 0x48,0x89,0x74,0x24,0x18, 0x57, 0x48,0x83,0xEC,0x20
+        };
+        const auto* pCheckWpn = reinterpret_cast<const uint8_t*>(
+            g_gameBase + YamatoProfile::RVA_GAME_WMC_CHECK_WPN_CHANGED.get());
+        if (IsReadablePtr(pCheckWpn, sizeof(sigWmcCheckWpn)) &&
+            std::memcmp(pCheckWpn, sigWmcCheckWpn, sizeof(sigWmcCheckWpn)) == 0) {
+            g_fnWmcCheckWeaponChanged = reinterpret_cast<FnWmcCheckWeaponChanged>(
+                const_cast<uint8_t*>(pCheckWpn));
+        } else {
+            g_fnWmcCheckWeaponChanged = nullptr;
+            LogMsg("WARN: WMC::CheckWeaponChanged signature mismatch, falling back to cache-zero only");
+        }
+    }
     g_fnGetEquippedItem  = reinterpret_cast<FnGetEquippedItem>(g_gameBase + YamatoProfile::RVA_GAME_GET_EQUIPPED_ITEM.get());
 
     // Verified prologues (and ChainDetour64 automatically chains if avifil32/winmm already detoured!)
