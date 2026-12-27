@@ -10,6 +10,7 @@
 #include "engine_types.h"
 #include "yamato_combat.h"
 #include "yamato_hud_dmc5.h"
+#include "yamato_style_ui.h"
 #include "yamato_progression.h"
 #include "yamato_upgrade_ui.h"
 #include "yamato_jce_vfx.h"
@@ -5075,6 +5076,8 @@ void RenderFrame(IDXGISwapChain* sc) {
     if (g_ui2D.IsReady()) {
         g_ui2D.BeginFrame(g_screenW, g_screenH, g_rtvIsSrgb);
         DrawLocalizedHud(snap, gameplayOk);
+        if (gameplayOk && holdingYam && !snap.upgradeUiOpen && !YamatoRenderer::IsMenuOpen())
+            YamatoStyle::draw(g_ui2D, snap.style, g_screenW, g_screenH, g_hudAnimTimeSec);
         YamatoHudDmc5::YfxTextureTable yfxTex{
             g_vfxAllSRVs.empty() ? nullptr : g_vfxAllSRVs.data(),
             g_vfxAllW.empty()    ? nullptr : g_vfxAllW.data(),

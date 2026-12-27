@@ -70,6 +70,23 @@ int main() {
     m.hit(stale,1);
     assert(!m.score());
     const int expected[]={25,26,28,30,33,38,44,50};
+    for (unsigned i=0; i<unsigned(Move::Count); ++i) {
+        m.reset();
+        auto move = m.begin(Move(i));
+        m.hurt();
+        for (int pulse=0; pulse<9; ++pulse) m.hit(move,7);
+        assert(m.score()==moves[i].points);
+        m.tick(10);
+        m.hit(move,8);
+        assert(!m.score());
+    }
+    assert(m.begin(Move::Count)==0);
+    for (int fps : {30,60,144}) {
+        m.reset();
+        for (int i=0;i<14;++i) strike(Move::Perfect);
+        for (int i=0;i<fps*5;++i) m.tick(1./fps);
+        assert(m.score()>=1580 && m.score()<=1581);
+    }
     for(int i=0;i<=7;++i) {
         assert(reward(25,i)==expected[i]);
         assert(reward(600,i)==6*percent[i]);

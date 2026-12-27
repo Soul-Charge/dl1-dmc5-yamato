@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <vector>
+#include "yamato_style.h"
 
 struct Vec3 {
     float x, y, z;
@@ -125,6 +126,7 @@ struct JceRenderState {
 
 // Thread-safe snapshot updated every frame and consumed by Hook_Present
 struct RenderFrameSnapshot {
+    YamatoStyle::View style{};
     bool                              hasCamera = false;
     Mtx44                             viewProj{};
     Vec3                              camPos{};

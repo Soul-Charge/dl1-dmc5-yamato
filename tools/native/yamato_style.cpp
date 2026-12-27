@@ -7,8 +7,9 @@ int64_t reward(int64_t red, int rank) {
     if (red <= 0 || rank < 1 || rank > 7) return red;
     // Integer half-up rounding, after the normal enemy and NG+ calculation.
     const int p = percent[rank];
-    if (red > (INT64_MAX / p) * 100) return INT64_MAX;
-    return (red / 100) * p + ((red % 100) * p + 50) / 100;
+    const int64_t tail = ((red % 100) * p + 50) / 100;
+    if (red / 100 > (INT64_MAX - tail) / p) return INT64_MAX;
+    return (red / 100) * p + tail;
 }
 
 int Meter::rank() const {
@@ -105,7 +106,11 @@ void Meter::hurt() {
     const int r = rank();
     points = thresholds[std::max(0,r-2)];
     flash = 0;
-    if (!points) reset();
+    // Taking damage must not retire an attack still in flight.
+    if (!points) {
+        used = 0;
+        idle = drain = 0;
+    }
 }
 
 void Meter::tick(double seconds) {

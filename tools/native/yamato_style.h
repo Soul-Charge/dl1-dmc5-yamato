@@ -16,7 +16,9 @@ int64_t reward(int64_t red, int rank);
 // carry the same serial. Expired serials never evict newer ones on impact.
 class Meter {
 public:
-    Cast begin(Move id) { return begin(moves[unsigned(id)]); }
+    Cast begin(Move id) {
+        return unsigned(id) < unsigned(Move::Count) ? begin(moves[unsigned(id)]) : 0;
+    }
     Cast begin(MoveDef def);
     void hit(Cast id, uintptr_t target);
     int rewardRank(Cast id);
