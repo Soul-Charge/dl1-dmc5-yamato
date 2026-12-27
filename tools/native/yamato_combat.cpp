@@ -4298,6 +4298,8 @@ Vec3 ResolveJudgementCutCenter(void* player, const Vec3& camPos, const Vec3& cam
     return VAdd(camPos, VMul(camFwd, standoff));
 }
 
+void LimitRapidDashImpulse(void* player, const Vec3& dir, float limit);
+
 void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect, bool forceAir = false) {
     CancelPendingNoto();
     g_ymt.hit1Pending           = false;
@@ -4336,6 +4338,7 @@ void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect, bo
 
     // Cancel any active ground RapidSlash surge before starting JC/JJC
     if (g_ymt.rapidDashUntilSec > 0.0) {
+        LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
         g_ymt.rapidDashUntilSec = 0.0;
         if (g_cfg.rapidSlashCooldownSec > 0.0f) {
             g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
@@ -4578,21 +4581,50 @@ void ExecuteArcSlashDamage(void* wmc, void* player, float range, float cosHalfCo
     FreeTtlVec(hits);
 }
 
-// Slope-aware true wall/barrier check for Rapid Slash:
-// - Near waist ray (+0.78m, 0.85m): atan(0.78/0.85) = 42.5 deg -> clears all walkable hills, stairs & curbs <= 42 deg
-//   while stopping cleanly on cars, concrete barriers, fences & railings.
-// - Full wall ray (+1.40m, 0.95..1.45m): stops ahead of full-height walls/pillars at high dash speed without clipping.
-bool IsRapidDashPathClear(void* player, const Vec3& pPos, const Vec3& dir, float fullWallProbeLen) {
-    const float nearLen = std::min(0.85f, fullWallProbeLen);
-    Vec3 waist = {pPos.x, pPos.y + 0.78f, pPos.z};
-    if (!HasLineOfSight(player, waist, VAdd(waist, VMul(dir, nearLen)))) {
-        return false;
+float g_rapidTickSec = 1.0f / 60.0f;
+
+// Reserve a body margin plus normal running speed on top of the dash impulse.
+// A distant waist hit can be an uphill slope. Approach it slowly and retest.
+float RapidDashSpeedLimit(void* player, const Vec3& pos, const Vec3& dir, float speed) {
+    if (!g_fnRaytest || !IsReadablePtr(player, 0x38)) return 0.0f;
+    const Vec3 right{dir.z, 0.0f, -dir.x};
+    const auto clear = [&](float length) {
+        for (float side : {0.0f, -0.28f, 0.28f}) {
+            Vec3 from = VAdd(pos, VMul(right, side));
+            for (float height : {0.78f, 1.40f}) {
+                from.y = pos.y + height;
+                if (!HasLineOfSight(player, from, VAdd(from, VMul(dir, length)))) return false;
+            }
+        }
+        return true;
+    };
+    const float horizon = std::max(1.0f / 30.0f, g_rapidTickSec * 1.25f);
+    constexpr float margin = 0.40f, runSpeed = 8.0f;
+    float farLen = margin + (speed + runSpeed) * horizon;
+    if (clear(farLen)) return speed;
+    float safeLen = 0.85f;
+    if (!clear(safeLen)) return 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float mid = (safeLen + farLen) * 0.5f;
+        if (clear(mid)) safeLen = mid;
+        else farLen = mid;
     }
-    Vec3 chest = {pPos.x, pPos.y + 1.40f, pPos.z};
-    if (!HasLineOfSight(player, chest, VAdd(chest, VMul(dir, fullWallProbeLen)))) {
-        return false;
+    return std::max(0.0f, (safeLen - margin) / horizon - runSpeed);
+}
+
+// Limit accumulated impulse, preserving gravity, lateral motion and knockback away from walls.
+void LimitRapidDashImpulse(void* player, const Vec3& dir, float limit) {
+    void* pw = GetActorPhysicsWalk(player);
+    void* fn = nullptr;
+    if (!pw || !ReadValidEngineOrGameVfn(pw, 0x3E0, 0x420, fn)) return;
+    using FnGetVecMut = Vec3* (__fastcall*)(void*);
+    Vec3* imp = reinterpret_cast<FnGetVecMut>(fn)(pw);
+    if (!IsReadablePtr(imp, sizeof(Vec3))) return;
+    const float excess = VDot(*imp, dir) - limit;
+    if (excess > 0.0f) {
+        imp->x -= excess * dir.x;
+        imp->z -= excess * dir.z;
     }
-    return true;
 }
 
 // Nudges live hostile enemies directly blocking the narrow center corridor when player speed drops mid-dash,
@@ -4647,6 +4679,7 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     g_ymt.hit1Pending           = false;
     g_ymt.rapidMidCutPending    = false;
     if (g_ymt.rapidDashUntilSec > 0.0) {
+        LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
         g_ymt.rapidDashUntilSec = 0.0;
         if (g_cfg.rapidSlashCooldownSec > 0.0f) {
             g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
@@ -4700,9 +4733,12 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
         if (GetActorPos(player, pPos)) {
             g_ymt.rapidDashStartPos = pPos;
             g_ymt.rapidDashPrevPos  = pPos;
-            if (IsRapidDashPathClear(player, pPos, flatFwd, 1.10f)) {
-                ApplyActorImpulse(player, VMul(flatFwd, 40.0f));
+            const float launch = RapidDashSpeedLimit(player, pPos, flatFwd, 40.0f);
+            if (launch > 0.0f) {
+                ApplyActorImpulse(player, VMul(flatFwd, launch));
+                LimitRapidDashImpulse(player, flatFwd, launch);
             } else {
+                LogMsg("Yamato RapidSlash END: traveled=0 reason=wall at launch");
                 g_ymt.rapidDashUntilSec = 0.0;
                 if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                     g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
@@ -6561,6 +6597,7 @@ void TickCombatFrame() {
     float dt = (g_prevTickSec > 0.0) ? static_cast<float>(nowSec - g_prevTickSec) : (1.0f / 60.0f);
     g_prevTickSec = nowSec;
     dt = std::max(0.0005f, std::min(0.10f, dt));
+    g_rapidTickSec = dt;
 
     if (g_state.dtFlashTimer > 0.0f) g_state.dtFlashTimer = std::max(0.0f, g_state.dtFlashTimer - dt);
     if (g_state.sheathFlashAlpha > 0.0f) g_state.sheathFlashAlpha = std::max(0.0f, g_state.sheathFlashAlpha - dt * 9.0f);
@@ -6803,6 +6840,7 @@ void TickCombatFrame() {
             g_ymt.spacePressedAtSec = nowSec;
             g_ymt.lastOnGroundSec   = -10.0;
             if (g_ymt.rapidDashUntilSec > 0.0) {
+                LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
                 Vec3 pPos{};
                 float traveled = 0.0f;
                 if (GetActorPos(player, pPos)) {
@@ -6906,6 +6944,7 @@ void TickCombatFrame() {
         UpdateJudgementCutEnd(wmc, player, nowSec, dt, true, false, appActive);
         if (IsJcePlayerMoveLocked()) {
             if (g_ymt.rapidDashUntilSec > 0.0) {
+                LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
                 g_ymt.rapidDashUntilSec = 0.0;
                 if (g_cfg.rapidSlashCooldownSec > 0.0f) {
                     g_ymt.rapidSlashCooldownUntilSec = nowSec + double(g_cfg.rapidSlashCooldownSec);
@@ -7007,7 +7046,12 @@ void TickCombatFrame() {
         // - Carries full horizontal surge naturally off short rooftops/ledges while vanilla gravity pulls downward.
         if (g_ymt.rapidDashUntilSec > 0.0 && nowSec < g_ymt.rapidDashUntilSec) {
             Vec3 pPos{};
-            if (GetActorPos(player, pPos)) {
+            if (nowSec == g_ymt.rapidDashStartedAtSec) {
+                // Launch has already applied this tick's impulse.
+            } else if (!GetActorPos(player, pPos)) {
+                LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
+                g_ymt.rapidDashUntilSec = 0.0;
+            } else {
                 const bool dashOnGnd = IsPlayerOnGround(player);
                 if (!dashOnGnd) {
                     ++g_ymt.rapidDashAirFrames;
@@ -7029,8 +7073,8 @@ void TickCombatFrame() {
                 }
 
                 float stopDist = std::max(1.0f, g_ymt.rapidDashTargetDist - 0.75f);
-                float wallProbeLen = std::min(1.45f, std::max(0.95f, curSpeed * std::max(dt, 0.018f) + 0.55f));
-                bool pathClear = IsRapidDashPathClear(player, pPos, g_ymt.rapidDashDir, wallProbeLen);
+                const float speedLimit = RapidDashSpeedLimit(player, pPos, g_ymt.rapidDashDir, 52.0f);
+                const bool pathClear = speedLimit > 0.0f;
 
                 if ((nowSec - g_ymt.rapidDashStartedAtSec) > 0.070 && curSpeed < 3.0f) {
                     g_ymt.rapidDashStuckSec += dt;
@@ -7039,6 +7083,7 @@ void TickCombatFrame() {
                 }
 
                 if (traveled >= stopDist || !pathClear || g_ymt.rapidDashStuckSec >= 0.110f) {
+                    LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
                     const char* endReason = (traveled >= stopDist) ? "dist" : (!pathClear ? "wall" : "stuck");
                     if (!pathClear && traveled >= 0.35f && g_ymt.rapidMidCutPending) {
                         g_ymt.rapidMidCutPending = false;
@@ -7060,6 +7105,7 @@ void TickCombatFrame() {
                     float desiredSpeed = (prog < 0.72f)
                         ? (52.0f - 6.0f * (prog / 0.72f))
                         : (46.0f - 24.0f * ((prog - 0.72f) / 0.28f));
+                    desiredSpeed = std::min(desiredSpeed, speedLimit);
 
                     // If dynamic zombie capsules are slowing the dash despite clear static path, part blocking enemies sideways
                     if (curSpeed < desiredSpeed * 0.55f) {
@@ -7098,9 +7144,11 @@ void TickCombatFrame() {
                     if (addVel > 0.05f) {
                         ApplyActorImpulse(player, VMul(g_ymt.rapidDashDir, addVel));
                     }
+                    LimitRapidDashImpulse(player, g_ymt.rapidDashDir, desiredSpeed);
                 }
             }
         } else if (g_ymt.rapidDashUntilSec > 0.0) {
+            LimitRapidDashImpulse(player, g_ymt.rapidDashDir, 0.0f);
             Vec3 pPos{};
             float traveled = 0.0f;
             if (GetActorPos(player, pPos)) {
