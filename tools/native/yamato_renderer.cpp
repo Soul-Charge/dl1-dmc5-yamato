@@ -10,6 +10,7 @@
 #include "engine_types.h"
 #include "yamato_combat.h"
 #include "yamato_hud_dmc5.h"
+#include "yamato_style_ui.h"
 #include "yamato_progression.h"
 #include "yamato_upgrade_ui.h"
 #include "yamato_jce_vfx.h"
@@ -69,10 +70,11 @@ enum VfxTexSlot : int {
     VFX_LOCKON_NOISE     = 13, // Capcom UI/MasterMaterial/tex/Noise_ALP seamless cloud/vein noise
     // Slots 14..21 are the DMC5 original UI / DT atlases (see YfxUiSlot in yamato_hud_dmc5.h):
     // 14 = Red Orb, 15 = Purple Orb, 16..21 = DT gauge layers. Slots 22..24 are the legacy JCE
-    // textures (VFX_JCE_* below) and slot 25 is the Blue Orb (YFX_UI_BLUE_ORB). They are loaded
+    // textures (VFX_JCE_* below), slot 25 is the Blue Orb (YFX_UI_BLUE_ORB), and slots 26..28
+    // are the DMC5 Stylish Rank UI atlases (words, 3D frame, liquid-flame fill). They are loaded
     // into the dynamic g_vfxAllSRVs table and reached through YfxTextureTable; g_vfxTexSRV[]
-    // keeps the legacy alias table and now covers slots 0..25 as well.
-    VFX_TEX_COUNT        = 26
+    // keeps the legacy alias table and now covers slots 0..28 as well.
+    VFX_TEX_COUNT        = 29
 };
 // JCE tail slots stay on their legacy indices (22..24) so a pre-Blue-Orb 25-slot .bin resolves
 // them 100% identically; the Blue Orb is appended at slot 25 (absent in that old .bin).
@@ -5071,7 +5073,7 @@ void RenderFrame(IDXGISwapChain* sc) {
     g_lastFrameQpc = nowQpc;
     g_hudAnimTimeSec += frameDtSec;
 
-    // Pass 2C queuing: Authentic DMC5 Vergil DT Gauge + Top-Right Transient Orb HUD + ESC Pause Entry / DMC5 Upgrade UI
+    // Pass 2C queuing: Authentic DMC5 Vergil DT Gauge + Stylish Rank UI + Top-Right Transient Orb HUD + Upgrade UI
     if (g_ui2D.IsReady()) {
         g_ui2D.BeginFrame(g_screenW, g_screenH, g_rtvIsSrgb);
         DrawLocalizedHud(snap, gameplayOk);
@@ -5081,6 +5083,8 @@ void RenderFrame(IDXGISwapChain* sc) {
             g_vfxAllH.empty()    ? nullptr : g_vfxAllH.data(),
             static_cast<int>(g_vfxAllSRVs.size())
         };
+        if (gameplayOk && holdingYam && !snap.upgradeUiOpen && !YamatoRenderer::IsMenuOpen())
+            YamatoStyle::draw(g_ui2D, yfxTex, snap.style, g_screenW, g_screenH, g_hudAnimTimeSec);
 
         // 1. Authentic DMC5 Vergil DT Gauge (3..10 dynamic runes, strictly hidden in menus/upgrade UI/loading/cutscene)
         if (gameplayOk && g_cfg.showDtBar && holdingYam) {

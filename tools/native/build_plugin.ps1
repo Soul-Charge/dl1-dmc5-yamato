@@ -15,6 +15,8 @@ $srcs = @(
     (Join-Path $here "config.cpp"),
     (Join-Path $here "yamato_progression.cpp"),
     (Join-Path $here "yamato_combat.cpp"),
+    (Join-Path $here "yamato_style.cpp"),
+    (Join-Path $here "yamato_style_ui.cpp"),
     (Join-Path $here "yamato_hud_dmc5.cpp"),
     (Join-Path $here "yamato_upgrade_ui.cpp"),
     (Join-Path $here "yamato_renderer.cpp"),

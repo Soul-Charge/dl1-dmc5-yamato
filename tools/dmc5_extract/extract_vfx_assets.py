@@ -83,6 +83,12 @@ VFX_TEXTURES: List[Tuple[str, str]] = [
     ("dt_noise_iam",      "UI/Mesh/ui1011/tex/DTNoise_IAM.tex.11"),
     ("dt_atos_fx",        "UI/MasterMaterial/tex/DT_ATOS.tex.11"),
     ("ui0007_iam",        "UI/GUI/ui0000/tex/ui0007_IAM.tex.11"),
+    # Phase 5 Authentic DMC5 Stylish Rank UI (ui1014.gui.270020 & SRT3_*.mesh/mdf2)
+    ("ui1014_iam",         "UI/GUI/ui1000/tex/ui1014_IAM.tex.11"),
+    ("sr_gradation_bm",    "UI/Mesh/ui1014/tex/SR_Gradation_BM.tex.11"),
+    ("sr_gauge_noise_iam", "UI/Mesh/ui1014/tex/GaugeNoise_IAM.tex.11"),
+    ("sr_ui_gage_alb",     "UI/Mesh/ui1004/tex/UI_gage_ALB.tex.11"),
+    ("sr_w_nrm",           "UI/Mesh/ui1005/tex/SR_w_NRM.tex.11"),
 ]
 
 # GPU bundle slots packed into dist/yamato_vfx_gpu.bin ("YFX1")
@@ -147,6 +153,10 @@ GPU_TEX_SLOTS: List[Tuple[str, Tuple[int, int]]] = [
     # 25-slot .bin still resolves every JCE slot exactly as before (its slot 25 is absent,
     # so YfxTextureTable::Get(25) returns nullptr -> safe procedural fallback).
     ("ui_blue_orb", (128, 128)),      # slot 25: Capcom DMC5 Blue Orb GUI icon (Premultiplied RGBA, ui_2020_06_IAM pat[72] tile4)
+    # Phase 5 Authentic DMC5 Stylish Rank UI (APPENDED at slots 26..28; zero shift to 0..25!)
+    ("ui_style_words", (1024, 1024)),       # slot 26: ui1014_IAM Premultiplied RGBA8 (7 rank wordmark titles)
+    ("ui_style_emblem_frame", (1024, 512)), # slot 27: 4x2 SRT3_{D..SSS} 3D metallic bevel frame atlas (Premul RGBA8)
+    ("ui_style_emblem_fill", (1024, 512)),  # slot 28: 4x2 SRT3_{D..SSS} liquid-flame inner fill atlas (Premul RGBA8)
 ]
 
 
@@ -265,6 +275,24 @@ def build_ui_derived_textures(tex_dir: Path) -> Dict[str, Any]:
         "format": "premultiplied_rgba8",
         "premul_clamped_channels": clamped_g,
     }
+
+    # 8. Slots 26..28: DMC5 Stylish Rank UI atlases (ui_style_words, ui_style_emblem_frame, ui_style_emblem_fill)
+    words_src_p = tex_dir / "ui1014_iam.png"
+    if words_src_p.is_file():
+        words_arr = np.array(Image.open(words_src_p).convert("RGBA"))
+        if words_arr.shape == (1024, 1024, 4):
+            words_premul, clamped_w = _clamp_premul(words_arr)
+            Image.fromarray(words_premul, mode="RGBA").save(tex_dir / "ui_style_words.png")
+            derived_meta["ui_style_words"] = {
+                "source": "UI/GUI/ui1000/tex/ui1014_IAM.tex.11",
+                "uvs": "UI/GUI/ui1000/tex/ui1014.uvs.7",
+                "size": [1024, 1024],
+                "format": "premultiplied_rgba8",
+                "premul_clamped_channels": clamped_w,
+            }
+    style_meta_p = OUT_ROOT / "raw_style" / "style_emblems_meta.json"
+    if style_meta_p.is_file():
+        derived_meta["style_emblems"] = json.loads(style_meta_p.read_text(encoding="utf-8"))
 
     return derived_meta
 

@@ -452,7 +452,15 @@ struct SfxBank {
     PolyAudioPool::SoundClip jceBurstStart, jceDashVanish, jceDarkVoid;
     PolyAudioPool::SoundClip jceSlashStorm, jceLandingSpark;
     PolyAudioPool::SoundClip jceSheathClick, jceGlassCrack, jceShatterFin;
+    // Classic default DMC5 Stylish Rank announcer voice clips (D..SSS, 2 variants each)
+    PolyAudioPool::SoundClip styleRank[7][2];
 } g_sfx;
+
+constexpr int kTagStyleAnnouncer = 804;
+double   g_styleAnnounceAt[8]    = {};
+int      g_styleLastAnnouncedRank = 0;
+uint32_t g_styleVarIdx[8]        = {};
+bool     g_styleActive            = false;
 
 std::atomic<ULONGLONG> g_lastOrbSfxTickMs{0};
 
@@ -513,8 +521,17 @@ void LoadAllSfx() {
     jceOk += loadOne("jce_sheath_click.wav",      g_sfx.jceSheathClick) ? 1 : 0;
     jceOk += loadOne("jce_glass_crack.wav",       g_sfx.jceGlassCrack) ? 1 : 0;
     jceOk += loadOne("jce_shatter_fin.wav",       g_sfx.jceShatterFin) ? 1 : 0;
-    LogMsg("PolyAudioPool initialized [%s]: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE WAVs)",
-           g_audio.GetBackendStatus(), ok, uiOptOk, jceOk);
+    static constexpr const char* kStyleSlugs[7] = {"d", "c", "b", "a", "s", "ss", "sss"};
+    int styleOk = 0;
+    for (int ri = 0; ri < 7; ++ri) {
+        for (int vi = 0; vi < 2; ++vi) {
+            char fname[64] = {};
+            std::snprintf(fname, sizeof(fname), "style_rank_%s_%02d.wav", kStyleSlugs[ri], vi);
+            styleOk += loadOne(fname, g_sfx.styleRank[ri][vi]) ? 1 : 0;
+        }
+    }
+    LogMsg("PolyAudioPool initialized [%s]: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE, +%d/14 Style WAVs)",
+           g_audio.GetBackendStatus(), ok, uiOptOk, jceOk, styleOk);
 
     // YamatoPortal runtime: reuse the exact same "<g_modDir>\sfx" narrow-char directory.
     char sfxDir[MAX_PATH] = {};
@@ -527,6 +544,34 @@ inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, f
     constexpr float kHeadroomMul = 0.62f;
     float vol = g_cfg.masterSfxVolume * std::min(1.0f, relVol) * kHeadroomMul;
     g_audio.Play(clip, vol, pitch, tag);
+}
+
+void ResetStyleAnnouncerState() {
+    g_audio.StopByTag(kTagStyleAnnouncer);
+    g_styleLastAnnouncedRank = 0;
+    for (int i = 0; i < 8; ++i) g_styleAnnounceAt[i] = 0.0;
+}
+
+void TryPlayStyleRankPromotion(int newRank, double nowSec) {
+    if (newRank < 1 || newRank > 7 || !g_styleActive) return;
+    const double lastAt = g_styleAnnounceAt[newRank];
+    if (newRank <= g_styleLastAnnouncedRank && lastAt > 0.0 && (nowSec - lastAt) < 2.5) {
+        return;
+    }
+    const int ri = newRank - 1;
+    const uint32_t pref = g_styleVarIdx[newRank] & 1u;
+    const PolyAudioPool::SoundClip* clip = nullptr;
+    if (!g_sfx.styleRank[ri][pref].pcmStereo.empty()) {
+        clip = &g_sfx.styleRank[ri][pref];
+        g_styleVarIdx[newRank] = pref ^ 1u;
+    } else if (!g_sfx.styleRank[ri][pref ^ 1u].pcmStereo.empty()) {
+        clip = &g_sfx.styleRank[ri][pref ^ 1u];
+    }
+    if (!clip) return;
+    g_audio.StopByTag(kTagStyleAnnouncer);
+    PlaySfx(*clip, 0.95f, 1.0f, kTagStyleAnnouncer);
+    g_styleAnnounceAt[newRank] = nowSec;
+    g_styleLastAnnouncedRank = newRank;
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,7 +1936,12 @@ bool IsDemolisherArmorTarget(void* enemy) {
     return IsDemolisherFamilyEnemy(enemy, logicRva, hudType, preset, modPreset);
 }
 
+using StyleMove = YamatoStyle::Move;
+YamatoStyle::Meter g_style;
+float g_styleLastHp = -1.0f;
+
 struct YamatoHitAttribRecord {
+    int styleRank = 0;
     double                              lastYamatoHitSec = 0.0;
     uintptr_t                           healthMod        = 0;
     YamatoProgression::EnemyOrbCategory category         = YamatoProgression::EnemyOrbCategory::BiterLow;
@@ -2122,11 +2172,12 @@ void ProbeLiveGatePureReadOnly(bool& outHasLocalPlayer, bool& outFadeOrMovieActi
     outFadeOrMovieActive = fadeActive || movieActive || playerCutscene;
 }
 
-void RecordYamatoHitAttribution(void* enemy, float hpBefore, float maxHp, double nowSec) {
+void RecordYamatoHitAttribution(void* enemy, float hpBefore, float maxHp, double nowSec, int styleRank) {
     if (!IsValidPtr(enemy) || IsEnemyDead(enemy) || hpBefore <= 0.01f) return;
     uintptr_t key = reinterpret_cast<uintptr_t>(enemy);
     uintptr_t hm  = SafeReadHealthModPtr(enemy);
     YamatoHitAttribRecord rec = BuildEnemyAttributionRecord(enemy, maxHp, nowSec);
+    rec.styleRank = styleRank;
 
     AcquireSRWLockExclusive(&g_killAttribLock);
     auto deadIt = g_awardedDeadEnemies.find(key);
@@ -2198,8 +2249,9 @@ void TryAwardYamatoKill(uintptr_t enemyKey, double nowSec, const char* source, b
     const bool   isNgPlus = IsNewGamePlusActiveSafe();
     const float  orbMul   = YamatoProgression::ComputeEnemyOrbMultiplier(
         rec.enemyLevel, isNgPlus, rec.category, rec.cachedMaxHp);
-    const int64_t redGain = YamatoProgression::ComputeScaledRedOrbsV3(
+    const int64_t baseRedGain = YamatoProgression::ComputeScaledRedOrbsV3(
         rec.baseRedOrbs, rec.enemyLevel, isNgPlus, rec.category, rec.cachedMaxHp);
+    const int64_t redGain = YamatoStyle::reward(baseRedGain, rec.styleRank);
 
     int32_t purpleGain = rec.basePurpleOrbs; // Strictly NO multiplier on Purple Orbs!
     if (rec.category == YamatoProgression::EnemyOrbCategory::Volatile &&
@@ -2213,12 +2265,13 @@ void TryAwardYamatoKill(uintptr_t enemyKey, double nowSec, const char* source, b
     YamatoProgression::AddOrbs(redGain, purpleGain, blueGain);
     YamatoCombat::PlayOrbGainSfx(purpleGain > 0 || blueGain > 0);
 
-    LogMsg("OrbKill[%s]: cat=%d eLv=%d ng+=%d mul=%.2f +%lld Red (base=%d) +%d Purple +%d Blue | EnemyKillProbe: ptr=%p hud=%d logic=0x%X preset='%s' mod='%s' loot='%s' skin='%s' mesh='%s' maxHP=%.0f",
+    LogMsg("OrbKill[%s]: cat=%d eLv=%d ng+=%d mul=%.2f style=%d +%lld Red (base=%d) +%d Purple +%d Blue | EnemyKillProbe: ptr=%p hud=%d logic=0x%X preset='%s' mod='%s' loot='%s' skin='%s' mesh='%s' maxHP=%.0f",
            source ? source : "?",
            static_cast<int>(rec.category),
            static_cast<int>(rec.enemyLevel),
            isNgPlus ? 1 : 0,
            static_cast<double>(orbMul),
+           rec.styleRank,
            static_cast<long long>(redGain),
            static_cast<int>(rec.baseRedOrbs),
            static_cast<int>(purpleGain),
@@ -2356,7 +2409,7 @@ float GetCurrentYamatoPanelDamage(void* weaponDesc) {
 // the plain registry lookup the actor is re-acquired through the SEH-guarded identity check
 // (ResolveJceCapturedEnemyFallback). Every internal resolve step repeats the full validation,
 // so the pointer can never become a stale/UAF reference.
-bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultiplier,
+bool ApplyCustomCutToEnemy(YamatoStyle::Cast styleCast, void* wmc, void* player, void* enemy, float dmgMultiplier,
                            bool fixedDamageMode, float fixedDamageAmount,
                            bool triggerRagdoll, float ragdollForce, float ragdollUpLift,
                            const Vec3& impulseOrigin, float dtRewardRunes,
@@ -2389,7 +2442,7 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
 
     // Pre-classify and record Yamato hit attribution BEFORE applying shockwave (zero dangling deref if killed)
     if (!wasDeadBefore) {
-        RecordYamatoHitAttribution(enemy, hpBefore, maxHp, nowSec);
+        RecordYamatoHitAttribution(enemy, hpBefore, maxHp, nowSec, g_styleActive ? g_style.rewardRank(styleCast) : 0);
     }
 
     // Verified 4-pipeline Legend multiplier cancellation (DL1 Steam 1.55):
@@ -2469,9 +2522,12 @@ bool ApplyCustomCutToEnemy(void* wmc, void* player, void* enemy, float dmgMultip
     // Immediate sync kill fallback (idempotent if Hook_TakeDamage already awarded; zero dangling deref if destroyed)
     if (!wasDeadBefore) {
         void* liveAfter = resolveLive(enemyId, enemyHm);
-        float hpAfter = 1.0f, maxHpAfter = maxHp;
+        float hpAfter = hpBefore, maxHpAfter = maxHp;
         bool deadNow = (liveAfter == nullptr) || IsEnemyDead(liveAfter) ||
                        (ReadEnemyHealth(liveAfter, hpAfter, maxHpAfter) && hpAfter <= 0.01f);
+        if (applied && g_styleActive && (deadNow || hpAfter < hpBefore)) {
+            g_style.hit(styleCast, enemyId);
+        }
         if (deadNow) {
             TryAwardYamatoKill(enemyId, nowSec, "sync_cut", true);
         }
@@ -2708,6 +2764,7 @@ struct JcePinnedRef {
 };
 
 struct JceController {
+    YamatoStyle::Cast styleCast = 0;
     JcePhase phase             = JcePhase::Idle;
     double   startSec          = 0.0;
     double   phaseStartSec     = 0.0;
@@ -3315,11 +3372,11 @@ static bool JceExecuteShatterSettlementBatch(void* wmc, void* player, bool final
         // The JCE sphere has no per-target landing point (the victim is frozen inside the
         // sphere), so no armor hit point is passed and the armor redirect uses the chest.
         const bool applied = finalStrike
-            ? ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+            ? ApplyCustomCutToEnemy(g_jce.styleCast, wmc, player, e, totalDmgMul, false, 0.0f,
                                     true, g_cfg.jceFinisherForce, 115.0f,
                                     g_jce.originWorld, 0.0f,
                                     ent.healthMod, /*allowUnregisteredFallback=*/true)
-            : ApplyCustomCutToEnemy(wmc, player, e, totalDmgMul, false, 0.0f,
+            : ApplyCustomCutToEnemy(g_jce.styleCast, wmc, player, e, totalDmgMul, false, 0.0f,
                                     false, 0.0f, 0.0f,
                                     g_jce.originWorld, 0.0f,
                                     ent.healthMod, /*allowUnregisteredFallback=*/true);
@@ -3495,6 +3552,7 @@ void UpdateJudgementCutEnd(void* wmc, void* player, double nowSec, float dt,
         JceClearCapturedEnemies(true);
         JceReleaseChargeShieldPins(true);
         g_jce.phase             = JcePhase::ChargeDomain;
+        g_jce.styleCast = g_style.begin(StyleMove::End);
         g_jce.startSec          = nowSec;
         g_jce.phaseStartSec     = nowSec;
         g_jce.originWorld       = pPos;
@@ -4079,6 +4137,7 @@ struct ScheduledCutPulse {
     float  dmgMul          = 0.5f;
     bool   isFinisherFinal = false; // Visual vignette + 45ms hitstop trigger ONLY (never triggers ragdoll!)
     float  impactForce     = 12.0f; // Vanilla DL1 animated small impact force (DamageType_Cut, upLift=0)
+    YamatoStyle::Cast styleCast = 0;
 };
 
 struct DelayedSlashWake {
@@ -4086,9 +4145,11 @@ struct DelayedSlashWake {
     Vec3   center    = {};
     float  radius    = 3.0f;
     float  dmgMul    = 0.35f;
+    YamatoStyle::Cast styleCast = 0;
 };
 
 struct YamatoSm {
+    YamatoStyle::Cast styleCast = 0;
     void*      lastWmc               = nullptr;
     YamatoMove move                  = YamatoMove::None;
     int        pingPongIai           = 10;    // alternates 10 (CH_RL) <-> 11 (CH_LR) for JC/JJC peek
@@ -4333,6 +4394,10 @@ void FireJudgementCut(void* wmc, void* player, double nowSec, bool isPerfect, bo
 
     const MoveSpec& spec = GetMoveSpec(nextMove);
     g_ymt.move           = nextMove;
+    const auto styleMove = isFinisher ? (isAir ? StyleMove::AirFinal : StyleMove::FinalCut)
+                         : isPerfect ? (isAir ? StyleMove::AirPerfect : StyleMove::Perfect)
+                                     : (isAir ? StyleMove::AirCut : StyleMove::Cut);
+    g_ymt.styleCast = g_style.begin(styleMove);
     g_ymt.moveStartSec   = nowSec;
     g_ymt.moveEndSec     = nowSec + spec.moveEndMs * 0.001;
 
@@ -4485,7 +4550,7 @@ void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
             for (int p = 0; p < nHits; ++p) {
                 float w = (nHits == 3) ? kCycleWeights[p] : (1.0f / float(nHits));
                 float impForce = (p == nHits - 1) ? 18.0f : 10.0f;
-                g_ymt.cutPulses.push_back({t0 + double(p) * stepSec, center, r, tot * w, false, impForce});
+                g_ymt.cutPulses.push_back({t0 + double(p) * stepSec, center, r, tot * w, false, impForce, g_ymt.styleCast});
             }
             static uint32_t s_sphereSeed = 100u;
             g_ymt.activeSpheres.push_back({center, r, 0.0f, 0.74f, 0, ++s_sphereSeed, 0});
@@ -4511,7 +4576,7 @@ void ProcessPendingJcStages(void* wmc, void* player, double nowSec) {
                 bool isLast   = (p == nHits - 1);
                 bool finFinal = isFinisher && isLast;
                 float impForce = isLast ? (isFinisher ? 22.0f : 18.0f) : 8.0f;
-                g_ymt.cutPulses.push_back({t0 + double(p) * stepSec, center, r, tot * w, finFinal, impForce});
+                g_ymt.cutPulses.push_back({t0 + double(p) * stepSec, center, r, tot * w, finFinal, impForce, g_ymt.styleCast});
             }
             if (isFinisher) {
                 g_ymt.jcShatterPending = true;
@@ -4575,7 +4640,7 @@ void ExecuteArcSlashDamage(void* wmc, void* player, float range, float cosHalfCo
             if (d > range) continue;
             if (d > 0.65f && VDot(VMul(toE, 1.0f / d), flatFwd) < cosHalfCone) continue;
 
-            ApplyCustomCutToEnemy(wmc, player, e, dmgMul, false, 0.0f, false, 28.0f, 0.0f, pPos, g_cfg.dtGainHitSlash);
+            ApplyCustomCutToEnemy(g_ymt.styleCast, wmc, player, e, dmgMul, false, 0.0f, false, 28.0f, 0.0f, pPos, g_cfg.dtGainHitSlash);
         }
     }
     FreeTtlVec(hits);
@@ -4709,6 +4774,7 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     if (onGroundCoyote && shiftDown && wDown && rapidReady) {
         const MoveSpec& sp = GetMoveSpec(YamatoMove::RapidSlash);
         g_ymt.move         = YamatoMove::RapidSlash;
+        g_ymt.styleCast = g_style.begin(StyleMove::Rapid);
         g_ymt.moveStartSec = nowSec;
         g_ymt.moveEndSec   = nowSec + sp.moveEndMs * 0.001;
         TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
@@ -4771,6 +4837,7 @@ void StartMeleeMove(void* wmc, void* player, double nowSec, bool wDown,
     //    JC [583.3, 1383.3]ms, Noto +DT.
     const MoveSpec& sp  = GetMoveSpec(YamatoMove::IaiSlash);
     g_ymt.move          = YamatoMove::IaiSlash;
+    g_ymt.styleCast = g_style.begin(onGround ? StyleMove::Iai : StyleMove::AirIai);
     g_ymt.moveStartSec  = nowSec;
     g_ymt.moveEndSec    = nowSec + sp.moveEndMs * 0.001;
     TriggerWmcSlot(wmc, 1 /*LR forehand Iai draw*/, 0.28f, 1.18f);
@@ -4951,6 +5018,7 @@ enum class BladeState {
 };
 
 struct ActiveMirageBlade {
+    YamatoStyle::Cast styleCast = 0;
     BladeState state         = BladeState::Condensing;
     Vec3       pos           = {};
     Vec3       prevPos       = {};
@@ -4981,6 +5049,7 @@ struct ActiveMirageBlade {
 };
 
 struct HeavyRainEmitter {
+    YamatoStyle::Cast styleCast = 0;
     bool      active         = false;
     Vec3      centerGround   = {};
     void*     primaryEnemy   = nullptr;
@@ -4991,6 +5060,7 @@ struct HeavyRainEmitter {
 };
 
 struct MirageCtrl {
+    YamatoStyle::Cast spiralCast = 0;
     bool   rmbHeld                 = false;
     bool   rmbPressedWithBackToFwd = false;
     double rmbPressedAtSec         = 0.0;
@@ -5029,6 +5099,7 @@ void SpawnSingleMirageBlade(void* player, double nowSec) {
     }
 
     ActiveMirageBlade b{};
+    b.styleCast = g_style.begin(StyleMove::Shot);
     b.state       = BladeState::Condensing;
     b.pos         = spawnPos;
     b.prevPos     = spawnPos;
@@ -5078,7 +5149,7 @@ void TriggerSpiralInitialStagger(void* wmc, void* player, const Vec3& pPos) {
             if (!GetActorPos(e, ep)) continue;
             if (std::fabs(ep.y - pPos.y) > 2.4f) continue;
             if (std::hypot(ep.x - pPos.x, ep.z - pPos.z) > 1.85f) continue;
-            ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, staggerDmg,
+            ApplyCustomCutToEnemy(g_mirage.spiralCast, wmc, player, e, 1.0f, true, staggerDmg,
                                   false, 24.0f, 0.0f, pPos, g_cfg.dtGainHitMirage);
         }
     }
@@ -5097,6 +5168,7 @@ bool CastSpiralBlades(void* wmc, void* player, double nowSec, bool holdUntilRele
     Vec3 pPos{};
     if (!GetActorPos(player, pPos)) return false;
     const float spiralMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillSpiral);
+    g_mirage.spiralCast = g_style.begin(StyleMove::Spiral);
     for (int i = 0; i < 8; ++i) {
         float ang = (float(i) / 8.0f) * 6.2831853f;
         ActiveMirageBlade b{};
@@ -5113,6 +5185,7 @@ bool CastSpiralBlades(void* wmc, void* player, double nowSec, bool holdUntilRele
         b.hitsLeft    = std::max(1, g_cfg.spiralHitsPerBlade);
         b.dmgMul      = spiralMul;
         b.skillIdx    = YamatoProgression::kSkillSpiral;
+        b.styleCast = g_mirage.spiralCast;
         b.waitForRmbRelease = holdUntilRelease;
         g_mirage.blades.push_back(b);
     }
@@ -5154,6 +5227,7 @@ bool CastBlisteringBlades(void* player, double nowSec, bool holdUntilRelease = f
     // 8 blades in a 4x2 "/ \" diagonal formation (narrow at top, wide at bottom),
     // fired strictly top -> bottom and left -> right (i=0 top-left .. i=7 bottom-right).
     const float blisterMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillBlistering);
+    const auto cast = g_style.begin(StyleMove::Blister);
     for (int i = 0; i < 8; ++i) {
         int   row  = i / 2;                       // 0 = top row .. 3 = bottom row
         float side = (i % 2 == 0) ? -1.0f : 1.0f; // even = left, odd = right
@@ -5186,6 +5260,7 @@ bool CastBlisteringBlades(void* player, double nowSec, bool holdUntilRelease = f
         b.speed       = g_cfg.mirageProjectileSpeed * 1.12f;
         b.dmgMul      = blisterMul;
         b.skillIdx    = YamatoProgression::kSkillBlistering;
+        b.styleCast = cast;
         b.waitForRmbRelease = holdUntilRelease;
         g_mirage.blades.push_back(b);
     }
@@ -5215,6 +5290,7 @@ void CastStormBlades(void* player, double nowSec) {
     }
 
     const float stormMul = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillStorm);
+    const auto cast = g_style.begin(StyleMove::Storm);
     for (int i = 0; i < 6; ++i) {
         float ang = (float(i) / 6.0f) * 6.2831853f;
         Vec3 radial = {std::cos(ang) * g_cfg.stormRingRadius, 0.0f, std::sin(ang) * g_cfg.stormRingRadius};
@@ -5235,6 +5311,7 @@ void CastStormBlades(void* player, double nowSec) {
         b.speed        = 28.0f;
         b.dmgMul       = stormMul;
         b.skillIdx     = YamatoProgression::kSkillStorm;
+        b.styleCast = cast;
         g_mirage.blades.push_back(b);
     }
     PlaySfx(g_sfx.stormAppear, 0.80f);
@@ -5262,6 +5339,7 @@ void CastHeavyRainBlades(void* player, double nowSec) {
     }
 
     g_mirage.rain.active         = true;
+    g_mirage.rain.styleCast = g_style.begin(StyleMove::Rain);
     g_mirage.rain.centerGround   = groundPt;
     g_mirage.rain.primaryEnemy   = tgt;
     g_mirage.rain.primaryEnemyHm = tgt ? SafeReadHealthModPtr(tgt) : 0;
@@ -5464,6 +5542,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
         b.speed       = 42.0f;
         b.dmgMul      = YamatoProgression::GetMirageSkillDamageMul(YamatoProgression::kSkillHeavyRain);
         b.skillIdx    = YamatoProgression::kSkillHeavyRain;
+        b.styleCast = g_mirage.rain.styleCast;
         g_mirage.blades.push_back(b);
 
         g_mirage.rain.spawned += 1;
@@ -5643,7 +5722,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         float spiralDmg = YamatoProgression::GetCurrentMirageBaseDamage() * b.dmgMul;
                         // The orbiting blade position IS the landing point of this cut, so the
                         // per-part armor can pick head / chest / abdomen from the blade height.
-                        ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, spiralDmg,
+                        ApplyCustomCutToEnemy(b.styleCast, wmc, player, e, 1.0f, true, spiralDmg,
                                               false, 22.0f, 0.0f, pPos, g_cfg.dtGainHitMirage,
                                               0, false, &b.pos);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek);
@@ -5835,7 +5914,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         // Storm Blades: launch zombie straight into sky in full Ragdoll!
                         Vec3 flatFwd = VNorm({camFwd.x, 0.0f, camFwd.z}, {0, 0, 1});
                         Vec3 vertOrig = {ep.x + flatFwd.x * 0.05f, ep.y - 2.50f, ep.z + flatFwd.z * 0.05f};
-                        ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
+                        ApplyCustomCutToEnemy(b.styleCast, wmc, player, e, 1.0f, true, bladeDmg,
                                               true, g_cfg.stormLaunchForce, 3.5f, vertOrig, g_cfg.dtGainHitMirage,
                                               0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
@@ -5854,7 +5933,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         // Heavy Rain: once per enemy per blade -> fixed damage (2.0x M) + 2.8s Pinning / Time-Freeze!
                         if (b.hitCooldowns.find(ek) != b.hitCooldowns.end()) continue;
                         b.hitCooldowns[ek] = nowSec;
-                        ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
+                        ApplyCustomCutToEnemy(b.styleCast, wmc, player, e, 1.0f, true, bladeDmg,
                                               false, 0.0f, 0.0f, b.pos, g_cfg.dtGainHitMirage,
                                               0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
@@ -5871,7 +5950,7 @@ void UpdateMirageBlades(void* wmc, void* player, double nowSec, float dt) {
                         // Single (1.0x M) / Blistering (8.5x M): fixed damage + stick visibly on chest until timeout or IsDead()!
                         // Blistering adds a heavy stagger knockback (48.0f) instead of the light 18.0f flinch.
                         const float hitForce = (b.skillIdx == YamatoProgression::kSkillBlistering) ? 48.0f : 18.0f;
-                        ApplyCustomCutToEnemy(wmc, player, e, 1.0f, true, bladeDmg,
+                        ApplyCustomCutToEnemy(b.styleCast, wmc, player, e, 1.0f, true, bladeDmg,
                                               false, hitForce, 0.0f, b.prevPos, g_cfg.dtGainHitMirage,
                                               0, false, &cand.hitPt);
                         void* liveAfter = ResolveLiveRegisteredHumanAi(ek, eHm);
@@ -6474,6 +6553,10 @@ void InvalidateWmcWeaponCache(void* wmc, const char* reason, bool resetActiveAtt
 // any potentially destroyed old-level objects (prevents UAF on Level OnDestroy / map teleport / respawn).
 void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newPlayer,
                                 void* prevLevel, void* newLevel) {
+    g_style.reset();
+    ResetStyleAnnouncerState();
+    g_styleActive = false;
+    g_styleLastHp = -1.0f;
     if (g_jcStressActive) {
         bool unused = false;
         TickJcStress(0, false, unused);
@@ -6657,6 +6740,9 @@ void TickCombatFrame() {
                 char diagKey[128] = {};
                 QueryActiveSaveSlotKey(diagKey, sizeof(diagKey), true);
                 YamatoProgression::SetActiveSaveSlot(saveKey);
+                g_style.reset();
+                ResetStyleAnnouncerState();
+                g_styleLastHp = -1.0f;
                 // SetActiveSaveSlot loads the new DT cap; clamp here on the same frame
                 // so a high-DT slot can never overflow a low-DT slot during transition.
                 YamatoCombat::SyncDtCapFromProgression(false);
@@ -6767,6 +6853,35 @@ void TickCombatFrame() {
         TryPollPresetQueue(nowSec);
     }
     bool appActive = (fgOk || (g_cfg.enableTestPresetPlayback && g_presetPlayer.active)) && !menuBlocked;
+    g_styleActive = holding && readOk && appActive && !g_state.inCutsceneOrFreeze &&
+                    !g_upgradeUiOpen.load(std::memory_order_acquire) && !YamatoRenderer::IsMenuOpen();
+    if (!hasPlayerPtr || mainMenuActive || (!holding && !menuBlocked)) {
+        g_style.reset();
+        ResetStyleAnnouncerState();
+    }
+    if (!g_styleActive) {
+        g_styleLastHp = -1.0f;
+    } else {
+        // Sample actual HP before DT recovery. Blocked damage never costs a rank.
+        float hp = 0;
+        if (ReadPlayerHealthSafe(player, hp)) {
+            if (hp <= 0.01f) {
+                g_style.reset();
+                ResetStyleAnnouncerState();
+                g_styleActive = false;
+            } else if (g_styleLastHp > hp + 0.01f) {
+                g_style.hurt();
+                g_styleLastAnnouncedRank = g_style.rank();
+            }
+            g_styleLastHp = hp;
+        }
+        // The locked cinematic lasts longer than the three-second grace period.
+        // Charging is cancellable and must not let players park the meter.
+        if (!IsJcePlayerMoveLocked() || g_jce.phase == JcePhase::ChargeDomain)
+            g_style.tick(dt);
+        if (g_style.score() == 0 && g_styleLastAnnouncedRank != 0)
+            ResetStyleAnnouncerState();
+    }
     if (g_jcStressActive && !(holding && readOk && appActive && fgOk)) {
         bool unused = false;
         TickJcStress(nowSec, false, unused);
@@ -7068,7 +7183,7 @@ void TickCombatFrame() {
                 static constexpr float kWakeFracs[3] = {0.20f, 0.48f, 0.76f};
                 while (g_ymt.rapidWakeStage < 3 &&
                        traveled >= g_ymt.rapidDashTargetDist * kWakeFracs[g_ymt.rapidWakeStage]) {
-                    g_ymt.slashWakes.push_back({nowSec + 0.14, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.20f});
+                    g_ymt.slashWakes.push_back({nowSec + 0.14, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.20f, g_ymt.styleCast});
                     ++g_ymt.rapidWakeStage;
                 }
 
@@ -7090,7 +7205,7 @@ void TickCombatFrame() {
                         ExecuteArcSlashDamage(wmc, player, 3.8f, -0.2f, g_cfg.rapidSlashDamageMul * 0.30f);
                     }
                     if (g_ymt.rapidWakeStage == 0 && traveled >= 0.9f) {
-                        g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.25f});
+                        g_ymt.slashWakes.push_back({nowSec + 0.12, pPos, 2.4f, g_cfg.rapidSlashDamageMul * 0.25f, g_ymt.styleCast});
                         g_ymt.rapidWakeStage = 1;
                     }
                     LogMsg("Yamato RapidSlash END: traveled=%.1f/%.1fm reason=%s onGnd=%d airFrames=%d",
@@ -7190,6 +7305,7 @@ void TickCombatFrame() {
                 QueueHiltProbeLog("Noto", GetMoveSpec(g_ymt.move).name);
             }
             AddDevilTrigger(g_ymt.notoRewardRunes, true);
+            if (g_styleActive && g_ymt.notoIsFull) g_style.sheath(g_ymt.styleCast);
             LogMsg("Noto sheath click (%s): +%.2f DT -> %.2f/%.0f",
                    g_ymt.notoIsFull ? "FULL" : "SHORT", g_ymt.notoRewardRunes,
                    g_state.dtCurrentRunes, static_cast<float>(g_cfg.dtMaxRunes));
@@ -7279,7 +7395,7 @@ void TickCombatFrame() {
                         // The JC sphere pulse has no blade contact point, so the armor redirect
                         // uses the chest.
                         Vec3 orig = {cp.center.x, ep.y, cp.center.z};
-                        ApplyCustomCutToEnemy(wmc, player, e, cp.dmgMul, false, 0.0f,
+                        ApplyCustomCutToEnemy(cp.styleCast, wmc, player, e, cp.dmgMul, false, 0.0f,
                                               false, cp.impactForce, 0.0f,
                                               orig, g_cfg.dtGainHitSlash * 0.4f);
                     }
@@ -7309,7 +7425,7 @@ void TickCombatFrame() {
                     for (uint32_t k = 0; k < hits.count; ++k) {
                         void* e = hits.data[k];
                         if (!IsValidPtr(e) || e == player || IsEnemyDead(e) || !IsHostileToPlayer(player, e)) continue;
-                        ApplyCustomCutToEnemy(wmc, player, e, wk.dmgMul, false, 0.0f,
+                        ApplyCustomCutToEnemy(wk.styleCast, wmc, player, e, wk.dmgMul, false, 0.0f,
                                               false, 12.0f, 0.0f, wk.center, g_cfg.dtGainHitSlash * 0.5f);
                     }
                 }
@@ -7340,6 +7456,12 @@ void TickCombatFrame() {
     UpdatePinnedEnemies(nowSec, dt);
     UpdateMirageBlades(wmc, player, nowSec, dt);
     UpdateYamatoKillAttributionWindow(nowSec);
+    if (g_styleActive) {
+        const int promo = g_style.takePromotion();
+        if (promo > 0) TryPlayStyleRankPromotion(promo, nowSec);
+    } else {
+        (void)g_style.takePromotion();
+    }
 
     // Build thread-safe render snapshot
     RenderFrameSnapshot snap{};
@@ -7360,6 +7482,7 @@ void TickCombatFrame() {
     snap.survivorOrbMul      = g_state.survivorOrbMul;
     snap.dtMaxRunes          = g_cfg.dtMaxRunes;
     snap.dtCurrentRunes      = g_state.dtCurrentRunes;
+    snap.style = g_style.view();
     snap.dtFlashTimer        = g_state.dtFlashTimer;
 
     g_state.hasValidWorldCamera = snap.hasCamera;
