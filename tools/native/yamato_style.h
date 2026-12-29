@@ -8,7 +8,8 @@ struct View {
     int rank = 0;
     float fill = 0, flash = 0, alpha = 0;
 };
-inline constexpr int thresholds[] = {0,50,150,300,500,800,1200,1700};
+inline constexpr int thresholds[] = {0, 100, 280, 540, 900, 1400, 2100, 3000};
+inline constexpr int kMaxPoints = 3400;
 inline constexpr int percent[] = {100,105,110,120,130,150,175,200};
 int64_t reward(int64_t red, int rank);
 
@@ -34,7 +35,7 @@ private:
     struct Action {
         Cast id = 0;
         MoveDef def{};
-        std::array<uintptr_t, 4> targets{};
+        std::array<uintptr_t, 3> targets{};
         int count = 0, gain = 0, initialRank = -1;
         bool sheathed = false;
     };

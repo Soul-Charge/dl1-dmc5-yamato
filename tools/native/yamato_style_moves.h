@@ -26,16 +26,16 @@ inline constexpr MoveDef moves[] = {
     {Move::Rapid, Family::Dash, 80},
     {Move::Cut, Family::Dimension, 70},
     {Move::AirCut, Family::Dimension, 90, true},
-    {Move::Perfect, Family::Precision, 130, false, true},
-    {Move::AirPerfect, Family::Precision, 130, true, true},
-    {Move::FinalCut, Family::Precision, 200, false, true, true},
-    {Move::AirFinal, Family::Precision, 200, true, true, true},
+    {Move::Perfect, Family::Precision, 105, false, true},
+    {Move::AirPerfect, Family::Precision, 105, true, true},
+    {Move::FinalCut, Family::Precision, 150, false, true, true},
+    {Move::AirFinal, Family::Precision, 150, true, true, true},
     {Move::Shot, Family::Mirage, 20},
     {Move::Spiral, Family::Mirage, 20},
     {Move::Blister, Family::Mirage, 20},
     {Move::Storm, Family::Mirage, 20},
     {Move::Rain, Family::Mirage, 20},
-    {Move::End, Family::Ultimate, 250}
+    {Move::End, Family::Ultimate, 200}
 };
 constexpr bool validRegistry() {
     if (sizeof(moves)/sizeof(*moves) != unsigned(Move::Count)) return false;

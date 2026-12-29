@@ -22,7 +22,7 @@ View Meter::view() const {
     const int r = rank();
     const float fill = r == 7 ? 1.f :
         float(points - thresholds[r]) / (thresholds[r+1] - thresholds[r]);
-    return {r, fill, float(flash / .36), points ? float(std::min(1., 10.-idle)) : 0.f};
+    return {r, fill, float(flash / .36), points ? float(std::min(1., 8. - idle)) : 0.f};
 }
 
 Cast Meter::begin(MoveDef def) {
@@ -46,7 +46,7 @@ int Meter::takePromotion() {
 void Meter::add(int delta) {
     if (delta <= 0) return;
     const int before = rank();
-    points = std::min(2000, points + delta);
+    points = std::min(kMaxPoints, points + delta);
     idle = drain = 0;
     const int after = rank();
     if (after > before) {
@@ -70,14 +70,16 @@ void Meter::hit(Cast id, uintptr_t target) {
     for (int i=0; i<a.count; ++i) if (a.targets[i]==target) return;
     a.targets[a.count++] = target;
     if (a.count > 1) {
-        add(a.gain / 10); // At most three extra targets, never per pulse.
+        add(a.gain / 20); // At most two extra targets (+10%), never per pulse.
         return;
     }
     const auto& d = a.def;
     int repeats = 0;
     for (int i=0; i<used; ++i) if (history[i].id == d.id) ++repeats;
-    constexpr int weight[] = {100,50,20,0};
-    int scale = d.precision ? 100 : weight[std::min(3,repeats)];
+    constexpr int normalWeight[]    = {100, 40, 15, 0};
+    constexpr int precisionWeight[] = {100, 65, 35, 10};
+    const int idx = std::min(3, repeats);
+    const int scale = d.precision ? precisionWeight[idx] : normalWeight[idx];
     int bonus = 0;
     int depth = d.chain && d.stage == 1 ? 1 : 0;
     if (used && idle <= 3.) {
@@ -108,7 +110,7 @@ void Meter::sheath(Cast id) {
     auto& a = actions[id % actions.size()];
     if (id <= retired || a.id != id || a.sheathed || !a.gain) return;
     a.sheathed = true;
-    add(std::min(50, a.gain));
+    add(std::min(30, a.gain / 2));
 }
 
 void Meter::hurt() {
@@ -126,13 +128,26 @@ void Meter::hurt() {
 
 void Meter::tick(double seconds) {
     if (seconds <= 0 || !used) return;
-    flash = std::max(0., flash-seconds);
-    idle += seconds;
-    if (idle >= 10.) { reset(); return; }
-    if (idle > 3.) {
-        drain += std::min(seconds, idle-3.) * 120.;
-        points = std::max(0, points-int(drain));
-        drain -= int(drain);
+    flash = std::max(0., flash - seconds);
+    constexpr double graceByRank[8] = {2.5, 2.5, 2.5, 2.0, 2.0, 1.4, 1.4, 1.0};
+    constexpr double rateByRank[8]  = {80., 90., 110., 130., 170., 230., 310., 400.};
+    double rem = seconds;
+    while (rem > 0 && used) {
+        const double step = std::min(rem, 0.05);
+        rem -= step;
+        idle += step;
+        if (idle >= 8.) { reset(); return; }
+        const int r = rank();
+        const double g = graceByRank[r];
+        if (idle > g) {
+            const double active = std::min(step, idle - g);
+            drain += active * rateByRank[r];
+            const int drop = int(drain);
+            if (drop > 0) {
+                points = std::max(0, points - drop);
+                drain -= drop;
+            }
+        }
     }
 }
 }
