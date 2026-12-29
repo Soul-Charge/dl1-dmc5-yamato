@@ -28,6 +28,7 @@ public:
     void reset();
     int score() const { return points; }
     int rank() const;
+    int takePromotion();
     View view() const;
 private:
     struct Action {
@@ -41,6 +42,7 @@ private:
     std::array<MoveDef, 8> history{};
     int used = 0, points = 0;
     int chainDepth = 0;
+    int pendingPromotion = 0;
     Cast serial = 0, retired = 0;
     double idle = 0, flash = 0, drain = 0;
     void add(int delta);

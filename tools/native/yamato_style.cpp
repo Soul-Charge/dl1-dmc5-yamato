@@ -33,8 +33,14 @@ Cast Meter::begin(MoveDef def) {
 
 void Meter::reset() {
     retired = serial;
-    used = points = chainDepth = 0;
+    used = points = chainDepth = pendingPromotion = 0;
     idle = flash = drain = 0;
+}
+
+int Meter::takePromotion() {
+    const int p = pendingPromotion;
+    pendingPromotion = 0;
+    return p;
 }
 
 void Meter::add(int delta) {
@@ -42,7 +48,11 @@ void Meter::add(int delta) {
     const int before = rank();
     points = std::min(2000, points + delta);
     idle = drain = 0;
-    if (rank() > before) flash = .36;
+    const int after = rank();
+    if (after > before) {
+        flash = .36;
+        pendingPromotion = std::max(pendingPromotion, after);
+    }
 }
 
 // All victims of one attack share the rank before its first contact.
@@ -106,6 +116,7 @@ void Meter::hurt() {
     const int r = rank();
     points = thresholds[std::max(0,r-2)];
     flash = 0;
+    pendingPromotion = 0;
     // Taking damage must not retire an attack still in flight.
     if (!points) {
         used = 0;

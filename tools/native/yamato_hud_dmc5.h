@@ -79,8 +79,12 @@ enum YfxUiSlot : int {
     // Slot 25 is the appended tail slot (slots 22..24 stay the legacy JCE textures); an older
     // 25-slot .bin simply has no slot 25, so YfxTextureTable::Get(25) returns nullptr and
     // callers keep their procedural fallback.
-    YFX_UI_BLUE_ORB        = 25, // 128x128 Premul RGBA (ui_2020_06_IAM pat[72] tile4)
-    YFX_TOTAL_TEX_COUNT    = 26  // highest defined UI slot index + 1 (slots 0..25)
+    YFX_UI_BLUE_ORB           = 25, // 128x128 Premul RGBA (ui_2020_06_IAM pat[72] tile4)
+    // Authentic DMC5 Stylish Rank UI atlases (appended at 26..28; zero shift to slots 0..25):
+    YFX_UI_STYLE_WORDS        = 26, // 1024x1024 Premul RGBA (ui1014_IAM wordmark titles)
+    YFX_UI_STYLE_EMBLEM_FRAME = 27, // 1024x512 Premul RGBA (4x2 SRT3_{D..SSS} metallic bevel frame)
+    YFX_UI_STYLE_EMBLEM_FILL  = 28, // 1024x512 Premul RGBA (4x2 SRT3_{D..SSS} liquid-flame inner fill)
+    YFX_TOTAL_TEX_COUNT       = 29  // highest defined UI slot index + 1 (slots 0..28)
 };
 
 // Formatting & string conversion utilities

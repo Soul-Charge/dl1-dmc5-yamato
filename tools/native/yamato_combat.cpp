@@ -452,7 +452,15 @@ struct SfxBank {
     PolyAudioPool::SoundClip jceBurstStart, jceDashVanish, jceDarkVoid;
     PolyAudioPool::SoundClip jceSlashStorm, jceLandingSpark;
     PolyAudioPool::SoundClip jceSheathClick, jceGlassCrack, jceShatterFin;
+    // Classic default DMC5 Stylish Rank announcer voice clips (D..SSS, 2 variants each)
+    PolyAudioPool::SoundClip styleRank[7][2];
 } g_sfx;
+
+constexpr int kTagStyleAnnouncer = 804;
+double   g_styleAnnounceAt[8]    = {};
+int      g_styleLastAnnouncedRank = 0;
+uint32_t g_styleVarIdx[8]        = {};
+bool     g_styleActive            = false;
 
 std::atomic<ULONGLONG> g_lastOrbSfxTickMs{0};
 
@@ -513,8 +521,17 @@ void LoadAllSfx() {
     jceOk += loadOne("jce_sheath_click.wav",      g_sfx.jceSheathClick) ? 1 : 0;
     jceOk += loadOne("jce_glass_crack.wav",       g_sfx.jceGlassCrack) ? 1 : 0;
     jceOk += loadOne("jce_shatter_fin.wav",       g_sfx.jceShatterFin) ? 1 : 0;
-    LogMsg("PolyAudioPool initialized [%s]: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE WAVs)",
-           g_audio.GetBackendStatus(), ok, uiOptOk, jceOk);
+    static constexpr const char* kStyleSlugs[7] = {"d", "c", "b", "a", "s", "ss", "sss"};
+    int styleOk = 0;
+    for (int ri = 0; ri < 7; ++ri) {
+        for (int vi = 0; vi < 2; ++vi) {
+            char fname[64] = {};
+            std::snprintf(fname, sizeof(fname), "style_rank_%s_%02d.wav", kStyleSlugs[ri], vi);
+            styleOk += loadOne(fname, g_sfx.styleRank[ri][vi]) ? 1 : 0;
+        }
+    }
+    LogMsg("PolyAudioPool initialized [%s]: %d/28 Vergil SFX WAVs loaded (+%d/5 UI/Orb, +%d/11 JCE, +%d/14 Style WAVs)",
+           g_audio.GetBackendStatus(), ok, uiOptOk, jceOk, styleOk);
 
     // YamatoPortal runtime: reuse the exact same "<g_modDir>\sfx" narrow-char directory.
     char sfxDir[MAX_PATH] = {};
@@ -527,6 +544,34 @@ inline void PlaySfx(const PolyAudioPool::SoundClip& clip, float relVol = 1.0f, f
     constexpr float kHeadroomMul = 0.62f;
     float vol = g_cfg.masterSfxVolume * std::min(1.0f, relVol) * kHeadroomMul;
     g_audio.Play(clip, vol, pitch, tag);
+}
+
+void ResetStyleAnnouncerState() {
+    g_audio.StopByTag(kTagStyleAnnouncer);
+    g_styleLastAnnouncedRank = 0;
+    for (int i = 0; i < 8; ++i) g_styleAnnounceAt[i] = 0.0;
+}
+
+void TryPlayStyleRankPromotion(int newRank, double nowSec) {
+    if (newRank < 1 || newRank > 7 || !g_styleActive) return;
+    const double lastAt = g_styleAnnounceAt[newRank];
+    if (newRank <= g_styleLastAnnouncedRank && lastAt > 0.0 && (nowSec - lastAt) < 2.5) {
+        return;
+    }
+    const int ri = newRank - 1;
+    const uint32_t pref = g_styleVarIdx[newRank] & 1u;
+    const PolyAudioPool::SoundClip* clip = nullptr;
+    if (!g_sfx.styleRank[ri][pref].pcmStereo.empty()) {
+        clip = &g_sfx.styleRank[ri][pref];
+        g_styleVarIdx[newRank] = pref ^ 1u;
+    } else if (!g_sfx.styleRank[ri][pref ^ 1u].pcmStereo.empty()) {
+        clip = &g_sfx.styleRank[ri][pref ^ 1u];
+    }
+    if (!clip) return;
+    g_audio.StopByTag(kTagStyleAnnouncer);
+    PlaySfx(*clip, 0.95f, 1.0f, kTagStyleAnnouncer);
+    g_styleAnnounceAt[newRank] = nowSec;
+    g_styleLastAnnouncedRank = newRank;
 }
 
 // ---------------------------------------------------------------------------
@@ -1893,7 +1938,6 @@ bool IsDemolisherArmorTarget(void* enemy) {
 
 using StyleMove = YamatoStyle::Move;
 YamatoStyle::Meter g_style;
-bool g_styleActive = false;
 float g_styleLastHp = -1.0f;
 
 struct YamatoHitAttribRecord {
@@ -6510,6 +6554,7 @@ void InvalidateWmcWeaponCache(void* wmc, const char* reason, bool resetActiveAtt
 void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newPlayer,
                                 void* prevLevel, void* newLevel) {
     g_style.reset();
+    ResetStyleAnnouncerState();
     g_styleActive = false;
     g_styleLastHp = -1.0f;
     if (g_jcStressActive) {
@@ -6696,6 +6741,7 @@ void TickCombatFrame() {
                 QueryActiveSaveSlotKey(diagKey, sizeof(diagKey), true);
                 YamatoProgression::SetActiveSaveSlot(saveKey);
                 g_style.reset();
+                ResetStyleAnnouncerState();
                 g_styleLastHp = -1.0f;
                 // SetActiveSaveSlot loads the new DT cap; clamp here on the same frame
                 // so a high-DT slot can never overflow a low-DT slot during transition.
@@ -6809,7 +6855,10 @@ void TickCombatFrame() {
     bool appActive = (fgOk || (g_cfg.enableTestPresetPlayback && g_presetPlayer.active)) && !menuBlocked;
     g_styleActive = holding && readOk && appActive && !g_state.inCutsceneOrFreeze &&
                     !g_upgradeUiOpen.load(std::memory_order_acquire) && !YamatoRenderer::IsMenuOpen();
-    if (!hasPlayerPtr || mainMenuActive || (!holding && !menuBlocked)) g_style.reset();
+    if (!hasPlayerPtr || mainMenuActive || (!holding && !menuBlocked)) {
+        g_style.reset();
+        ResetStyleAnnouncerState();
+    }
     if (!g_styleActive) {
         g_styleLastHp = -1.0f;
     } else {
@@ -6818,9 +6867,11 @@ void TickCombatFrame() {
         if (ReadPlayerHealthSafe(player, hp)) {
             if (hp <= 0.01f) {
                 g_style.reset();
+                ResetStyleAnnouncerState();
                 g_styleActive = false;
             } else if (g_styleLastHp > hp + 0.01f) {
                 g_style.hurt();
+                g_styleLastAnnouncedRank = g_style.rank();
             }
             g_styleLastHp = hp;
         }
@@ -6828,6 +6879,8 @@ void TickCombatFrame() {
         // Charging is cancellable and must not let players park the meter.
         if (!IsJcePlayerMoveLocked() || g_jce.phase == JcePhase::ChargeDomain)
             g_style.tick(dt);
+        if (g_style.score() == 0 && g_styleLastAnnouncedRank != 0)
+            ResetStyleAnnouncerState();
     }
     if (g_jcStressActive && !(holding && readOk && appActive && fgOk)) {
         bool unused = false;
@@ -7403,6 +7456,12 @@ void TickCombatFrame() {
     UpdatePinnedEnemies(nowSec, dt);
     UpdateMirageBlades(wmc, player, nowSec, dt);
     UpdateYamatoKillAttributionWindow(nowSec);
+    if (g_styleActive) {
+        const int promo = g_style.takePromotion();
+        if (promo > 0) TryPlayStyleRankPromotion(promo, nowSec);
+    } else {
+        (void)g_style.takePromotion();
+    }
 
     // Build thread-safe render snapshot
     RenderFrameSnapshot snap{};

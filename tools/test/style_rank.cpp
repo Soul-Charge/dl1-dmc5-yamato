@@ -93,5 +93,37 @@ int main() {
         assert(reward(0,i)==0);
     }
     assert(reward(INT64_MAX,7)==INT64_MAX);
-    puts("PASS style: unique casts, targets, chains, rank, decay, damage, payouts");
+    // Promotion notification tests (single step, multi-rank jump, consume-once, hurt/reset clear)
+    {
+        Meter p;
+        assert(p.takePromotion() == 0);
+        auto c1 = p.begin(Move::Cut);
+        p.hit(c1, 1); // 0 -> D (or >= 1)
+        const int r1 = p.rank();
+        if (r1 >= 1) {
+            assert(p.takePromotion() == r1);
+            assert(p.takePromotion() == 0);
+        }
+        // Multi-rank jump in one cast returns highest rank reached
+        p.reset();
+        assert(p.takePromotion() == 0);
+        auto jce = p.begin(Move::End);
+        for (int i = 1; i <= 4; ++i) p.hit(jce, i);
+        const int rJump = p.rank();
+        assert(rJump >= 2);
+        assert(p.takePromotion() == rJump);
+        assert(p.takePromotion() == 0);
+        // Taking damage clears pending promotion
+        p.reset();
+        auto c2 = p.begin(Move::Perfect);
+        p.hit(c2, 1);
+        assert(p.rank() >= 1);
+        p.hurt();
+        assert(p.takePromotion() == 0);
+        // Re-promoting after reset triggers again
+        auto c3 = p.begin(Move::Perfect);
+        p.hit(c3, 1);
+        assert(p.takePromotion() == p.rank());
+    }
+    puts("PASS style: unique casts, targets, chains, rank, decay, damage, payouts, promotions");
 }
