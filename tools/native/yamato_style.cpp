@@ -66,7 +66,7 @@ int Meter::rewardRank(Cast id) {
 
 void Meter::hit(Cast id, uintptr_t target) {
     auto& a = actions[id % actions.size()];
-    if (!target || id <= retired || a.id != id || a.count >= int(a.targets.size())) return;
+    if (!target || id <= retired || a.id != id || a.def.points <= 0 || a.count >= int(a.targets.size())) return;
     for (int i=0; i<a.count; ++i) if (a.targets[i]==target) return;
     a.targets[a.count++] = target;
     if (a.count > 1) {

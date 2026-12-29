@@ -62,7 +62,7 @@ int main() {
     // Diverse combo rotation climbs smoothly to SSS (3000+, capped at 3400).
     const Move rotation[] = {
         Move::Iai, Move::AirCut, Move::Rapid, Move::Perfect,
-        Move::Shot, Move::AirIai, Move::Cut, Move::AirFinal, Move::End
+        Move::Spiral, Move::AirIai, Move::Cut, Move::AirFinal, Move::End
     };
     int safety = 0;
     while (m.rank() < 7 && safety < 100) {
@@ -93,7 +93,8 @@ int main() {
     m.hurt();
     assert(!m.score());
 
-    // Simulate a future 3-stage sword combo with a projectile between stages.
+    // Simulate a future 3-stage sword combo with Shot (zero score, no history/chain break)
+    // and with Spiral (scores + variety bonus, still does not break the sword combo).
     MoveDef a{Move(100),Family::Blade,100,false,false,false,1,1};
     MoveDef b{Move(101),Family::Blade,100,false,false,false,1,2};
     MoveDef c{Move(102),Family::Blade,100,false,false,true,1,3};
@@ -101,11 +102,49 @@ int main() {
     strike(Move::Shot);
     m.hit(m.begin(b),1);
     m.hit(m.begin(c),1);
-    assert(m.score()==349);
+    assert(m.score()==325);
+    m.reset();
+    m.hit(m.begin(a),1);
+    strike(Move::Spiral); // 90 * 1.2 = 108, does not interrupt Blade chain
+    m.hit(m.begin(b),1);  // 100
+    m.hit(m.begin(c),1);  // 125
+    assert(m.score()==433);
     m.reset();
     m.hit(m.begin(b),1);
     m.hit(m.begin(c),1);
     assert(m.score()==200);
+
+    // Normal Mirage Shot never adds score or resets idle timer, but still keeps rewardRank.
+    m.reset();
+    for (int i=1; i<=5; ++i) {
+        auto sc = m.begin(Move::Shot);
+        m.hit(sc, i);
+    }
+    assert(m.score()==0 && m.rank()==0);
+    strike(Move::Perfect); // 105 (Rank D=1)
+    assert(m.rank()==1);
+    auto shotRankCast = m.begin(Move::Shot);
+    assert(m.rewardRank(shotRankCast)==1); // keeps current rank for Red Orb payout
+    m.tick(2.6); // past Rank D 2.5s grace -> draining (dropped below 100 into Rank 0)
+    const int drainingScore = m.score();
+    assert(drainingScore < 100);
+    m.hit(shotRankCast, 1);
+    assert(m.score()==drainingScore); // Shot did not add points or reset drain
+
+    // The 4 Mirage Blade skills climb rapidly when chained (Spiral/Blister/Storm/Rain).
+    m.reset();
+    strike(Move::Spiral);  // 90
+    strike(Move::Blister); // 95
+    strike(Move::Storm);   // 95
+    strike(Move::Rain);    // 100 -> 380 (Rank C=2)
+    assert(m.score()==380 && m.rank()==2);
+    // With 2 extra targets each across a horde: 90+8 + 95+8 + 95+8 + 100+10 = 414 (C).
+    m.reset();
+    for (Move mv : {Move::Spiral, Move::Blister, Move::Storm, Move::Rain}) {
+        auto mc = m.begin(mv);
+        for (int i=1; i<=3; ++i) m.hit(mc, i);
+    }
+    assert(m.score()==414 && m.rank()==2);
 
     // Expired ring buffer slots never evict newer casts.
     m.reset();

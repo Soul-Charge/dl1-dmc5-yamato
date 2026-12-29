@@ -30,17 +30,18 @@ inline constexpr MoveDef moves[] = {
     {Move::AirPerfect, Family::Precision, 105, true, true},
     {Move::FinalCut, Family::Precision, 150, false, true, true},
     {Move::AirFinal, Family::Precision, 150, true, true, true},
-    {Move::Shot, Family::Mirage, 20},
-    {Move::Spiral, Family::Mirage, 20},
-    {Move::Blister, Family::Mirage, 20},
-    {Move::Storm, Family::Mirage, 20},
-    {Move::Rain, Family::Mirage, 20},
+    {Move::Shot, Family::Mirage, 0},
+    {Move::Spiral, Family::Mirage, 90},
+    {Move::Blister, Family::Mirage, 95},
+    {Move::Storm, Family::Mirage, 95},
+    {Move::Rain, Family::Mirage, 100},
     {Move::End, Family::Ultimate, 200}
 };
 constexpr bool validRegistry() {
     if (sizeof(moves)/sizeof(*moves) != unsigned(Move::Count)) return false;
     for (unsigned i=0; i<unsigned(Move::Count); ++i)
-        if (unsigned(moves[i].id)!=i || moves[i].points<=0) return false;
+        if (unsigned(moves[i].id)!=i || (moves[i].id==Move::Shot ? moves[i].points!=0 : moves[i].points<=0))
+            return false;
     return true;
 }
 static_assert(validRegistry(), "Each move needs one definition in enum order");
