@@ -974,7 +974,7 @@ void RenderEscPauseEntry(Ui2DRenderer& ui,
             if (IsReadableMem(pIn, 4)) inGameId = *pIn;
             if (IsReadableMem(pMn, 4)) mainId   = *pMn;
         }
-        LogMsg("EscMenuProbe: state=%d active=%d overlay=%d mode=%d menuInGameId=%d menuMainId=%d btnRect=(%.0f,%.0f,%.0f,%.0f) xuiCur=(%.0f,%.0f,ok=%d) acqFn=%d owned=%d",
+        YAMATO_TRACE("EscMenuProbe: state=%d active=%d overlay=%d mode=%d menuInGameId=%d menuMainId=%d btnRect=(%.0f,%.0f,%.0f,%.0f) xuiCur=(%.0f,%.0f,ok=%d) acqFn=%d owned=%d",
                snap.menuState, snap.activeMenuScreenId, snap.overlayMenuScreenId, snap.menuMode,
                inGameId, mainId, btnX, btnY, btnW, btnH, mx, my, hasLiveCursor ? 1 : 0,
                g_fnAcquireInput ? 1 : 0, snap.hasYamatoOwned ? 1 : 0);
