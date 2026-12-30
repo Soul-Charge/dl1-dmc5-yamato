@@ -1938,10 +1938,13 @@ bool IsDemolisherArmorTarget(void* enemy) {
 
 using StyleMove = YamatoStyle::Move;
 YamatoStyle::Meter g_style;
+// Damage callbacks enqueue under g_killAttribLock. Only the game thread touches the meter.
+std::vector<YamatoStyle::Cast> g_pendingStyleKills;
 float g_styleLastHp = -1.0f;
 
 struct YamatoHitAttribRecord {
     int styleRank = 0;
+    YamatoStyle::Cast styleCast = 0;
     double                              lastYamatoHitSec = 0.0;
     uintptr_t                           healthMod        = 0;
     YamatoProgression::EnemyOrbCategory category         = YamatoProgression::EnemyOrbCategory::BiterLow;
@@ -2172,12 +2175,13 @@ void ProbeLiveGatePureReadOnly(bool& outHasLocalPlayer, bool& outFadeOrMovieActi
     outFadeOrMovieActive = fadeActive || movieActive || playerCutscene;
 }
 
-void RecordYamatoHitAttribution(void* enemy, float hpBefore, float maxHp, double nowSec, int styleRank) {
+void RecordYamatoHitAttribution(void* enemy, float hpBefore, float maxHp, double nowSec, YamatoStyle::Cast styleCast) {
     if (!IsValidPtr(enemy) || IsEnemyDead(enemy) || hpBefore <= 0.01f) return;
     uintptr_t key = reinterpret_cast<uintptr_t>(enemy);
     uintptr_t hm  = SafeReadHealthModPtr(enemy);
     YamatoHitAttribRecord rec = BuildEnemyAttributionRecord(enemy, maxHp, nowSec);
-    rec.styleRank = styleRank;
+    rec.styleCast = styleCast;
+    rec.styleRank = styleCast ? g_style.rewardRank(styleCast) : 0;
 
     AcquireSRWLockExclusive(&g_killAttribLock);
     auto deadIt = g_awardedDeadEnemies.find(key);
@@ -2229,6 +2233,7 @@ void TryAwardYamatoKill(uintptr_t enemyKey, double nowSec, const char* source, b
                 g_yamatoAttrib.erase(it);
                 g_awardedDeadEnemies[enemyKey] = { nowSec, hm };
                 shouldAward = true;
+                if (rec.styleCast) g_pendingStyleKills.push_back(rec.styleCast);
                 if (g_awardedDeadEnemies.size() > 512) {
                     for (auto dit = g_awardedDeadEnemies.begin(); dit != g_awardedDeadEnemies.end();) {
                         if ((nowSec - dit->second.diedAtSec) > 10.0) dit = g_awardedDeadEnemies.erase(dit);
@@ -2442,7 +2447,7 @@ bool ApplyCustomCutToEnemy(YamatoStyle::Cast styleCast, void* wmc, void* player,
 
     // Pre-classify and record Yamato hit attribution BEFORE applying shockwave (zero dangling deref if killed)
     if (!wasDeadBefore) {
-        RecordYamatoHitAttribution(enemy, hpBefore, maxHp, nowSec, g_styleActive ? g_style.rewardRank(styleCast) : 0);
+        RecordYamatoHitAttribution(enemy, hpBefore, maxHp, nowSec, g_styleActive ? styleCast : 0);
     }
 
     // Verified 4-pipeline Legend multiplier cancellation (DL1 Steam 1.55):
@@ -6638,6 +6643,7 @@ void PurgeCrossLevelCombatState(const char* reason, void* prevPlayer, void* newP
 
     AcquireSRWLockExclusive(&g_killAttribLock);
     g_yamatoAttrib.clear();
+    g_pendingStyleKills.clear();
     g_awardedDeadEnemies.clear();
     ReleaseSRWLockExclusive(&g_killAttribLock);
 
@@ -6876,7 +6882,7 @@ void TickCombatFrame() {
             }
             g_styleLastHp = hp;
         }
-        // The locked cinematic lasts longer than the three-second grace period.
+        // Pause decay during the locked cinematic.
         // Charging is cancellable and must not let players park the meter.
         if (!IsJcePlayerMoveLocked() || g_jce.phase == JcePhase::ChargeDomain)
             g_style.tick(dt);
@@ -7457,6 +7463,10 @@ void TickCombatFrame() {
     UpdatePinnedEnemies(nowSec, dt);
     UpdateMirageBlades(wmc, player, nowSec, dt);
     UpdateYamatoKillAttributionWindow(nowSec);
+    AcquireSRWLockExclusive(&g_killAttribLock);
+    for (auto cast : g_pendingStyleKills) g_style.confirmedKill(cast);
+    g_pendingStyleKills.clear();
+    ReleaseSRWLockExclusive(&g_killAttribLock);
     if (g_styleActive) {
         const int promo = g_style.takePromotion();
         if (promo > 0) TryPlayStyleRankPromotion(promo, nowSec);
@@ -8869,6 +8879,7 @@ void Uninstall() {
     ReleaseSRWLockExclusive(&g_maxHpCacheLock);
     AcquireSRWLockExclusive(&g_killAttribLock);
     g_yamatoAttrib.clear();
+    g_pendingStyleKills.clear();
     g_awardedDeadEnemies.clear();
     ReleaseSRWLockExclusive(&g_killAttribLock);
     g_lastOwnedCheckPlayer = nullptr;

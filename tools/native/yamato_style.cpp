@@ -3,6 +3,7 @@
 #include <cmath>
 
 namespace YamatoStyle {
+constexpr double kIdleReset = 15.;
 int64_t reward(int64_t red, int rank) {
     if (red <= 0 || rank < 1 || rank > 7) return red;
     // Integer half-up rounding, after the normal enemy and NG+ calculation.
@@ -22,7 +23,7 @@ View Meter::view() const {
     const int r = rank();
     const float fill = r == 7 ? 1.f :
         float(points - thresholds[r]) / (thresholds[r+1] - thresholds[r]);
-    return {r, fill, float(flash / .36), points ? float(std::min(1., 8. - idle)) : 0.f};
+    return {r, fill, float(flash / .36), points ? float(std::min(1., kIdleReset - idle)) : 0.f};
 }
 
 Cast Meter::begin(MoveDef def) {
@@ -43,10 +44,10 @@ int Meter::takePromotion() {
     return p;
 }
 
-void Meter::add(int delta) {
+void Meter::add(int delta, int limit) {
     if (delta <= 0) return;
     const int before = rank();
-    points = std::min(kMaxPoints, points + delta);
+    if (points < limit) points += std::min(delta, limit - points);
     idle = drain = 0;
     const int after = rank();
     if (after > before) {
@@ -64,9 +65,17 @@ int Meter::rewardRank(Cast id) {
     return a.initialRank;
 }
 
+// The combat attribution table already deduplicates deaths across callbacks.
+void Meter::confirmedKill(Cast id) {
+    const auto& a = actions[id % actions.size()];
+    if (id <= retired || a.id != id || a.def.id != Move::End) return;
+    add(50, INT32_MAX); // Keep surplus SSS points even beyond the normal meter cap.
+}
+
 void Meter::hit(Cast id, uintptr_t target) {
     auto& a = actions[id % actions.size()];
     if (!target || id <= retired || a.id != id || a.def.points <= 0 || a.count >= int(a.targets.size())) return;
+    if (a.def.id == Move::End && a.count) return; // Only kills earn extra points.
     for (int i=0; i<a.count; ++i) if (a.targets[i]==target) return;
     a.targets[a.count++] = target;
     if (a.count > 1) {
@@ -129,14 +138,14 @@ void Meter::hurt() {
 void Meter::tick(double seconds) {
     if (seconds <= 0 || !used) return;
     flash = std::max(0., flash - seconds);
-    constexpr double graceByRank[8] = {2.5, 2.5, 2.5, 2.0, 2.0, 1.4, 1.4, 1.0};
-    constexpr double rateByRank[8]  = {80., 90., 110., 130., 170., 230., 310., 400.};
+    constexpr double graceByRank[8] = {4., 4., 4., 3.5, 3.5, 2.5, 2.5, 2.};
+    constexpr double rateByRank[8]  = {40., 45., 55., 65., 85., 115., 155., 200.};
     double rem = seconds;
     while (rem > 0 && used) {
         const double step = std::min(rem, 0.05);
         rem -= step;
         idle += step;
-        if (idle >= 8.) { reset(); return; }
+        if (idle >= kIdleReset - 1e-9) { reset(); return; }
         const int r = rank();
         const double g = graceByRank[r];
         if (idle > g) {
