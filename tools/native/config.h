@@ -205,6 +205,9 @@ extern char               g_iniPath[MAX_PATH];
 
 void LogInit(const char* gameDir);
 void LogMsg(const char* fmt, ...);
+// Opt in only for combat diagnostics. Save binding and errors always use LogMsg.
+constexpr bool kTraceYamatoCombat = false;
+#define YAMATO_TRACE(...) do { if (kTraceYamatoCombat) LogMsg(__VA_ARGS__); } while (false)
 void LogFlushPending();
 void LogFlushAndShutdown(bool isProcessDetach);
 void LoadConfig();

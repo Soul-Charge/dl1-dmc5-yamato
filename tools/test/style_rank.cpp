@@ -16,16 +16,34 @@ int main() {
     m.sheath(miss);
     assert(m.score()==0);
 
-    // One Judgement Cut End hitting 200 zombies yields 200 + 2*10 = 220 (Rank D=1),
+    // One Judgement Cut End hitting 200 zombies yields 200 (Rank D=1),
     // and every victim of that cast shares rewardRank == 0 while the next cast gets 1.
     auto wave = m.begin(Move::End);
     assert(m.rewardRank(wave)==0);
     for (int pulse=0; pulse<20; ++pulse)
         for (int i=1; i<=200; ++i) m.hit(wave,i);
-    assert(m.score()==220 && m.rank()==1 && m.rewardRank(wave)==0);
+    assert(m.score()==200 && m.rank()==1 && m.rewardRank(wave)==0);
     assert(m.rewardRank(m.begin(Move::Shot))==1);
 
     m.reset();
+    wave = strike(Move::End);
+    for (int kills=1; kills<=200; ++kills) {
+        m.confirmedKill(wave);
+        assert(m.score()==200+50*kills);
+        if (kills==13) assert(m.rank()==3);
+        if (kills==14) assert(m.rank()==4 && m.takePromotion()==4);
+        if (kills==24) assert(m.rank()==5);
+        if (kills==38) assert(m.rank()==6);
+        if (kills==56) assert(m.rank()==7);
+    }
+    assert(m.view().fill==1.f);
+    m.confirmedKill(strike(Move::Rapid));
+    assert(m.score()==10200);
+    m.tick(14.5);
+    assert(m.rank()==7 && std::abs(m.view().alpha-.5f)<.001f);
+    m.tick(.5);
+    assert(!m.score());
+    m.confirmedKill(wave);
     m.hit(miss,1);
     assert(!m.score());
 
@@ -51,12 +69,12 @@ int main() {
     assert(m.score()==245);
     m.hit(dash,2);
     assert(m.score()==249);
-    // Grace at Rank D (idle <= 2.5s) does not drain; drain starts after 2.5s; resets at 8.0s.
-    m.tick(2.5);
+    // Grace at Rank D (idle <= 4s) does not drain; then loses 45/s.
+    m.tick(4.);
     assert(m.score()==249);
     m.tick(.5);
-    assert(m.score()>=203 && m.score()<=205);
-    m.tick(5.0);
+    assert(m.score()>=226 && m.score()<=227);
+    m.tick(10.5);
     assert(!m.score() && !m.view().alpha);
 
     // Diverse combo rotation climbs smoothly to SSS (3000+, capped at 3400).
@@ -71,25 +89,26 @@ int main() {
     }
     assert(m.rank()==7 && m.view().fill==1.f && m.score()>=3000 && m.score()<=kMaxPoints);
 
-    // SSS grace (1.0s) and decay rate (400/s): once idle passes 1.0s, drops immediately
-    // (after crossing below 3000 into SS, rate switches to SS's 310/s).
+    // SSS: 2 seconds of grace, then 200/s.
+    while (m.score()<kMaxPoints) strike(rotation[safety++ % 9]);
     const int sssStart = m.score();
-    m.tick(1.0);
+    m.tick(2.0);
     assert(m.score()==sssStart);
     m.tick(1.0);
-    assert(m.score() < sssStart && (sssStart - m.score()) >= 300);
+    assert(std::abs(sssStart - m.score() - 200)<=1);
 
-    // Taking damage drops 2 ranks (7 -> 5 -> 3 -> 1 -> 0).
+    // Flat damage penalty, including surplus SSS points and sub-D scores.
     m.reset();
-    for (int i=0; m.rank() < 7; ++i)
-        strike(rotation[i % (sizeof(rotation)/sizeof(*rotation))]);
-    assert(m.rank()==7);
+    wave = strike(Move::End);
+    for (int i=0; i<100; ++i) m.confirmedKill(wave);
     m.hurt();
-    assert(m.rank()==5);
+    assert(m.score()==5150 && m.rank()==7);
+    m.reset();
+    strike(Move::Perfect);
     m.hurt();
-    assert(m.rank()==3);
+    assert(m.score()==55 && m.rank()==0);
     m.hurt();
-    assert(m.rank()==1);
+    assert(m.score()==5);
     m.hurt();
     assert(!m.score());
 
@@ -125,7 +144,7 @@ int main() {
     assert(m.rank()==1);
     auto shotRankCast = m.begin(Move::Shot);
     assert(m.rewardRank(shotRankCast)==1); // keeps current rank for Red Orb payout
-    m.tick(2.6); // past Rank D 2.5s grace -> draining (dropped below 100 into Rank 0)
+    m.tick(4.2); // past Rank D 4s grace -> draining (dropped below 100 into Rank 0)
     const int drainingScore = m.score();
     assert(drainingScore < 100);
     m.hit(shotRankCast, 1);
@@ -160,11 +179,25 @@ int main() {
         m.hurt();
         for (int pulse=0; pulse<9; ++pulse) m.hit(move,7);
         assert(m.score()==moves[i].points);
-        m.tick(8);
+        m.tick(15);
         m.hit(move,8);
         assert(!m.score());
     }
     assert(m.begin(Move::Count)==0);
+
+    const int samples[] = {80,200,450,750,1100,1700,2400,3300};
+    const double grace[] = {4,4,4,3.5,3.5,2.5,2.5,2};
+    const int rates[] = {40,45,55,65,85,115,155,200};
+    for (int i=0; i<8; ++i) {
+        m.reset();
+        auto cast = m.begin({Move::Cut, Family::Dimension, samples[i]});
+        m.hit(cast,1);
+        m.confirmedKill(cast);
+        m.tick(grace[i]);
+        assert(m.score()==samples[i]);
+        m.tick(1.);
+        assert(std::abs(samples[i]-m.score()-rates[i])<=1);
+    }
 
     // Frame-rate independence across 30 / 60 / 144 FPS over 3.0s idle from SSS.
     int scoreAtFps[3] = {};
@@ -201,8 +234,8 @@ int main() {
         p.reset();
         assert(p.takePromotion() == 0);
         auto j1 = p.begin(Move::End);
-        for (int i = 1; i <= 3; ++i) p.hit(j1, i); // 220 (D)
-        auto j2 = p.begin(Move::AirFinal);         // 150 * 1.5 = 225 -> 445 (C)
+        for (int i = 1; i <= 3; ++i) p.hit(j1, i); // 200 (D)
+        auto j2 = p.begin(Move::AirFinal);         // 150 * 1.5 = 225 -> 425 (C)
         p.hit(j2, 1);
         assert(p.rank() == 2);
         assert(p.takePromotion() == 2);
@@ -216,7 +249,7 @@ int main() {
         p.hurt();
         assert(p.takePromotion() == 0);
 
-        // Re-promoting after reset triggers again
+        // Re-promoting after damage triggers again
         auto c3 = p.begin(Move::Perfect);
         p.hit(c3, 1);
         assert(p.takePromotion() == p.rank());

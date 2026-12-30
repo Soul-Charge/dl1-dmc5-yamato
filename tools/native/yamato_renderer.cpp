@@ -2132,7 +2132,7 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
                 if (!gameMenuOpen) g_loggedGameplayDiag = true;
                 for (int k = 0; k < MAX_DEPTH_SNAPS; ++k) {
                     if (!g_hasDepthSnap[k]) continue;
-                    LogMsg("DX11 DepthProbe slot=%d cls=%s use=%d inv=%d nViews=%u draws=%u clr=%.2f top=%.4f..%.4f ctr=%.4f br=%.4f min=%.4f max=%.4f z=%d one=%d mid=%d",
+                    YAMATO_TRACE("DX11 DepthProbe slot=%d cls=%s use=%d inv=%d nViews=%u draws=%u clr=%.2f top=%.4f..%.4f ctr=%.4f br=%.4f min=%.4f max=%.4f z=%d one=%d mid=%d",
                            k, DepthClassName(stats[k].cls), g_depthSlotUse[k] ? 1 : 0, g_depthSlotInvert[k] ? 1 : 0,
                            g_depthSnapMeta[k].numViews, g_depthSnapMeta[k].drawCount, g_depthSnapMeta[k].clearDepth,
                            stats[k].topMin, stats[k].topMax, stats[k].center, stats[k].botRight,
@@ -2227,7 +2227,7 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
                     const float cutoff = (m[2][0]*q.x + m[2][1]*q.y + m[2][2]*q.z + m[2][3])/w;
                     int nearCount = 0;
                     for (int i=80; i<144; ++i) if (cVals[i] > 0 && cVals[i] < cutoff) ++nearCount;
-                    LogMsg("JCE foreground depth: nearLower=%d/64 threshold=%.6f", nearCount, cutoff);
+                    YAMATO_TRACE("JCE foreground depth: nearLower=%d/64 threshold=%.6f", nearCount, cutoff);
                 }
             }
             float sphereZ = -1.0f;
@@ -2238,7 +2238,7 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
                 if (cw > 0.01f) sphereZ = cz / cw;
             }
             if (wantSphereDiag) g_loggedSphereDiag = true;
-            LogMsg("DX11 DepthComposited: top=%.4f..%.4f ctr=%.4f br=%.4f min=%.4f max=%.4f zero=%d sphereZ=%.5f",
+            YAMATO_TRACE("DX11 DepthComposited: top=%.4f..%.4f ctr=%.4f br=%.4f min=%.4f max=%.4f zero=%d sphereZ=%.5f",
                    cs.topMin, cs.topMax, cs.center, cs.botRight, cs.minV, cs.maxV, cs.zeroCnt, sphereZ);
             bool centerSkyNear = (sphereZ > 0.35f && cs.topMax < 0.08f && cs.center < 0.08f);
             if (cs.maxV < 0.02f || cs.zeroCnt > 120 || cs.oneCnt >= 143 || centerSkyNear) {
@@ -2252,7 +2252,7 @@ bool CompositeCapturedSceneDepth(const RenderFrameSnapshot& snap, bool gameMenuO
     }
 
     if (retrySphere)
-        LogMsg("JCCheck retry id=%u suspect=%d corrected=%d", snap.spheres.back().auditId,
+        YAMATO_TRACE("JCCheck retry id=%u suspect=%d corrected=%d", snap.spheres.back().auditId,
                int(suspectMrt), int(suspectMrt && g_depthSlotUse[0] && g_depthSlotInvert[0]));
     g_hasCompositedDepth = true;
     return true;
@@ -4046,7 +4046,7 @@ unsigned jcPending = 0;
 
 void EndJcAudit(JcAudit& a, const char* reason) {
     if (!a.id || a.closed) return;
-    LogMsg("JCCheck gpu id=%u status=%s snap=%u draws=%u sent=%u ready=%u screen=%u depth=%u inv=%u samples=%llu,%llu,%llu",
+    YAMATO_TRACE("JCCheck gpu id=%u status=%s snap=%u draws=%u sent=%u ready=%u screen=%u depth=%u inv=%u samples=%llu,%llu,%llu",
         a.id, reason, a.snapshots, a.draws, a.sent, a.ready, a.onscreen,
         a.composite, a.inverted, a.samples[0], a.samples[1], a.samples[2]);
     a.closed = true;
@@ -4056,6 +4056,7 @@ void EndJcAudit(JcAudit& a, const char* reason) {
 }
 
 void PollJcAudit(const RenderFrameSnapshot& snap) {
+    if (!kTraceYamatoCombat) return;
     if (!jcPending && snap.spheres.empty()) return;
     const auto tick = GetTickCount64();
     for (const auto& sp : snap.spheres) {
@@ -4093,6 +4094,7 @@ void PollJcAudit(const RenderFrameSnapshot& snap) {
 }
 
 ID3D11Query* BeginJcSample(const RenderFrameSnapshot& snap, const DimensionalSphereVisual& sp, float u) {
+    if (!kTraceYamatoCombat) return nullptr;
     auto& a = jcAudit[sp.auditId % 8];
     if (!sp.auditId || a.id != sp.auditId || a.closed || a.failed) return nullptr;
     ++a.draws;
@@ -5357,7 +5359,7 @@ void RenderFrame(IDXGISwapChain* sc) {
                 unsigned mask = 0;
                 for (int k = 0; k < MAX_DEPTH_SNAPS; ++k)
                     if (g_hasDepthSnap[k]) mask |= 1u << k;
-                LogMsg("JCE Depth path=%s binds=%u bb=%u candidates=%u fmt=%u rejected=%ux%u attempts=%u slots=%x profile=%d eyeAboveOrigin=%.3f",
+                YAMATO_TRACE("JCE Depth path=%s binds=%u bb=%u candidates=%u fmt=%u rejected=%ux%u attempts=%u slots=%x profile=%d eyeAboveOrigin=%.3f",
                        path == 2 ? "composite" : (path == 1 ? "hardware" : "empty"),
                        g_depthTrace.binds, g_depthTrace.backBuffers, g_depthTrace.candidates,
                        g_depthTrace.format, g_depthTrace.width, g_depthTrace.height,

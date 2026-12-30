@@ -23,6 +23,7 @@ public:
     Cast begin(MoveDef def);
     void hit(Cast id, uintptr_t target);
     int rewardRank(Cast id);
+    void confirmedKill(Cast id);
     void sheath(Cast id);
     void hurt();
     void tick(double seconds);
@@ -46,6 +47,6 @@ private:
     int pendingPromotion = 0;
     Cast serial = 0, retired = 0;
     double idle = 0, flash = 0, drain = 0;
-    void add(int delta);
+    void add(int delta, int limit = kMaxPoints);
 };
 }
