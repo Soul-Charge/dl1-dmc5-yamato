@@ -124,8 +124,7 @@ void Meter::sheath(Cast id) {
 
 void Meter::hurt() {
     chainDepth = 0;
-    const int r = rank();
-    points = thresholds[std::max(0,r-2)];
+    points = std::max(0, points - 50);
     flash = 0;
     pendingPromotion = 0;
     // Taking damage must not retire an attack still in flight.

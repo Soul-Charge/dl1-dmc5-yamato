@@ -97,17 +97,18 @@ int main() {
     m.tick(1.0);
     assert(std::abs(sssStart - m.score() - 200)<=1);
 
-    // Taking damage drops 2 ranks (7 -> 5 -> 3 -> 1 -> 0).
+    // Flat damage penalty, including surplus SSS points and sub-D scores.
     m.reset();
-    for (int i=0; m.rank() < 7; ++i)
-        strike(rotation[i % (sizeof(rotation)/sizeof(*rotation))]);
-    assert(m.rank()==7);
+    wave = strike(Move::End);
+    for (int i=0; i<100; ++i) m.confirmedKill(wave);
     m.hurt();
-    assert(m.rank()==5);
+    assert(m.score()==5150 && m.rank()==7);
+    m.reset();
+    strike(Move::Perfect);
     m.hurt();
-    assert(m.rank()==3);
+    assert(m.score()==55 && m.rank()==0);
     m.hurt();
-    assert(m.rank()==1);
+    assert(m.score()==5);
     m.hurt();
     assert(!m.score());
 
@@ -248,7 +249,7 @@ int main() {
         p.hurt();
         assert(p.takePromotion() == 0);
 
-        // Re-promoting after reset triggers again
+        // Re-promoting after damage triggers again
         auto c3 = p.begin(Move::Perfect);
         p.hit(c3, 1);
         assert(p.takePromotion() == p.rank());
